@@ -58,7 +58,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       run: FunctionReference<
         "mutation",
         "internal",
-        { olderThanMs: number },
+        { olderThanMs: number; purge?: boolean },
         { more: boolean; removed: number },
         Name
       >;

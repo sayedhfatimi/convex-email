@@ -499,11 +499,15 @@ export class Email {
 
   /**
    * Remove bodies and attachment files older than `olderThanMs`, keeping
-   * message rows and events. Bounded per call: schedule it again while `more`.
+   * message rows and events. With `purge: true`, also delete the rows:
+   * outbound messages in a final status not updated since the cut-off (with
+   * their events), handled inbound mail, and orphan events; never `queued`
+   * or `sending` messages, unhandled or failed inbound mail, suppressions or
+   * unsubscribes. Global and bounded per call: call it again while `more`.
    */
   async cleanup(
     ctx: RunMutationCtx,
-    a: { olderThanMs: number },
+    a: { olderThanMs: number; purge?: boolean },
   ): Promise<{ removed: number; more: boolean }> {
     return await asMutation(ctx).runMutation(this.component.cleanup.run, a);
   }

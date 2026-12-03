@@ -186,7 +186,9 @@ export default defineSchema({
       "provider",
       "providerId",
       "orphan",
-    ]),
+    ])
+    /** `cleanup`'s purge: orphans by age (the implicit `_creationTime`). */
+    .index("by_orphan", ["orphan"]),
 
   /** Inbound mail, one row per provider notification (or raw hand-in). */
   inbound: defineTable({
@@ -209,6 +211,8 @@ export default defineSchema({
     purgedAt: v.optional(v.number()),
   })
     .index("by_state_purged", ["state", "purgedAt"])
+    /** `cleanup`'s purge: rows in a state by age (the implicit `_creationTime`). */
+    .index("by_state", ["state"])
     .index("by_tenant_provider_providerId", [
       "tenant",
       "provider",
