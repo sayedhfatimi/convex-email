@@ -735,6 +735,59 @@ export const resubscribe = internalMutation({
 });
 ```
 
+When a recipient's one-click unsubscribe stores a new opt-out, the component can tell your app, so a preference you keep yourself stays in step. Set `onUnsubscribe` in the `Email` options to an `internalMutation` that takes `vUnsubscribeForApp` (`{ tenant?, address, category, at }`: `address` is normalised as stored, `at` is when the opt-out was stored in epoch milliseconds, and `tenant` is the verified token's tenant, present only when there is one):
+
+```ts
+/** Your table: add it to `defineSchema` in `convex/schema.ts`. */
+export const notificationPreferences = defineTable({
+  address: v.string(), // lower-case, as the component stores it
+  newsletter: v.boolean(),
+}).index("by_address", ["address"]);
+
+/** Set as `onUnsubscribe`: a one-click opt-out switches the preference off. */
+export const onUnsubscribe = internalMutation({
+  args: vUnsubscribeForApp, // { tenant?, address, category, at }
+  handler: async (ctx, { address, category }): Promise<null> => {
+    if (category !== "newsletter") return null;
+    const row = await ctx.db
+      .query("notificationPreferences")
+      .withIndex("by_address", (q) => q.eq("address", address))
+      .unique();
+    if (row) await ctx.db.patch(row._id, { newsletter: false });
+    return null;
+  },
+});
+
+/** Your settings page turns the preference back on, and the component with it. */
+export const setNewsletter = mutation({
+  args: { address: v.string(), on: v.boolean() },
+  handler: async (ctx, { address, on }): Promise<void> => {
+    await requireAgent(ctx); // and check that `address` is the signed-in user's own
+    const row = await ctx.db
+      .query("notificationPreferences")
+      .withIndex("by_address", (q) => q.eq("address", address))
+      .unique();
+    if (row) await ctx.db.patch(row._id, { newsletter: on });
+    else
+      await ctx.db.insert("notificationPreferences", {
+        address,
+        newsletter: on,
+      });
+    // Not an echo: `set` never calls `onUnsubscribe`.
+    await mail.unsubscribes.set(ctx, {
+      address,
+      category: "newsletter",
+      unsubscribed: !on,
+    });
+  },
+});
+```
+
+- **When it is called:** after a POST to `unsubscribeHandler` stores a new opt-out, once for that address and category. It runs later, from a queue, so a slow or failing handler never delays the unsubscribe response and never undoes the stored opt-out.
+- **When it is not called:** a repeat POST for an address already opted out of that category, a GET (which records nothing), a bad or forged link, and anything you do through `mail.unsubscribes.set`, in either direction, so there is no echo loop.
+- **Not replayed:** opt-outs stored before you configured `onUnsubscribe` do not call it. To backfill, walk your addresses with `mail.unsubscribes.list` once.
+- Inbound `mailto:` unsubscribes arrive as ordinary inbound mail for `onInbound`, and suppressions (bounces and complaints) are reported by `onEvent`; neither calls `onUnsubscribe`.
+
 ## Inbound mail
 
 Mail arrives from a provider webhook (Resend receiving, an SES receipt rule) or from `mail.receiveRaw`. Each one gets a stored row. A queued job fetches the full message, parses the MIME, cleans the HTML, stores bodies and attachments in file storage, resolves the thread, and calls your `onInbound` function with a normalized message. You return `{ handled: boolean, note?: string }`. If the function throws or returns `handled: false`, the message is kept as `unhandled`.
