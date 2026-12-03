@@ -640,6 +640,16 @@ describe("hardening", () => {
 });
 
 describe("error text", () => {
+  test("a thrown error's stack frames are not stored", async () => {
+    const { fake, send, get, drain } = await setup();
+    fake.send = async () => {
+      throw new Error("boom\n    at handler (src/x.ts:1:1)");
+    };
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).error).toBe("boom");
+  });
+
   test("a long thrown error is stored cut to 1000 characters", async () => {
     const { fake, send, get, drain } = await setup();
     fake.send = async () => {

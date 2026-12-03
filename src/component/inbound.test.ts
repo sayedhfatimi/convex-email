@@ -669,6 +669,37 @@ describe("inbound pipeline", () => {
 });
 
 describe("hardening", () => {
+  test("a crashed inbound run stores one line with no signed url", async () => {
+    const s = await setup();
+    const id = await s.inComponent(async (ctx) =>
+      (
+        ctx.db as unknown as {
+          insert: (t: string, d: object) => Promise<string>;
+        }
+      ).insert("inbound", {
+        provider: "resend",
+        providerId: "crash",
+        state: "received",
+      }),
+    );
+    await s.t.run(async (ctx) => {
+      await ctx.runMutation(
+        (s.email as unknown as { inbound: { processed: never } }).inbound
+          .processed,
+        {
+          workId: "w",
+          context: { inboundId: id },
+          result: {
+            kind: "failed",
+            error: "GET https://cdn.example/a?sig=abc\n    at x",
+          },
+        } as never,
+      );
+    });
+    const row = (await s.rows()).find((r) => r._id === id);
+    expect(row).toMatchObject({ state: "failed", failure: "GET [url]" });
+  });
+
   test("hostile sender-controlled fields are bounded, stored and delivered", async () => {
     const s = await setup({ onInbound: true });
     const many = <T>(n: number, f: (i: number) => T) =>

@@ -14,6 +14,7 @@ import {
 } from "./_generated/server.js";
 import {
   CREDENTIALS_FAILED,
+  cleanError,
   fetchCredentials,
   redact,
   secretStrings,
@@ -240,7 +241,7 @@ export const finish = internalMutation({
     // The callback's own text is never stored, however it reached us.
     const error = thrown.includes(CREDENTIALS_FAILED)
       ? CREDENTIALS_FAILED
-      : thrown;
+      : cleanError(thrown, []);
     await ctx.db.patch(context.messageId, {
       status: "failed",
       error: capError(error),

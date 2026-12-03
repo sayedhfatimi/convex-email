@@ -33,7 +33,7 @@ import {
   query,
 } from "./_generated/server.js";
 import { getConfig } from "./config.js";
-import { fetchCredentials, redact, secretStrings } from "./credentials.js";
+import { cleanError, fetchCredentials, secretStrings } from "./credentials.js";
 import { vInboundProvider, vInboundState } from "./schema.js";
 
 /** Its own lane: a slow or failing app handler never delays a send. */
@@ -517,7 +517,7 @@ export const process = internalAction({
           // Already gone.
         }
       }
-      const failure = truncate(redact(errorText(e), secrets), MAX_FAILURE);
+      const failure = truncate(cleanError(errorText(e), secrets), MAX_FAILURE);
       // A provider fetch may fail for a moment only: try again on a schedule.
       await ctx.runMutation(
         fetching ? internal.inbound.fetchFailed : internal.inbound.fail,
@@ -567,7 +567,7 @@ export const processed = internalMutation({
     if (row?.state !== "received") return null;
     const failure =
       result.kind === "failed"
-        ? truncate(result.error, MAX_FAILURE)
+        ? truncate(cleanError(result.error, []), MAX_FAILURE)
         : "processing was canceled";
     await ctx.db.patch(context.inboundId, { state: "failed", failure });
     return null;
