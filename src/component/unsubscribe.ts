@@ -17,7 +17,7 @@ import {
 import { getConfig } from "./config.js";
 import { fetchCredentials } from "./credentials.js";
 
-/** Its own lane, shared in kind with `onEvent`: a failing hook delays nothing else. */
+/** A separate `Workpool` object on the same `callbacks` queue as `onEvent` and `onInbound`. */
 const callbacks = new Workpool(components.callbacks, { maxParallelism: 5 });
 
 const FAILED = { ok: false } as const;
