@@ -38,11 +38,15 @@ const flat = (s: string) =>
   s.replace(ZERO_WIDTH, "").replace(/\s+/g, " ").trim();
 
 /** `https://example.com/` and `example.com` are the same link text. */
-const bare = (s: string) =>
-  s
-    .toLowerCase()
-    .replace(/^(https?:\/\/|mailto:)/, "")
-    .replace(/\/+$/, "");
+const bare = (s: string) => {
+  const t = s.toLowerCase().replace(/^(https?:\/\/|mailto:)/, "");
+  let end = t.length;
+  while (end > 0 && t.charCodeAt(end - 1) === 47) end--;
+  return t.slice(0, end);
+};
+
+/** Beyond this much text a link's text is never compared (it is not the href). */
+const MAX_LINK_TEXT = 8192;
 
 /**
  * Plain text from (already cleaned) HTML, for mail that has no text part.
@@ -61,7 +65,8 @@ export function htmlToText(html: string): string {
   /** Elements opened inside a skipped one (so the skip ends at its own close). */
   let skip = 0;
   let pre = 0;
-  const links: { href: string; at: number }[] = [];
+  /** The one open link (an anchor inside an anchor is plain text). */
+  let link: { href: string; text: string; over: boolean } | undefined;
   // Parallel to the open elements, to pair each close with its open.
   const open: ("link" | "pre" | "skipped" | "other")[] = [];
 
@@ -74,7 +79,12 @@ export function htmlToText(html: string): string {
     }
     owed = 0;
     out.push(s);
-    const tail = /\n*$/.exec(s)?.[0].length ?? 0;
+    if (link && !link.over) {
+      link.text += s;
+      if (link.text.length > MAX_LINK_TEXT) link.over = true;
+    }
+    let tail = 0;
+    while (tail < s.length && s.charCodeAt(s.length - 1 - tail) === 10) tail++;
     trailing = tail === s.length ? trailing + tail : tail;
   };
   const owe = (n: number) => {
@@ -110,8 +120,8 @@ export function htmlToText(html: string): string {
         if (name === "pre") {
           pre++;
           open.push("pre");
-        } else if (name === "a") {
-          links.push({ href: (attribs.href ?? "").trim(), at: out.length });
+        } else if (name === "a" && !link) {
+          link = { href: (attribs.href ?? "").trim(), text: "", over: false };
           open.push("link");
         } else {
           open.push("other");
@@ -130,11 +140,12 @@ export function htmlToText(html: string): string {
         if (skip > 0) return;
         if (kind === "pre") pre--;
         if (kind === "link") {
-          const link = links.pop();
-          if (link && LINK_HREF.test(link.href)) {
-            const text = flat(out.slice(link.at).join(""));
-            if (text && bare(text) !== bare(link.href)) {
-              write(` [${link.href}]`);
+          const done = link;
+          link = undefined;
+          if (done && LINK_HREF.test(done.href)) {
+            const text = flat(done.text);
+            if (text && (done.over || bare(text) !== bare(done.href))) {
+              write(` [${done.href}]`);
             }
           }
         }

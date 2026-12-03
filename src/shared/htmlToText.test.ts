@@ -116,4 +116,35 @@ describe("htmlToText", () => {
     const html = `${"<div>".repeat(depth)}deep${"</div>".repeat(depth)}`;
     expect(htmlToText(html)).toBe("deep");
   });
+
+  it("is linear on many nested and many sequential links", () => {
+    const n = 20_000;
+    const nested = `${'<a href="https://x.example/">t'.repeat(n)}${"</a>".repeat(n)}`;
+    const seq = '<a href="https://x.example/">t</a>'.repeat(n);
+    const started = performance.now();
+    const a = htmlToText(nested);
+    const b = htmlToText(seq);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(a.length).toBeGreaterThan(0);
+    expect(b.length).toBeGreaterThan(0);
+  });
+
+  it("handles an anchor opened inside an anchor (the parser closes the first)", () => {
+    expect(
+      htmlToText(
+        '<a href="https://a.example/">x<a href="https://b.example/">y</a></a>',
+      ),
+    ).toBe("x [https://a.example/]y [https://b.example/]");
+  });
+
+  it("is linear on long runs of newlines, slashes and spaces", () => {
+    const started = performance.now();
+    htmlToText(`<pre>${"\n".repeat(200_000)}x</pre>`);
+    htmlToText(`<a href="https://x.example/${"/".repeat(200_000)}a">q</a>`);
+    htmlToText(`<a href="https://x.example/">${"/".repeat(200_000)}x</a>`);
+    htmlToText(
+      `<div style="${";".repeat(50_000)}${" ".repeat(100_000)}x">y</div>`,
+    );
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
 });
