@@ -11,6 +11,7 @@
 import type * as email from "../email.js";
 import type * as guides_replyByEmail from "../guides/replyByEmail.js";
 import type * as guides_supportDesk from "../guides/supportDesk.js";
+import type * as guides_teamInbox from "../guides/teamInbox.js";
 import type * as http from "../http.js";
 import type * as probes from "../probes.js";
 import type * as readmeExamples from "../readmeExamples.js";
@@ -25,6 +26,7 @@ declare const fullApi: ApiFromModules<{
   email: typeof email;
   "guides/replyByEmail": typeof guides_replyByEmail;
   "guides/supportDesk": typeof guides_supportDesk;
+  "guides/teamInbox": typeof guides_teamInbox;
   http: typeof http;
   probes: typeof probes;
   readmeExamples: typeof readmeExamples;
