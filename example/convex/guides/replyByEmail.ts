@@ -231,9 +231,6 @@ function oneLine(title: string): string {
 
 // --- Receiving the reply --------------------------------------------------------
 
-/** The `tenant` set in your `Email` options, if any. */
-const DEFAULT_TENANT: string | undefined = undefined;
-
 /** Set as `onInbound` in the `Email` options. */
 export const postReply = internalMutation({
   args: vInboundForApp,
@@ -257,6 +254,8 @@ export const postReply = internalMutation({
     if (m.verdicts.dmarc !== "pass") return ignore("DMARC did not pass");
     // Out-of-office replies would post a comment, which notifies, and so on.
     if (isAutomatic(m)) return ignore("automatic reply");
+    // Headers past the component's cap are dropped, `Auto-Submitted` too.
+    if (m.truncated) return ignore("truncated");
     // Over 256 KiB, the text is not inline.
     if (m.bodyByReference || m.text === undefined) {
       return ignore("no inline text");
@@ -273,8 +272,8 @@ export const postReply = internalMutation({
       return ignore("not the user's current address");
     }
     // The reply is in its notification's tenant: the issue's, or the
-    // default tenant for rows stored without one.
-    if ((issue.tenant ?? DEFAULT_TENANT) !== m.tenant) {
+    // `tenant` in your `Email` options for rows stored without one.
+    if ((issue.tenant ?? mail.options.tenant) !== m.tenant) {
       return ignore("the issue is in another tenant");
     }
     // The same rule as the app.

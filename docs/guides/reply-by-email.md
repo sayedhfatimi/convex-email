@@ -12,7 +12,7 @@ Every code block here is copied from [`example/convex/guides/replyByEmail.ts`](.
 
 You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for the domain you send notifications from (see [What your app writes](../../README.md#what-your-app-writes), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`. In your app, put the code in `convex/replyByEmail.ts`, add the tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` from `./_generated/dataModel`.
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/replyByEmail.ts`, add the tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericMutationCtx<DataModel>` is `MutationCtx` from `./_generated/server`, and `GenericId<"issueComments">` is `Id<"issueComments">`).
 
 ## How it fits together
 
@@ -231,9 +231,6 @@ Replies go to the `From` address unless you set `replyTo`. Either way that addre
 Set `postReply` as `onInbound` in your `Email` options (`onInbound: internal.replyByEmail.postReply` when the file is `convex/replyByEmail.ts`). An app has one `onInbound`: if it receives other mail too, move the handler's body into a plain function and call it from your `onInbound` for mail whose `parent.tags` has an `issue`.
 
 ```ts
-/** The `tenant` set in your `Email` options, if any. */
-const DEFAULT_TENANT: string | undefined = undefined;
-
 /** Set as `onInbound` in the `Email` options. */
 export const postReply = internalMutation({
   args: vInboundForApp,
@@ -257,6 +254,8 @@ export const postReply = internalMutation({
     if (m.verdicts.dmarc !== "pass") return ignore("DMARC did not pass");
     // Out-of-office replies would post a comment, which notifies, and so on.
     if (isAutomatic(m)) return ignore("automatic reply");
+    // Headers past the component's cap are dropped, `Auto-Submitted` too.
+    if (m.truncated) return ignore("truncated");
     // Over 256 KiB, the text is not inline.
     if (m.bodyByReference || m.text === undefined) {
       return ignore("no inline text");
@@ -273,8 +272,8 @@ export const postReply = internalMutation({
       return ignore("not the user's current address");
     }
     // The reply is in its notification's tenant: the issue's, or the
-    // default tenant for rows stored without one.
-    if ((issue.tenant ?? DEFAULT_TENANT) !== m.tenant) {
+    // `tenant` in your `Email` options for rows stored without one.
+    if ((issue.tenant ?? mail.options.tenant) !== m.tenant) {
       return ignore("the issue is in another tenant");
     }
     // The same rule as the app.
@@ -310,10 +309,11 @@ The checks, in order, and why each one is there:
 - **`parent.senderWasRecipient`.** A notification's Message-ID is not a secret: it is in every copy of the notification, and anyone who sees a forwarded copy, or guesses it, can cite it. `senderWasRecipient` is `true` only when the reply's `From` is one of the notification's recipients, so a stranger citing the Message-ID is ignored. The component also gives a stranger no tenant from it.
 - **`verdicts.dmarc === "pass"`.** `From` is just a header the sender writes; `senderWasRecipient` compares addresses and authenticates nothing. A DMARC pass means the sender's domain vouches for the `From` address. Without it, anyone who knows a member's address could post as them.
 - **Not an automatic reply.** An out-of-office reply passes every other check. Posted, it would notify the other members, whose own out-of-office replies would be posted in turn.
+- **Not truncated.** The component marks a message `truncated` when it cut something to fit its limits (see Limits in [Inbound mail](../../README.md#inbound-mail)), and headers past its cap are dropped: an `Auto-Submitted` header among them would be lost, and `isAutomatic` would miss it. A person's reply is rarely that large, so a truncated one is ignored.
 - **Inline text.** See [Large replies](#large-replies).
 - **The user and the issue from the tags,** with `normalizeId`, since a tag is a plain string. The comment is posted as the user the tag names, never as whoever the `From` claims to be.
 - **The user's current address.** The notification went to the address the user had when it was sent. If they have changed it since, whoever now holds the old address could otherwise still post as them. The comparison expects `users.email` to be a bare address, without a display name; both sides are lower-cased.
-- **The issue's tenant.** A reply is in the tenant of the notification it answers, so it must match the issue's. Rows stored without a tenant are in the default tenant, if you set one: set `DEFAULT_TENANT` to the same value as the `tenant` in your `Email` options, or leave it `undefined` when you don't set one.
+- **The issue's tenant.** A reply is in the tenant of the notification it answers, so it must match the issue's. An issue stored without a tenant is in the `tenant` set in your `Email` options (`mail.options.tenant`, `undefined` when you set none), as the component treats a send without one, so that is what the reply's tenant is compared with.
 - **The same rule as the app:** the issue may have been locked, or the user removed from it, since the notification went out.
 
 A DMARC pass authenticates the domain, not the mailbox: it does not stop a domain that lets its own users send as each other. A domain with no DMARC record never gets a pass, so its users' replies are ignored; tell them to comment in the app. If the component recorded no verdicts for a message (see Verdicts in [Inbound mail](../../README.md#inbound-mail)), it never gets a pass either.
