@@ -57,7 +57,7 @@ const internalMutation = internalMutationGeneric as MutationBuilder<
 export const users = defineTable({
   tenant: v.optional(v.string()),
   tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
-  email: v.string(), // where notifications go
+  email: v.string(), // where notifications go: a bare address, no name
   name: v.string(),
 }).index("by_token", ["tokenIdentifier"]);
 
@@ -231,6 +231,9 @@ function oneLine(title: string): string {
 
 // --- Receiving the reply --------------------------------------------------------
 
+/** The `tenant` set in your `Email` options, if any. */
+const DEFAULT_TENANT: string | undefined = undefined;
+
 /** Set as `onInbound` in the `Email` options. */
 export const postReply = internalMutation({
   args: vInboundForApp,
@@ -269,8 +272,13 @@ export const postReply = internalMutation({
     if (m.from.address.toLowerCase() !== user.email.toLowerCase()) {
       return ignore("not the user's current address");
     }
-    // The same rule as the app, in the tenant the reply belongs to.
-    if (issue.tenant !== m.tenant || !(await mayComment(ctx.db, issue, user))) {
+    // The reply is in its notification's tenant: the issue's, or the
+    // default tenant for rows stored without one.
+    if ((issue.tenant ?? DEFAULT_TENANT) !== m.tenant) {
+      return ignore("the issue is in another tenant");
+    }
+    // The same rule as the app.
+    if (!(await mayComment(ctx.db, issue, user))) {
       return ignore("the user may not comment on this issue");
     }
     const body = commentBody(replyText(m.text));

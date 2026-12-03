@@ -31,7 +31,7 @@ Four tables of your own. `users` stands in for the users table your app already 
 export const users = defineTable({
   tenant: v.optional(v.string()),
   tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
-  email: v.string(), // where notifications go
+  email: v.string(), // where notifications go: a bare address, no name
   name: v.string(),
 }).index("by_token", ["tokenIdentifier"]);
 
@@ -218,7 +218,7 @@ What matters in the `send`:
 
 - **One message per recipient.** The component sets `senderWasRecipient` when the reply's `From` is one of the notification's recipients. With one recipient per message, the tags name the only person who can pass that check. Sent to several people at once, any of them could answer and post as the user the tags name.
 - **`tags`** are stored with the message and come back as `parent.tags` on a reply. Keep them to ids: keys start with a letter, values match `[A-Za-z0-9_-]{1,256}` (Convex ids do), and the `cx_` prefix is reserved. They are also sent to the provider as its own message tags, so keep secrets and personal data out of them.
-- **`tenant`** is the issue's tenant. On one shared Resend account mounted with one account-level route, a reply arrives with no tenant and takes the notification's tenant when its sender was a recipient (`tenantAdopted`); see [Tenants](../../README.md#tenants). With per-tenant routes, or SES, it arrives in the route's tenant.
+- **`tenant`** is the issue's tenant. On one shared Resend account mounted with one account-level route, a reply arrives with no tenant and takes the notification's tenant when its sender was a recipient (`tenantAdopted`); see [Tenants](../../README.md#tenants). With per-tenant routes (each tenant its own provider account, or its own SES SNS subscription), it arrives in the route's tenant. An app with one tenant per deployment (`tenant` in the `Email` options) stores issues without a tenant; its notifications, and the replies to them, are in that default tenant.
 - **`Auto-Submitted: auto-generated`** asks autoresponders not to answer the notification.
 - **The marker line** at the top of the text marks where the quoted notification starts in a reply (see below).
 
@@ -231,6 +231,9 @@ Replies go to the `From` address unless you set `replyTo`. Either way that addre
 Set `postReply` as `onInbound` in your `Email` options (`onInbound: internal.replyByEmail.postReply` when the file is `convex/replyByEmail.ts`). An app has one `onInbound`: if it receives other mail too, move the handler's body into a plain function and call it from your `onInbound` for mail whose `parent.tags` has an `issue`.
 
 ```ts
+/** The `tenant` set in your `Email` options, if any. */
+const DEFAULT_TENANT: string | undefined = undefined;
+
 /** Set as `onInbound` in the `Email` options. */
 export const postReply = internalMutation({
   args: vInboundForApp,
@@ -269,8 +272,13 @@ export const postReply = internalMutation({
     if (m.from.address.toLowerCase() !== user.email.toLowerCase()) {
       return ignore("not the user's current address");
     }
-    // The same rule as the app, in the tenant the reply belongs to.
-    if (issue.tenant !== m.tenant || !(await mayComment(ctx.db, issue, user))) {
+    // The reply is in its notification's tenant: the issue's, or the
+    // default tenant for rows stored without one.
+    if ((issue.tenant ?? DEFAULT_TENANT) !== m.tenant) {
+      return ignore("the issue is in another tenant");
+    }
+    // The same rule as the app.
+    if (!(await mayComment(ctx.db, issue, user))) {
       return ignore("the user may not comment on this issue");
     }
     const body = commentBody(replyText(m.text));
@@ -304,8 +312,9 @@ The checks, in order, and why each one is there:
 - **Not an automatic reply.** An out-of-office reply passes every other check. Posted, it would notify the other members, whose own out-of-office replies would be posted in turn.
 - **Inline text.** See [Large replies](#large-replies).
 - **The user and the issue from the tags,** with `normalizeId`, since a tag is a plain string. The comment is posted as the user the tag names, never as whoever the `From` claims to be.
-- **The user's current address.** The notification went to the address the user had when it was sent. If they have changed it since, whoever now holds the old address could otherwise still post as them.
-- **The same rule as the app,** in the reply's tenant: the issue may have been locked, or the user removed from it, since the notification went out.
+- **The user's current address.** The notification went to the address the user had when it was sent. If they have changed it since, whoever now holds the old address could otherwise still post as them. The comparison expects `users.email` to be a bare address, without a display name; both sides are lower-cased.
+- **The issue's tenant.** A reply is in the tenant of the notification it answers, so it must match the issue's. Rows stored without a tenant are in the default tenant, if you set one: set `DEFAULT_TENANT` to the same value as the `tenant` in your `Email` options, or leave it `undefined` when you don't set one.
+- **The same rule as the app:** the issue may have been locked, or the user removed from it, since the notification went out.
 
 A DMARC pass authenticates the domain, not the mailbox: it does not stop a domain that lets its own users send as each other. A domain with no DMARC record never gets a pass, so its users' replies are ignored; tell them to comment in the app. If the component recorded no verdicts for a message (see Verdicts in [Inbound mail](../../README.md#inbound-mail)), it never gets a pass either.
 
@@ -375,7 +384,7 @@ Mail from clients that send only HTML arrives with `text` derived from the HTML 
 
 A message whose text and HTML together are over 256 KiB arrives with `bodyByReference: true` and no `text`. A reply that large is almost always a long quoted thread or pasted content, so `postReply` ignores it.
 
-To post it anyway, read it in an action. In `postReply`, once the checks on `parent`, `senderWasRecipient`, DMARC and automatic replies have passed, schedule an internal action with the message id and the user and issue ids from the tags, and return `handled: true`. The action reads the text with `mail.inboundBody(ctx, messageId)` and posts it through an internal mutation that runs the checks on the user, their current address and the issue again, since they can change in between.
+To post it anyway, read it in an action. In `postReply`, once the checks on `parent`, `senderWasRecipient`, DMARC and automatic replies have passed, schedule an internal action with the message id, the reply's `From` address (`m.from.address`), the tenant (`m.tenant`) and the user and issue ids from the tags, and return `handled: true`. The action reads the text with `mail.inboundBody(ctx, messageId)` and passes it to an internal mutation that runs it through `replyText` and `commentBody`, runs the checks on the user, the `From` against their current address, the issue's tenant and the issue again, since they can change in between, and then posts it.
 
 ## Retention
 
