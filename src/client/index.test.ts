@@ -254,3 +254,80 @@ describe("unsubscribe confirm page (no redirectTo)", () => {
     expect(text).not.toContain("<");
   });
 });
+
+describe("webhook entry points", () => {
+  const event = {
+    providerId: "p-hook",
+    providerEventId: "e-hook",
+    type: "delivered" as const,
+    at: 1000,
+    recipients: ["a@x.io"],
+  };
+  async function app() {
+    vi.useFakeTimers();
+    resetScript();
+    script.respond = () => ({
+      provider: "resend",
+      apiKey: "k",
+      webhookSecret: "w",
+    });
+    setAdapterForTesting(
+      "resend",
+      createFakeAdapter({
+        parsed: { events: [event], inbound: [], ignored: 0 },
+      }),
+    );
+    const t = convexTest(appSchema, appModules);
+    register(t);
+    const events = async () =>
+      (await (
+        t as unknown as {
+          runInComponent: (
+            path: string,
+            fn: (ctx: {
+              db: {
+                query: (t: "events") => { collect: () => Promise<unknown[]> };
+              };
+            }) => Promise<unknown[]>,
+          ) => Promise<unknown[]>;
+        }
+      ).runInComponent("email", (ctx) => ctx.db.query("events").collect())) as {
+        providerEventId: string;
+        tenant?: string;
+      }[];
+    return { t, events };
+  }
+  const post = (t: Awaited<ReturnType<typeof app>>["t"], path: string) =>
+    t.fetch(path, { method: "POST", body: "{}" });
+
+  test("webhookHandler still rejects a bad tenant path with 400", async () => {
+    const a = await app();
+    const res = await post(a.t, "/webhook/one/two");
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("invalid tenant");
+    expect(await a.events()).toHaveLength(0);
+  });
+
+  test("handleWebhook processes a verified event like webhookHandler", async () => {
+    const viaHandler = await app();
+    const r1 = await post(viaHandler.t, "/webhook");
+    const viaOwn = await app();
+    const r2 = await post(viaOwn.t, "/own/webhook");
+    expect(r2.status).toBe(r1.status);
+    expect(r2.status).toBe(200);
+    expect(await r2.text()).toBe(await r1.text());
+    expect(await viaOwn.events()).toEqual(await viaHandler.events());
+    expect(await viaOwn.events()).toHaveLength(1);
+  });
+
+  test("handleWebhook with tenant scopes like the prefix route", async () => {
+    const own = await app();
+    expect((await post(own.t, "/own/webhook-t1")).status).toBe(200);
+    const prefixed = await app();
+    expect((await post(prefixed.t, "/webhook/t1")).status).toBe(200);
+    const stored = await own.events();
+    expect(stored).toHaveLength(1);
+    expect(stored[0]?.tenant).toBe("t1");
+    expect(await prefixed.events()).toEqual(stored);
+  });
+});

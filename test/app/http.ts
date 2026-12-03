@@ -1,5 +1,6 @@
 import {
   componentsGeneric,
+  httpActionGeneric,
   httpRouter,
   makeFunctionReference,
 } from "convex/server";
@@ -27,5 +28,32 @@ http.route({
   path: "/unsub",
   method: "POST",
   handler: mail.unsubscribeHandler(),
+});
+
+// Webhook routes: the component's own handler, and an app route that calls
+// `mail.handleWebhook` itself (as an app filtering foreign events would).
+http.route({
+  path: "/webhook",
+  method: "POST",
+  handler: mail.webhookHandler("resend"),
+});
+http.route({
+  pathPrefix: "/webhook/",
+  method: "POST",
+  handler: mail.webhookHandler("resend", { tenantPathPrefix: "/webhook/" }),
+});
+http.route({
+  path: "/own/webhook",
+  method: "POST",
+  handler: httpActionGeneric(async (ctx, request) =>
+    mail.handleWebhook(ctx, request, "resend"),
+  ),
+});
+http.route({
+  path: "/own/webhook-t1",
+  method: "POST",
+  handler: httpActionGeneric(async (ctx, request) =>
+    mail.handleWebhook(ctx, request, "resend", { tenant: "t1" }),
+  ),
 });
 export default http;

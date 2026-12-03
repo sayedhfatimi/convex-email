@@ -338,23 +338,38 @@ export class Email {
         if (tenantFromRequest === null) return plain(400, "invalid tenant");
         tenant = tenantFromRequest;
       }
-      try {
-        const headers: Record<string, string> = {};
-        request.headers.forEach((value, key) => {
-          headers[key.toLowerCase()] = value;
-        });
-        const body = await request.text();
-        const reply = await ctx.runAction(this.component.webhooks.ingest, {
-          config: await this.config(),
-          provider,
-          request: { headers, body, tenant },
-        });
-        return plain(reply.status, reply.body);
-      } catch {
-        // Nothing from the failure leaves: it may name a credential.
-        return plain(500, "webhook error");
-      }
+      return await this.handleWebhook(ctx, request, provider, { tenant });
     });
+  }
+
+  /**
+   * Handle one provider webhook request: what `webhookHandler` does after it
+   * has resolved the tenant. Call it from your own `httpAction` to filter or
+   * route requests first. A body can be read only once, so read it for your
+   * own check from `request.clone()`.
+   */
+  async handleWebhook(
+    ctx: RunActionCtx,
+    request: Request,
+    provider: ProviderName,
+    opts: { tenant?: string } = {},
+  ): Promise<Response> {
+    try {
+      const headers: Record<string, string> = {};
+      request.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+      const body = await request.text();
+      const reply = await ctx.runAction(this.component.webhooks.ingest, {
+        config: await this.config(),
+        provider,
+        request: { headers, body, tenant: opts.tenant },
+      });
+      return plain(reply.status, reply.body);
+    } catch {
+      // Nothing from the failure leaves: it may name a credential.
+      return plain(500, "webhook error");
+    }
   }
 
   /**

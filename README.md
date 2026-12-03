@@ -183,6 +183,20 @@ export default http;
 
 The webhook URLs are on your deployment's HTTP actions domain (`https://<deployment>.convex.site/email/webhook/resend`).
 
+To filter or route requests yourself (for example when the provider account is shared with other apps), call `mail.handleWebhook(ctx, request, provider)` from your own `httpAction`; pass `{ tenant }` as the fourth argument to scope the event to a tenant. Read the body for your own check with `request.clone()`, because a body can be read only once.
+
+```ts
+export const filteredResendWebhook = httpAction(async (ctx, request) => {
+  // Read the body for your own check from a clone: a body can be read once.
+  const event: { type?: string; data?: { to?: string[] } } = await request
+    .clone()
+    .json();
+  const mine = event.data?.to?.some((a) => a.endsWith("@mail.example.com"));
+  if (!mine) return new Response("ignored", { status: 200 });
+  return await mail.handleWebhook(ctx, request, "resend");
+});
+```
+
 ## Sending
 
 `mail.send(ctx, input)` works from a mutation or an action and returns the message id. It validates, writes the message row and the bodies, and queues delivery; it does not wait for the provider.

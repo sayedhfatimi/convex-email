@@ -19,6 +19,7 @@ import {
 import { components, internal } from "./_generated/api";
 import {
   action,
+  httpAction,
   internalAction,
   internalMutation,
   internalQuery,
@@ -283,6 +284,19 @@ export const resubscribe = mutation({
       unsubscribed: false,
     });
   },
+});
+
+// --- Filtering webhooks in your own route -------------------------------------
+
+/** Mount it with `http.route({ path: "/email/webhook/resend", method: "POST", handler: filteredResendWebhook })`. */
+export const filteredResendWebhook = httpAction(async (ctx, request) => {
+  // Read the body for your own check from a clone: a body can be read once.
+  const event: { type?: string; data?: { to?: string[] } } = await request
+    .clone()
+    .json();
+  const mine = event.data?.to?.some((a) => a.endsWith("@mail.example.com"));
+  if (!mine) return new Response("ignored", { status: 200 });
+  return await mail.handleWebhook(ctx, request, "resend");
 });
 
 // --- Cleanup ------------------------------------------------------------------
