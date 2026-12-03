@@ -141,6 +141,7 @@ async function setup(opts: { onEvent?: boolean; defaultTenant?: string } = {}) {
   const drain = () => t.finishAllScheduledFunctions(vi.runAllTimers);
   return {
     t,
+    email,
     fake,
     config,
     sendMessage,
@@ -546,6 +547,13 @@ describe("webhooks.ingest and events.apply", () => {
     expect(rows[0]?.credentialsHandle).toBe(config.credentialsHandle);
   });
 
+  test("a request that fails verification stores no config", async () => {
+    const { ingest, setVerify, all } = await setup();
+    setVerify({ ok: false, status: 401, reason: "x" });
+    expect((await ingest([])).status).toBe(401);
+    expect(await all("config")).toHaveLength(0);
+  });
+
   test("a throwing parseWebhook returns the fixed parse error and stores nothing", async () => {
     const { ingest, fake, all } = await withMessage();
     fake.parseWebhook = () => {
@@ -693,5 +701,90 @@ describe("webhooks.ingest and events.apply", () => {
     expect((await get(idB)).status).toBe("delivered");
     expect((await get(id)).status).toBe("sent");
     expect((await all<Doc<"events">>("events"))[0]?.orphan).toBe(false);
+  });
+});
+
+describe("early events", () => {
+  /** Enqueue without draining: the provider id is not recorded yet. */
+  async function early(
+    opts: { onEvent?: boolean; message?: Record<string, unknown> } = {},
+  ) {
+    const s = await setup({ onEvent: opts.onEvent });
+    const r = await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.send.enqueue, {
+        config: s.config,
+        message: {
+          from: "Example <support@example.com>",
+          to: "a@x.io",
+          subject: "s",
+          text: "t",
+          ...opts.message,
+        },
+      } as never),
+    );
+    return { ...s, id: r.messageId as unknown as Id<"messages"> };
+  }
+
+  test("an event that arrives before the provider id is recorded is applied once the id is recorded", async () => {
+    const { ingest, all, get, id, drain } = await early({ onEvent: true });
+    await ingest([ev({ providerId: "fake-1", type: "delivered" })]);
+    const before = await all<Doc<"events">>("events");
+    expect(before).toHaveLength(1);
+    expect(before[0]).toMatchObject({ orphan: true });
+    await drain();
+    expect(await get(id)).toMatchObject({
+      status: "delivered",
+      providerId: "fake-1",
+    });
+    const rows = await all<Doc<"events">>("events");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ orphan: false, messageId: id });
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ messageId: id, type: "delivered" });
+  });
+
+  test("an early hard bounce suppresses only the recipients it named", async () => {
+    const { ingest, all, get, id, drain } = await early({
+      message: { to: ["a@x.io", "b@x.io"] },
+    });
+    await ingest([
+      ev({
+        providerId: "fake-1",
+        type: "bounced",
+        bounceType: "hard",
+        recipients: ["b@x.io"],
+      }),
+    ]);
+    await drain();
+    const rows = await all<Doc<"suppressions">>("suppressions");
+    expect(rows.map((r) => r.address)).toEqual(["b@x.io"]);
+    expect((await get(id)).status).toBe("bounced");
+  });
+
+  test("an early event from another tenant's route is not adopted", async () => {
+    const { ingest, all, get, id, drain } = await early({
+      message: { tenant: "t1" },
+    });
+    await ingest([ev({ providerId: "fake-1", type: "delivered" })], {
+      headers: {},
+      body: "{}",
+      tenant: "t2",
+    });
+    await drain();
+    const rows = await all<Doc<"events">>("events");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ orphan: true });
+    expect(rows[0]?.messageId).toBeUndefined();
+    expect((await get(id)).status).toBe("sent");
+  });
+
+  test("an adopted early event redelivered later is applied once", async () => {
+    const { ingest, all, drain } = await early({ onEvent: true });
+    await ingest([ev({ providerId: "fake-1", type: "delivered" })]);
+    await drain();
+    await ingest([ev({ providerId: "fake-1", type: "delivered" })]);
+    await drain();
+    expect(await all("events")).toHaveLength(1);
+    expect(received).toHaveLength(1);
   });
 });

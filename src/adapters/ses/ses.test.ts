@@ -252,6 +252,29 @@ describe("send", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  test("a 5xx is retryable and ambiguous", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ message: "boom" }, 503));
+    expect(await sesAdapter.send(creds, payload())).toMatchObject({
+      ok: false,
+      retryable: true,
+      ambiguous: true,
+    });
+    fetchMock.mockResolvedValue(
+      jsonResponse({ __type: "ValidationError", message: "bad" }, 400),
+    );
+    expect(await sesAdapter.send(creds, payload())).not.toHaveProperty(
+      "ambiguous",
+    );
+    fetchMock.mockResolvedValue(
+      jsonResponse({ message: "slow down" }, 429, {
+        "x-amzn-errortype": "TooManyRequestsException",
+      }),
+    );
+    expect(await sesAdapter.send(creds, payload())).not.toHaveProperty(
+      "ambiguous",
+    );
+  });
+
   test("throttling is retryable (429 and by type)", async () => {
     fetchMock.mockResolvedValue(
       jsonResponse({ message: "slow down" }, 429, {
@@ -881,6 +904,35 @@ describe("fetchInbound", () => {
     );
   });
 
+  test("a redirected inbound fetch cancels its body", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    fetchMock.mockResolvedValue(
+      new Response(body, { status: 302, headers: { location: "https://x" } }),
+    );
+    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+      "SES inbound fetch was redirected",
+    );
+    expect(cancelled).toBe(true);
+  });
+
+  test("an inbound body that errors mid-stream throws a fixed message", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.error(new Error("https://s3.example/o?X-Amz-Signature=abc"));
+      },
+    });
+    fetchMock.mockResolvedValue(new Response(body));
+    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+      /^SES inbound fetch failed$/,
+    );
+  });
+
   test("a stream that passes the cap is aborted", async () => {
     let pulls = 0;
     let cancelled = false;
@@ -1104,6 +1156,7 @@ describe("response size", () => {
     expect(await sesAdapter.send(creds, payload())).toEqual({
       ok: false,
       retryable: true,
+      ambiguous: true,
       error: "SES responded 503",
     });
   });

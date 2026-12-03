@@ -152,6 +152,44 @@ describe("send", () => {
     });
   });
 
+  test("a 5xx is retryable and ambiguous", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ message: "oops" }, 503));
+    expect(await resendAdapter.send(creds, payload())).toEqual({
+      ok: false,
+      retryable: true,
+      ambiguous: true,
+      error: "oops",
+    });
+    fetchMock.mockResolvedValueOnce(new Response("not json", { status: 500 }));
+    expect(await resendAdapter.send(creds, payload())).toEqual({
+      ok: false,
+      retryable: true,
+      ambiguous: true,
+      error: "Resend responded 500",
+    });
+  });
+
+  test("a quota 429 is not retryable, a rate-limit 429 is", async () => {
+    for (const name of ["daily_quota_exceeded", "monthly_quota_exceeded"]) {
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ name, message: "quota" }, 429),
+      );
+      expect(await resendAdapter.send(creds, payload())).toEqual({
+        ok: false,
+        retryable: false,
+        error: "quota",
+      });
+    }
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ name: "rate_limit_exceeded", message: "Slow down" }, 429),
+    );
+    expect(await resendAdapter.send(creds, payload())).toEqual({
+      ok: false,
+      retryable: true,
+      error: "Slow down",
+    });
+  });
+
   test("a concurrent idempotent request is retryable, a reused key is not", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(
@@ -703,6 +741,97 @@ describe("fetchInbound", () => {
       ([u]) => u === cdn("a1"),
     )?.[1] as RequestInit;
     expect(init.redirect).toBe("manual");
+  });
+
+  /** A body that records whether it was cancelled. */
+  function watched(status = 200, headers?: Record<string, string>) {
+    const state = { cancelled: false };
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        state.cancelled = true;
+      },
+    });
+    return { state, res: () => new Response(body, { status, headers }) };
+  }
+
+  test("a redirected or failed download cancels its body", async () => {
+    const redirect = watched(302, { location: "http://169.254.169.254/x" });
+    const failed = watched(500);
+    const receiving = watched(500);
+    const base = {
+      "https://api.resend.com/emails/receiving/7f80fedd-dca4-4a01-a8c2-565f10d6cfc4":
+        () => jsonResponse(emailWith([{ id: "a1", size: 1 }])),
+      [attUrl("a1")]: meta("a1"),
+    };
+    route({ ...base, [cdn("a1")]: redirect.res });
+    await expect(
+      resendAdapter.fetchInbound(creds, notification),
+    ).rejects.toThrow("Resend attachment download was redirected");
+    expect(redirect.state.cancelled).toBe(true);
+    route({ ...base, [cdn("a1")]: failed.res });
+    await expect(
+      resendAdapter.fetchInbound(creds, notification),
+    ).rejects.toThrow("Resend attachment download failed (500)");
+    expect(failed.state.cancelled).toBe(true);
+    route({ [EMAIL_URL]: receiving.res });
+    await expect(
+      resendAdapter.fetchInbound(creds, notification),
+    ).rejects.toThrow("Resend receiving fetch failed (500)");
+    expect(receiving.state.cancelled).toBe(true);
+  });
+
+  test("a download that errors mid-stream throws a fixed message", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.error(new Error("https://cdn.example/a?sig=SECRET"));
+      },
+    });
+    route({
+      "https://api.resend.com/emails/receiving/7f80fedd-dca4-4a01-a8c2-565f10d6cfc4":
+        () => jsonResponse(emailWith([{ id: "a1", size: 1 }])),
+      [attUrl("a1")]: meta("a1"),
+      [cdn("a1")]: () => new Response(body),
+    });
+    await expect(
+      resendAdapter.fetchInbound(creds, notification),
+    ).rejects.toThrow(/^Resend attachment download failed$/);
+  });
+
+  test("a receiving body that is not JSON throws a fixed message", async () => {
+    route({ [EMAIL_URL]: () => new Response("<html>", { status: 200 }) });
+    await expect(
+      resendAdapter.fetchInbound(creds, notification),
+    ).rejects.toThrow(/^Resend receiving fetch failed$/);
+  });
+
+  test("a hex or exponent size string counts as unknown", async () => {
+    route({
+      "https://api.resend.com/emails/receiving/7f80fedd-dca4-4a01-a8c2-565f10d6cfc4":
+        () =>
+          jsonResponse({
+            ...receivingEmail,
+            attachments: [
+              {
+                id: "a1",
+                filename: "a1.bin",
+                content_type: "application/octet-stream",
+                size: "1e9",
+              },
+            ],
+          }),
+      [attUrl("a1")]: () =>
+        jsonResponse({
+          ...receivingAttachment,
+          id: "a1",
+          size: 1,
+          download_url: cdn("a1"),
+        }),
+      [cdn("a1")]: () => new Response("x"),
+    });
+    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    expect(parsed.attachments).toHaveLength(1);
+    expect(parsed.truncated).toBeUndefined();
   });
 
   test("stops after 100 attachments and flags truncated", async () => {

@@ -55,8 +55,13 @@ async function setup() {
   };
   const inComponent = <T>(f: (ctx: Ctx) => Promise<T>) =>
     (t as unknown as InComponent).runInComponent("email", f);
-  const cleanup = (olderThanMs: number) =>
-    t.run(async (ctx) => ctx.runMutation(email.cleanup.run, { olderThanMs }));
+  const cleanup = (olderThanMs: number, purge?: boolean) =>
+    t.run(async (ctx) =>
+      ctx.runMutation(
+        email.cleanup.run,
+        purge === undefined ? { olderThanMs } : { olderThanMs, purge },
+      ),
+    );
   return { t, email, config, inComponent, cleanup };
 }
 
@@ -413,5 +418,420 @@ describe("cleanup.run", () => {
     });
     expect(await cleanup(DAY)).toEqual({ removed: 1, more: false });
     expect(await bodies()).toBeUndefined();
+  });
+
+  describe("purge", () => {
+    type InComponentFn = <T>(f: (ctx: Ctx) => Promise<T>) => Promise<T>;
+    type Row = Record<string, unknown> & { _id: string };
+    const rows = async (inComponent: InComponentFn, table: string) =>
+      (await inComponent((ctx) => ctx.db.query(table).collect())) as Row[];
+    const ids = async (inComponent: InComponentFn, table: string) =>
+      (await rows(inComponent, table)).map((r) => r._id).sort();
+    const files = async (inComponent: InComponentFn) =>
+      (await inComponent((ctx) => ctx.db.system.query("_storage").collect()))
+        .length;
+    let e = 0;
+    const event = (messageId: string, over: Record<string, unknown> = {}) => {
+      e += 1;
+      return {
+        messageId,
+        provider: "resend",
+        providerId: `p-${messageId}`,
+        providerEventId: `e${e}`,
+        type: "delivered",
+        at: 0,
+        orphan: false,
+        ...over,
+      };
+    };
+    const orphan = (providerId: string) => {
+      e += 1;
+      // Shaped as 0.1.1 stored it: no `recipients`, no `rfcMessageId`.
+      return {
+        provider: "resend",
+        providerId,
+        providerEventId: `e${e}`,
+        type: "delivered",
+        at: 0,
+        orphan: true,
+      };
+    };
+    const attach = async (ctx: Ctx, messageId: string) =>
+      await ctx.db.insert("attachments", {
+        messageId,
+        storageId: await ctx.storage.store(new Blob(["file"])),
+        filename: "a.txt",
+        contentType: "text/plain",
+        size: 4,
+        disposition: "attachment",
+      });
+    /** One message per final status, each with a body; `sent` has two events and an attachment. */
+    const finalMessages = (inComponent: InComponentFn) =>
+      inComponent(async (ctx) => {
+        let sent = "";
+        for (const status of [
+          "test",
+          "suppressed",
+          "sent",
+          "delivery_delayed",
+          "delivered",
+          "bounced",
+          "complained",
+          "failed",
+          "rejected",
+        ]) {
+          const id = await insertMessage(ctx, { status }, true);
+          if (status === "sent") sent = id;
+        }
+        await ctx.db.insert("events", event(sent));
+        await ctx.db.insert("events", event(sent));
+        await attach(ctx, sent);
+      });
+
+    test("purge deletes final outbound messages with their events, attachments and bodies", async () => {
+      const { inComponent, cleanup } = await setup();
+      await finalMessages(inComponent);
+      vi.advanceTimersByTime(2 * DAY);
+      // Nine bodies and the attachment file, taken by the body pass first.
+      expect(await cleanup(DAY, true)).toEqual({ removed: 10, more: false });
+      expect(await rows(inComponent, "messages")).toHaveLength(0);
+      expect(await rows(inComponent, "events")).toHaveLength(0);
+      expect(await rows(inComponent, "attachments")).toHaveLength(0);
+      expect(await files(inComponent)).toBe(0);
+    });
+
+    test("without purge nothing is deleted", async () => {
+      const { inComponent, cleanup } = await setup();
+      await finalMessages(inComponent);
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY)).toEqual({ removed: 10, more: false });
+      expect(await rows(inComponent, "messages")).toHaveLength(9);
+      expect(await rows(inComponent, "events")).toHaveLength(2);
+    });
+
+    test("in-flight outbound messages survive a purge", async () => {
+      const { inComponent, cleanup } = await setup();
+      await inComponent(async (ctx) => {
+        for (const status of ["queued", "sending"]) {
+          const id = await insertMessage(ctx, { status }, true);
+          await ctx.db.insert("events", event(id));
+        }
+      });
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      expect(await rows(inComponent, "messages")).toHaveLength(2);
+      expect(await rows(inComponent, "events")).toHaveLength(2);
+      expect(await files(inComponent)).toBe(2);
+    });
+
+    test("a stale delivery_delayed message is purged", async () => {
+      const { inComponent, cleanup } = await setup();
+      const { fresh } = await inComponent(async (ctx) => {
+        const stale = await insertMessage(ctx, { status: "delivery_delayed" });
+        // Updated after the cut-off once the clock moves on.
+        const fresh = await insertMessage(ctx, {
+          status: "delivery_delayed",
+          updatedAt: Date.now() + 2 * DAY,
+        });
+        await ctx.db.insert("events", event(stale));
+        await ctx.db.insert("events", event(fresh));
+        return { stale, fresh };
+      });
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      expect(await ids(inComponent, "messages")).toEqual([fresh]);
+      expect(
+        (await rows(inComponent, "events")).map((r) => r.messageId),
+      ).toEqual([fresh]);
+    });
+
+    test("a message updated after the cut-off survives", async () => {
+      const { inComponent, cleanup } = await setup();
+      const id = await inComponent(async (ctx) => {
+        const id = await insertMessage(
+          ctx,
+          { status: "sent", updatedAt: Date.now() + 2 * DAY },
+          true,
+        );
+        await ctx.db.insert("events", event(id));
+        return id;
+      });
+      vi.advanceTimersByTime(2 * DAY);
+      // Created before the cut-off, so the body pass still takes its body.
+      expect(await cleanup(DAY, true)).toEqual({ removed: 1, more: false });
+      expect(await ids(inComponent, "messages")).toEqual([id]);
+      expect(await rows(inComponent, "events")).toHaveLength(1);
+    });
+
+    test("handled inbound goes with its message, raw MIME and attachments; other states stay", async () => {
+      const { inComponent, cleanup } = await setup();
+      const made = await inComponent(async (ctx) => {
+        const make = async (state: string) => {
+          const rawStorageId = await ctx.storage.store(new Blob(["raw"]));
+          const messageId = await insertMessage(
+            ctx,
+            { direction: "inbound", status: "received" },
+            true,
+          );
+          const id = await ctx.db.insert("inbound", {
+            provider: "raw",
+            state,
+            messageId,
+            rawStorageId,
+          });
+          await link(ctx, messageId, id);
+          return { id, messageId };
+        };
+        const handled = await make("handled");
+        await attach(ctx, handled.messageId);
+        return {
+          handled,
+          kept: [
+            await make("unhandled"),
+            await make("failed"),
+            await make("received"),
+          ],
+        };
+      });
+      vi.advanceTimersByTime(2 * DAY);
+      // The handled message's body, raw MIME and attachment file.
+      expect(await cleanup(DAY, true)).toEqual({ removed: 3, more: false });
+      expect(await ids(inComponent, "inbound")).toEqual(
+        made.kept.map((k) => k.id).sort(),
+      );
+      expect(await ids(inComponent, "messages")).toEqual(
+        made.kept.map((k) => k.messageId).sort(),
+      );
+      expect(await rows(inComponent, "attachments")).toHaveLength(0);
+      // Each kept message still has its body and raw MIME.
+      expect(await files(inComponent)).toBe(6);
+    });
+
+    test("a handled duplicate row is deleted without the original's message", async () => {
+      const { inComponent, cleanup } = await setup();
+      const made = await inComponent(async (ctx) => {
+        const messageId = await insertMessage(
+          ctx,
+          { direction: "inbound", status: "received" },
+          true,
+        );
+        const original = await ctx.db.insert("inbound", {
+          provider: "raw",
+          state: "unhandled",
+          messageId,
+        });
+        await link(ctx, messageId, original);
+        await ctx.db.insert("inbound", {
+          provider: "raw",
+          state: "handled",
+          messageId,
+          appNote: "duplicate of a stored message with the same Message-ID",
+        });
+        return { messageId, original };
+      });
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      expect(await ids(inComponent, "inbound")).toEqual([made.original]);
+      const messages = await rows(inComponent, "messages");
+      expect(messages.map((m) => m._id)).toEqual([made.messageId]);
+      expect(messages[0]?.textStorageId).toBeDefined();
+    });
+
+    test("suppressions and unsubscribes survive a purge", async () => {
+      const { inComponent, cleanup } = await setup();
+      const messageId = await inComponent(async (ctx) => {
+        const messageId = await insertMessage(ctx, { status: "bounced" });
+        await ctx.db.insert("suppressions", {
+          address: "a@example.org",
+          reason: "hard_bounce",
+          sourceMessageId: messageId,
+          createdAt: Date.now(),
+        });
+        await ctx.db.insert("unsubscribes", {
+          address: "a@example.org",
+          category: "newsletter",
+          createdAt: Date.now(),
+        });
+        return messageId;
+      });
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      expect(await rows(inComponent, "messages")).toHaveLength(0);
+      const suppressions = await rows(inComponent, "suppressions");
+      expect(suppressions).toHaveLength(1);
+      // It keeps the id of a message that is gone.
+      expect(suppressions[0]?.sourceMessageId).toBe(messageId);
+      expect(await rows(inComponent, "unsubscribes")).toHaveLength(1);
+    });
+
+    test("orphan events older than the cut-off go", async () => {
+      const { inComponent, cleanup } = await setup();
+      await inComponent((ctx) => ctx.db.insert("events", orphan("old")));
+      vi.advanceTimersByTime(2 * DAY);
+      await inComponent((ctx) => ctx.db.insert("events", orphan("new")));
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      expect(
+        (await rows(inComponent, "events")).map((r) => r.providerId),
+      ).toEqual(["new"]);
+    });
+
+    test("purge deletes rows whose bodies were already purged", async () => {
+      const { inComponent, cleanup } = await setup();
+      await inComponent((ctx) => insertMessage(ctx, { status: "sent" }, true));
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY)).toEqual({ removed: 1, more: false });
+      expect(await rows(inComponent, "messages")).toHaveLength(1);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      expect(await rows(inComponent, "messages")).toHaveLength(0);
+    });
+
+    const sending = async () => {
+      const s = await setup();
+      const enqueue = async (over: Record<string, unknown> = {}) =>
+        (
+          await s.t.run(async (ctx) =>
+            ctx.runMutation(s.email.send.enqueue, {
+              config: s.config,
+              message: {
+                from: "me@example.com",
+                to: "a@example.org",
+                subject: "s",
+                text: "t",
+                ...over,
+              },
+            } as never),
+          )
+        ).messageId as string;
+      const drain = () => s.t.finishAllScheduledFunctions(vi.runAllTimers);
+      const message = async (id: string) =>
+        (await rows(s.inComponent, "messages")).find((m) => m._id === id) as
+          | {
+              rfcMessageId: string;
+              threadId: string;
+              references: string[];
+              providerId?: string;
+              status: string;
+            }
+          | undefined;
+      return { ...s, enqueue, drain, message };
+    };
+
+    test("after a purge a reply to a purged message starts a new thread", async () => {
+      const { inComponent, cleanup, enqueue, drain, message } = await sending();
+      const a = await enqueue();
+      const b = await enqueue({ inReplyTo: a });
+      await drain();
+      const aRfc = (await message(a))?.rfcMessageId;
+      // Read B's Message-ID now: the purge deletes the row.
+      const bRow = await message(b);
+      expect(bRow?.status).toBe("sent");
+      expect(bRow?.threadId).toBe(aRfc);
+      const bRfc = bRow?.rfcMessageId as string;
+      vi.advanceTimersByTime(2 * DAY);
+      expect((await cleanup(DAY, true)).more).toBe(false);
+      expect(await rows(inComponent, "messages")).toHaveLength(0);
+
+      const c = await message(await enqueue({ inReplyTo: bRfc }));
+      // Before the purge this would have been `[A, B]` and A's thread.
+      expect(c?.references).toEqual([bRfc]);
+      expect(c?.threadId).toBe(bRfc);
+      await expect(enqueue({ inReplyTo: b })).rejects.toThrow(
+        /no such message/,
+      );
+    });
+
+    test("a young reply keeps its thread after the root is purged", async () => {
+      const { inComponent, cleanup, enqueue, drain, message } = await sending();
+      const a = await enqueue();
+      await drain();
+      const aRfc = (await message(a))?.rfcMessageId;
+      vi.advanceTimersByTime(2 * DAY);
+      const b = await enqueue({ inReplyTo: a });
+      await drain();
+      expect((await cleanup(DAY, true)).more).toBe(false);
+      expect(await ids(inComponent, "messages")).toEqual([b]);
+      const c = await message(await enqueue({ inReplyTo: b }));
+      expect(c?.threadId).toBe(aRfc);
+    });
+
+    test("a late event for a purged message becomes an orphan that a later purge removes", async () => {
+      const { t, email, inComponent, cleanup, enqueue, drain, message } =
+        await sending();
+      const a = await enqueue();
+      await drain();
+      const providerId = (await message(a))?.providerId;
+      expect(providerId).toEqual(expect.any(String));
+      vi.advanceTimersByTime(2 * DAY);
+      expect((await cleanup(DAY, true)).more).toBe(false);
+      expect(await rows(inComponent, "messages")).toHaveLength(0);
+
+      await t.run(async (ctx) => {
+        await ctx.runMutation(
+          (email as unknown as { events: { apply: never } }).events.apply,
+          {
+            provider: "resend",
+            events: [
+              {
+                providerId,
+                providerEventId: "late-1",
+                type: "delivered",
+                at: Date.now(),
+                recipients: ["a@example.org"],
+              },
+            ],
+          } as never,
+        );
+      });
+      const events = await rows(inComponent, "events");
+      expect(events).toHaveLength(1);
+      expect(events[0]?.orphan).toBe(true);
+      expect(events[0]?.messageId).toBeUndefined();
+
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      expect(await rows(inComponent, "events")).toHaveLength(0);
+    });
+
+    test("repeated calls drain with more", async () => {
+      const { inComponent, cleanup } = await setup();
+      await inComponent(async (ctx) => {
+        for (let i = 0; i < 250; i++) {
+          // Bodies already gone, so the body pass leaves the row budget whole.
+          const id = await insertMessage(ctx, {
+            status: "sent",
+            bodiesPurgedAt: 1,
+          });
+          await ctx.db.insert("events", event(id));
+        }
+      });
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: true });
+      expect(await rows(inComponent, "messages")).toHaveLength(50);
+      expect(await rows(inComponent, "events")).toHaveLength(50);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      expect(await rows(inComponent, "messages")).toHaveLength(0);
+      expect(await rows(inComponent, "events")).toHaveLength(0);
+    });
+
+    test("repeated calls drain with more: a message with more events than one call deletes", async () => {
+      const { inComponent, cleanup } = await setup();
+      await inComponent(async (ctx) => {
+        const id = await insertMessage(ctx, {
+          status: "sent",
+          bodiesPurgedAt: 1,
+        });
+        for (let i = 0; i < 1500; i++) {
+          await ctx.db.insert("events", event(id));
+        }
+      });
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: true });
+      // The events deleted so far stay deleted; the row waits for the rest.
+      expect(await rows(inComponent, "messages")).toHaveLength(1);
+      expect(await rows(inComponent, "events")).toHaveLength(500);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      expect(await rows(inComponent, "messages")).toHaveLength(0);
+      expect(await rows(inComponent, "events")).toHaveLength(0);
+    });
   });
 });

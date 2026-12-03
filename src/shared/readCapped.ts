@@ -37,3 +37,12 @@ export async function readCapped(
   }
   return out.buffer;
 }
+
+/** Cancels an unread body so the connection is released; never throws. */
+export async function discardBody(res: Response): Promise<void> {
+  try {
+    await res.body?.cancel();
+  } catch {
+    // Nothing to release.
+  }
+}

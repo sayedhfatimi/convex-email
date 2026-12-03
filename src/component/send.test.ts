@@ -439,6 +439,33 @@ describe("send.enqueue", () => {
     ).toHaveLength(0);
   });
 
+  test("an address containing a quote or semicolon is rejected", async () => {
+    const t = setup();
+    for (const addr of ['a"b@x.io', "a;b@x.io"]) {
+      for (const field of ["to", "cc", "bcc", "replyTo"]) {
+        const m = field === "to" ? { to: addr } : { [field]: addr };
+        await expect(
+          send(t, m),
+          `${field}: ${JSON.stringify(addr)}`,
+        ).rejects.toThrow(/valid address/);
+      }
+      await expect(
+        send(t, { from: addr }),
+        `from: ${JSON.stringify(addr)}`,
+      ).rejects.toThrow(/valid address/);
+    }
+    expect(
+      await t.run((ctx) => ctx.db.query("messages").collect()),
+    ).toHaveLength(0);
+    expect(
+      await t.run((ctx) => ctx.db.system.query("_storage").collect()),
+    ).toHaveLength(0);
+    // A quoted display name is still fine: only the bare address is checked.
+    expect((await send(t, { to: '"Smith, J" <j@x.io>' })).status).toBe(
+      "queued",
+    );
+  });
+
   test("rejects header injection and invalid header names", async () => {
     const t = setup();
     await expect(send(t, { subject: "a\r\nBcc: x@y.io" })).rejects.toThrow(

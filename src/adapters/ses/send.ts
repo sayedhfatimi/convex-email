@@ -202,5 +202,9 @@ export async function sendViaSes(
   ).slice(0, 500);
   const retryable =
     res.status === 429 || res.status >= 500 || THROTTLED.has(type);
+  // A 5xx may follow an acceptance, so the message may already be delivered.
+  if (res.status >= 500) {
+    return { ok: false, retryable, ambiguous: true, error: message };
+  }
   return { ok: false, retryable, error: message };
 }

@@ -6,12 +6,16 @@ import { type MutationCtx, mutation } from "./_generated/server.js";
 const BATCH = 200;
 /** Attachment rows deleted per call, across all messages. */
 const ATTACHMENT_BUDGET = 1000;
+/** Events deleted per call by a purge, across messages and orphans. */
+const EVENT_BUDGET = 1000;
 
 /**
  * Outbound statuses whose bodies may go. `queued` and `sending` still need
  * theirs; `received` is inbound, which is driven from its `inbound` row.
  * Scanning these through an index (never filtering after the read) means a
- * pile of ineligible rows can never starve the rows behind them.
+ * pile of ineligible rows can never starve the rows behind them. A purge
+ * deletes messages in these statuses: a delivery still delayed after the
+ * retention period never resolves.
  */
 const PURGEABLE: Doc<"messages">["status"][] = [
   "test",
@@ -25,7 +29,7 @@ const PURGEABLE: Doc<"messages">["status"][] = [
   "rejected",
 ];
 
-type Budget = { messages: number; attachments: number };
+type Budget = { messages: number; attachments: number; events: number };
 
 /**
  * Remove stored bodies and attachment files of messages older than
@@ -34,17 +38,27 @@ type Budget = { messages: number; attachments: number };
  * it). Attachments stored but never linked to a message and older than the
  * cut-off go too. Bounded per call: when `more` is true, call it again.
  * `removed` counts stored files deleted.
+ *
+ * With `purge`, the rows go as well: outbound messages in a final status not
+ * updated since the cut-off (with their events and attachments), handled
+ * inbound rows (with the message each one stored), and orphan events. Never
+ * `queued` or `sending` messages, inbound rows in any other state,
+ * suppressions or unsubscribes.
  */
 export const run = mutation({
-  args: { olderThanMs: v.number() },
+  args: { olderThanMs: v.number(), purge: v.optional(v.boolean()) },
   returns: v.object({ removed: v.number(), more: v.boolean() }),
-  handler: async (ctx, { olderThanMs }) => {
+  handler: async (ctx, { olderThanMs, purge }) => {
     if (!Number.isFinite(olderThanMs) || olderThanMs < 0) {
       throw new Error("olderThanMs must be a non-negative number");
     }
     const now = Date.now();
     const cutoff = now - olderThanMs;
-    const budget: Budget = { messages: BATCH, attachments: ATTACHMENT_BUDGET };
+    const budget: Budget = {
+      messages: BATCH,
+      attachments: ATTACHMENT_BUDGET,
+      events: EVENT_BUDGET,
+    };
     let removed = 0;
     let more = false;
 
@@ -106,6 +120,7 @@ export const run = mutation({
         ) {
           const n = await purgeMessage(ctx, message, now, budget);
           if (n === null) {
+            stop = true;
             more = true;
             break;
           }
@@ -129,15 +144,153 @@ export const run = mutation({
     if (loose.length > looseLimit) more = true;
     removed += await deleteAttachments(ctx, loose.slice(0, looseLimit));
 
+    if (purge) {
+      // Only on a budget the passes above left intact; otherwise the next
+      // call gets to it.
+      if (!stop && budget.messages > 0 && budget.attachments > 0) {
+        const r = await purgeRows(ctx, cutoff, budget);
+        removed += r.removed;
+        if (r.more) more = true;
+      } else {
+        more = true;
+      }
+    }
+
     return { removed, more };
   },
 });
+
+/**
+ * The purge passes, in order: final outbound messages, handled inbound
+ * rows, orphan events. A pass that runs out of budget mid-way ends the
+ * purge for this call.
+ */
+async function purgeRows(
+  ctx: MutationCtx,
+  cutoff: number,
+  budget: Budget,
+): Promise<{ removed: number; more: boolean }> {
+  let removed = 0;
+  let more = false;
+
+  // Outbound, by the last time anything happened to the message.
+  for (const status of PURGEABLE) {
+    const limit = budget.messages;
+    if (limit <= 0) {
+      more = true;
+      break;
+    }
+    const rows = await ctx.db
+      .query("messages")
+      .withIndex("by_status_updatedAt", (q) =>
+        q.eq("status", status).lt("updatedAt", cutoff),
+      )
+      .take(limit + 1);
+    if (rows.length > limit) more = true;
+    for (const message of rows.slice(0, limit)) {
+      const n = await deleteMessage(ctx, message, budget);
+      if (n === null) return { removed, more: true };
+      removed += n;
+    }
+  }
+
+  // Inbound the app has handled. A duplicate row deletes only itself: the
+  // message belongs to the row that stored it.
+  const inboundLimit = budget.messages;
+  if (inboundLimit <= 0) return { removed, more: true };
+  const inbound = await ctx.db
+    .query("inbound")
+    .withIndex("by_state", (q) =>
+      q.eq("state", "handled").lt("_creationTime", cutoff),
+    )
+    .take(inboundLimit + 1);
+  if (inbound.length > inboundLimit) more = true;
+  for (const row of inbound.slice(0, inboundLimit)) {
+    const message = row.messageId ? await ctx.db.get(row.messageId) : null;
+    if (message && message.inboundId === row._id) {
+      const n = await deleteMessage(ctx, message, budget);
+      if (n === null) return { removed, more: true };
+      removed += n;
+    }
+    if (row.rawStorageId !== undefined) {
+      await ctx.storage.delete(row.rawStorageId);
+      removed += 1;
+    }
+    await ctx.db.delete(row._id);
+  }
+
+  // Orphan events, with what is left of the event budget.
+  const orphanLimit = budget.events;
+  const orphans = await ctx.db
+    .query("events")
+    .withIndex("by_orphan", (q) =>
+      q.eq("orphan", true).lt("_creationTime", cutoff),
+    )
+    .take(orphanLimit + 1);
+  if (orphans.length > orphanLimit) more = true;
+  for (const event of orphans.slice(0, orphanLimit)) {
+    await ctx.db.delete(event._id);
+  }
+  budget.events -= Math.min(orphans.length, orphanLimit);
+
+  return { removed, more };
+}
 
 /** Returns files deleted, or null when the attachment budget is out. */
 async function purgeMessage(
   ctx: MutationCtx,
   message: Doc<"messages">,
   now: number,
+  budget: Budget,
+): Promise<number | null> {
+  const removed = await deleteFiles(ctx, message, budget);
+  if (removed === null) return null;
+  await ctx.db.patch(message._id, {
+    htmlStorageId: undefined,
+    textStorageId: undefined,
+    bodiesPurgedAt: now,
+  });
+  budget.messages -= 1;
+  return removed;
+}
+
+/**
+ * Deletes a message with its events, attachments and bodies. Returns files
+ * deleted, or null when a budget runs out: events deleted by then stay
+ * deleted, and the row stays for the next call.
+ */
+async function deleteMessage(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
+  budget: Budget,
+): Promise<number | null> {
+  const events = await ctx.db
+    .query("events")
+    .withIndex("by_message", (q) => q.eq("messageId", message._id))
+    .take(budget.events + 1);
+  for (const event of events.slice(0, budget.events)) {
+    await ctx.db.delete(event._id);
+  }
+  if (events.length > budget.events) {
+    budget.events = 0;
+    return null;
+  }
+  budget.events -= events.length;
+  const removed = await deleteFiles(ctx, message, budget);
+  if (removed === null) return null;
+  await ctx.db.delete(message._id);
+  budget.messages -= 1;
+  return removed;
+}
+
+/**
+ * Deletes a message's attachments (rows and files) and stored bodies,
+ * leaving the row to the caller. Returns files deleted, or null, with
+ * nothing deleted, when the attachment budget is out.
+ */
+async function deleteFiles(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
   budget: Budget,
 ): Promise<number | null> {
   const attachments = await ctx.db
@@ -152,12 +305,6 @@ async function purgeMessage(
     await ctx.storage.delete(id);
     removed += 1;
   }
-  await ctx.db.patch(message._id, {
-    htmlStorageId: undefined,
-    textStorageId: undefined,
-    bodiesPurgedAt: now,
-  });
-  budget.messages -= 1;
   return removed;
 }
 

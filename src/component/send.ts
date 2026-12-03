@@ -13,7 +13,7 @@ import {
 } from "../shared/validators.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
-import { upsertConfig } from "./config.js";
+import { getConfig, upsertConfig } from "./config.js";
 import { enqueueDelivery } from "./deliver.js";
 import { isSuppressed, isUnsubscribed } from "./suppression.js";
 
@@ -81,9 +81,12 @@ function noControl(label: string, value: string, allowTab = false) {
   }
 }
 
-/** One `@` with a non-empty local part and domain, no control or whitespace. */
+/**
+ * One `@` with a non-empty local part and domain; no control character,
+ * whitespace, `<`, `>`, `,`, `"` or `;`.
+ */
 function validAddress(a: string): boolean {
-  if (hasControl(a) || /[\s<>,]/.test(a)) return false;
+  if (hasControl(a) || /[\s<>,";]/.test(a)) return false;
   const at = a.indexOf("@");
   return at > 0 && at === a.lastIndexOf("@") && at < a.length - 1;
 }
@@ -335,11 +338,8 @@ export const enqueue = mutation({
     // Every To dropped: the rest are not sent a message with no To.
     if (remaining.length === 0 || (toList.length > 0 && to.length === 0)) {
       status = "suppressed";
-    } else if (config.testMode) {
-      const allow = new Set(config.testAllowlist.map(normalizeAddress));
-      status = remaining.every((a) => allow.has(a)) ? "queued" : "test";
     } else {
-      status = "queued";
+      status = blockedByTestMode(config, remaining) ? "test" : "queued";
     }
 
     const now = Date.now();
@@ -389,6 +389,19 @@ export const enqueue = mutation({
 });
 
 /**
+ * Test mode: true when it is on and any recipient is outside the allowlist,
+ * so nothing may leave. No config means test mode was never set: not blocked.
+ */
+function blockedByTestMode(
+  config: { testMode: boolean; testAllowlist: string[] } | null,
+  recipients: string[],
+): boolean {
+  if (!config?.testMode) return false;
+  const allow = new Set(config.testAllowlist.map(normalizeAddress));
+  return !recipients.every((a) => allow.has(normalizeAddress(a)));
+}
+
+/**
  * Queue a `failed` outbound message again, on its own stream's pool. Any
  * other status is refused, and so is a failure the provider reported after
  * accepting the message (it has a provider id): send that one anew. A
@@ -396,12 +409,18 @@ export const enqueue = mutation({
  * may already have arrived, so it is refused unless `force` is set. The
  * suppression and unsubscribe checks run again, as at enqueue: recipients
  * suppressed or unsubscribed since move to `suppressedRecipients`, and a
- * message left with no To is `suppressed` rather than queued. Returns the
- * resulting status.
+ * message left with no To is `suppressed` rather than queued. Test mode
+ * applies again from the stored config, as on a first send: a message with a
+ * recipient outside the allowlist becomes `test` and nothing is sent. A retry
+ * that queues clears `deliveryAmbiguous`. Returns the resulting status.
  */
 export const retry = mutation({
   args: { messageId: v.id("messages"), force: v.optional(v.boolean()) },
-  returns: v.union(v.literal("queued"), v.literal("suppressed")),
+  returns: v.union(
+    v.literal("queued"),
+    v.literal("suppressed"),
+    v.literal("test"),
+  ),
   handler: async (ctx, { messageId, force }) => {
     const message = await ctx.db.get(messageId);
     if (!message) throw new Error("no such message");
@@ -445,11 +464,20 @@ export const retry = mutation({
       ...dropped,
     ]);
     // Same rule as enqueue: no To left means the rest are not sent.
-    const status =
+    let status: "queued" | "suppressed" | "test";
+    if (
       (message.to.length > 0 && to.length === 0) ||
       to.length + cc.length + bcc.length === 0
-        ? "suppressed"
+    ) {
+      status = "suppressed";
+    } else {
+      status = blockedByTestMode(
+        await getConfig(ctx),
+        unique([...to, ...cc, ...bcc]),
+      )
+        ? "test"
         : "queued";
+    }
     await ctx.db.patch(messageId, {
       status,
       to,
@@ -457,6 +485,7 @@ export const retry = mutation({
       bcc,
       suppressedRecipients,
       error: undefined,
+      ...(status === "queued" ? { deliveryAmbiguous: undefined } : {}),
       updatedAt: Date.now(),
     });
     if (status === "queued") {

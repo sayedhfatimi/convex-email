@@ -24,8 +24,6 @@ export const ingest = action({
   },
   returns: v.object({ status: v.number(), body: v.string() }),
   handler: async (ctx, { config, provider, request }): Promise<Reply> => {
-    await ctx.runMutation(internal.config.upsert, { config });
-
     // The route's tenant, else the app's default (config, not payload).
     const tenant = request.tenant ?? config.defaultTenant;
 
@@ -64,6 +62,10 @@ export const ingest = action({
     } catch {
       return PARSE_ERROR;
     }
+
+    // Stored only now: a request that failed verification or parsing never
+    // writes the caller-supplied config.
+    await ctx.runMutation(internal.config.upsert, { config });
 
     if (parsed.events.length > 0) {
       await ctx.runMutation(internal.events.apply, {

@@ -203,14 +203,16 @@ export class Email {
    * and reported the failure afterwards. When an attempt got no answer from
    * the provider (a network error or timeout) the message may already have
    * been delivered: that is refused unless `force` is set. Suppression and
-   * unsubscribes are checked again; returns `queued`, or `suppressed` when no
-   * To recipient remains.
+   * unsubscribes are checked again, and test mode is applied again from the
+   * stored config. Returns `queued`, `suppressed` when no To recipient
+   * remains, or `test` when test mode is on and a recipient is not in the
+   * allowlist (nothing is sent). A retry that queues clears `deliveryAmbiguous`.
    */
   async retrySend(
     ctx: RunMutationCtx,
     id: MessageId,
     opts: { force?: boolean } = {},
-  ): Promise<"queued" | "suppressed"> {
+  ): Promise<"queued" | "suppressed" | "test"> {
     return await asMutation(ctx).runMutation(this.component.send.retry, {
       messageId: id,
       ...(opts.force ? { force: true } : {}),
@@ -336,23 +338,38 @@ export class Email {
         if (tenantFromRequest === null) return plain(400, "invalid tenant");
         tenant = tenantFromRequest;
       }
-      try {
-        const headers: Record<string, string> = {};
-        request.headers.forEach((value, key) => {
-          headers[key.toLowerCase()] = value;
-        });
-        const body = await request.text();
-        const reply = await ctx.runAction(this.component.webhooks.ingest, {
-          config: await this.config(),
-          provider,
-          request: { headers, body, tenant },
-        });
-        return plain(reply.status, reply.body);
-      } catch {
-        // Nothing from the failure leaves: it may name a credential.
-        return plain(500, "webhook error");
-      }
+      return await this.handleWebhook(ctx, request, provider, { tenant });
     });
+  }
+
+  /**
+   * Handle one provider webhook request: what `webhookHandler` does after it
+   * has resolved the tenant. Call it from your own `httpAction` to filter or
+   * route requests first. A body can be read only once, so read it for your
+   * own check from `request.clone()`.
+   */
+  async handleWebhook(
+    ctx: RunActionCtx,
+    request: Request,
+    provider: ProviderName,
+    opts: { tenant?: string } = {},
+  ): Promise<Response> {
+    try {
+      const headers: Record<string, string> = {};
+      request.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+      const body = await request.text();
+      const reply = await ctx.runAction(this.component.webhooks.ingest, {
+        config: await this.config(),
+        provider,
+        request: { headers, body, tenant: opts.tenant },
+      });
+      return plain(reply.status, reply.body);
+    } catch {
+      // Nothing from the failure leaves: it may name a credential.
+      return plain(500, "webhook error");
+    }
   }
 
   /**
@@ -497,11 +514,15 @@ export class Email {
 
   /**
    * Remove bodies and attachment files older than `olderThanMs`, keeping
-   * message rows and events. Bounded per call: schedule it again while `more`.
+   * message rows and events. With `purge: true`, also delete the rows:
+   * outbound messages in a final status not updated since the cut-off (with
+   * their events), handled inbound mail, and orphan events; never `queued`
+   * or `sending` messages, unhandled or failed inbound mail, suppressions or
+   * unsubscribes. Global and bounded per call: call it again while `more`.
    */
   async cleanup(
     ctx: RunMutationCtx,
-    a: { olderThanMs: number },
+    a: { olderThanMs: number; purge?: boolean },
   ): Promise<{ removed: number; more: boolean }> {
     return await asMutation(ctx).runMutation(this.component.cleanup.run, a);
   }

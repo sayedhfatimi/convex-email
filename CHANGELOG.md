@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+Upgrading from 0.1.1: the schema changes are additive (optional fields and new indexes), so no data migration is needed.
+
+### Added
+
+- `cleanup({ olderThanMs, purge: true })` also deletes rows: outbound messages in a final status not updated since the cut-off (with their events and attachments), handled inbound rows (with the message each stored and its raw MIME) and orphan events. It never touches `queued` or `sending` messages, inbound mail that is received, fetched, unhandled or failed, suppressions or unsubscribes. Costs: a reply to a purged message no longer threads, a purged inbound row no longer de-duplicates a redelivery, and an `idempotencyKey` of a purged message can be used again. Without `purge`, `cleanup` is unchanged.
+- `Email.handleWebhook(ctx, request, provider, { tenant? })`: handle one provider webhook from your own `httpAction`, to filter or route requests first (for example on a shared provider account). `webhookHandler` now calls it.
+
+### Fixed
+
+- A delivery event that arrives before the send is recorded (a fast provider can report one first) is held and applied once the send is recorded, instead of being stored as an orphan and lost (events stored as orphans by 0.1.1 are not re-applied; only events that arrive early under 0.1.2 are adopted).
+- A provider 5xx now marks the message `deliveryAmbiguous` (the provider may have it) and is still retried.
+- `retrySend` clears `deliveryAmbiguous` when it requeues the message.
+- `retrySend` applies test mode again from the stored config and can now return `test` (the return type widens from `queued | suppressed` to `queued | suppressed | test`); nothing is sent in that case.
+- A provider acceptance that `run` could not record is recorded by its completion step; a result with no recordable provider id ends the message `failed` and `deliveryAmbiguous` (`RECORD_FAILED`) instead of leaving it `sending`.
+- Resend's daily or monthly quota error fails the message at once instead of being retried.
+- Addresses containing `"` or `;` are rejected in `from`, `to`, `cc`, `bcc` and `replyTo`, before anything is stored.
+- The runtime config is stored only after a webhook request is verified and parsed, or an unsubscribe token verifies: a request or token that fails verification writes nothing.
+- Resend inbound sizes given as strings accept digits only.
+
+### Security
+
+- Stored and thrown provider error text keeps only its first line (so no stack frames), replaces URLs with a query string by `[url]`, and drops encoded (for example base64) echoes of secrets.
+- A failed inbound fetch or attachment download is recorded with fixed text (at most the HTTP status), never text from the provider's response.
+
+### Documentation
+
+- The README leads with receiving: a "Why convex-email" summary, a link to the live demo (coming soon), and a "Build a mailbox" walkthrough (store inbound mail by thread, list a thread, read the cleaned body, reply in thread, the `handled` flag, and what the app owns).
+- Idempotency-key replays: a second `send` with the same key returns the first message whatever its content; the content is not compared.
+- README samples are no longer open doors: the send and upload samples call `requireAgent`, and the admin ones (suppressions, unsubscribes, unhandled inbound, retries) and the raw-message hand-in (`receiveFromRouter`, which no longer hard-codes SPF/DKIM/DMARC verdicts) are `internal*` functions. The `handleWebhook` filter sample keeps outbound delivery events (it matches your domain in `from`, `to`, `cc` or `bcc`, and drops junk bodies instead of failing). `tenant` for `handleWebhook` must come from the app; use a purge cut-off of hours or more.
+
 ## 0.1.1 — 2026-12-03
 
 - Docs: SES set-up explains the sandbox rule that the sender's IAM policy must also cover each verified recipient's identity (otherwise `AccessDeniedException`). The SES `Message-ID` paragraph describes the shipped behaviour: the send-time `<id@<region>.amazonses.com>` is kept, and SES's bare event id never replaces it. "Not yet verified live" is replaced by what the 2026-12-03 live tests confirmed and what is still open.

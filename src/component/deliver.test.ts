@@ -17,6 +17,7 @@ import type { RuntimeConfig, SendResult } from "../shared/types.js";
 import { verifyUnsubToken } from "../shared/unsubToken.js";
 import { register } from "../test.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
+import { RECORD_FAILED } from "./deliver.js";
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
 
@@ -514,6 +515,101 @@ describe("hardening", () => {
     expect((await get(r.messageId)).status).toBe("sent");
   });
 
+  test("a late successful record upgrades a failed message that has no provider id", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "x" },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).status).toBe("failed");
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { deliveryAmbiguous: true }),
+    );
+    await t.run(async (ctx) => {
+      await ctx.runMutation(
+        (email as unknown as { deliver: { record: never } }).deliver.record,
+        {
+          messageId: r.messageId,
+          result: { ok: true, providerId: "p-late" },
+        } as never,
+      );
+    });
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(m.providerId).toBe("p-late");
+    expect(m.error).toBeUndefined();
+    expect(m.deliveryAmbiguous).toBeUndefined();
+  });
+
+  test("a late record never touches a failed message that has a provider id", async () => {
+    const { t, email, send, get, drain } = await setup();
+    const r = await send();
+    await drain();
+    const sent = await get(r.messageId);
+    expect(sent.status).toBe("sent");
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { status: "failed" }),
+    );
+    await t.run(async (ctx) => {
+      await ctx.runMutation(
+        (email as unknown as { deliver: { record: never } }).deliver.record,
+        {
+          messageId: r.messageId,
+          result: { ok: true, providerId: "p2" },
+        } as never,
+      );
+    });
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.providerId).toBe(sent.providerId);
+  });
+
+  test("finish records a success the run could not record", async () => {
+    const { t, email, send, get } = await setup();
+    const r = await send();
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { status: "sending" }),
+    );
+    await t.run(async (ctx) => {
+      await ctx.runMutation(
+        (email as unknown as { deliver: { finish: never } }).deliver.finish,
+        {
+          workId: "w",
+          context: { messageId: r.messageId },
+          result: { kind: "success", returnValue: { providerId: "p-late" } },
+        } as never,
+      );
+    });
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(m.providerId).toBe("p-late");
+  });
+
+  test("a run that ends with no recordable result leaves the message failed and ambiguous, never sending", async () => {
+    // A number, so every `record` call fails argument validation.
+    const { t, email, fake, send, get, drain } = await setup([
+      { ok: true, providerId: 42 as unknown as string },
+    ]);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const r = await send();
+      await drain();
+      const m = await get(r.messageId);
+      expect(m.status).toBe("failed");
+      expect(m.deliveryAmbiguous).toBe(true);
+      expect(m.error).toBe(RECORD_FAILED);
+      expect(fake.sent).toHaveLength(1);
+      const args = logged.mock.calls.flat();
+      expect(JSON.stringify(args)).toContain(r.messageId);
+      expect(JSON.stringify(args)).not.toContain("re_secret_key");
+      await expect(
+        t.mutation(email.send.retry, { messageId: r.messageId as never }),
+      ).rejects.toThrow(/may already have been delivered/);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   test("missing delivery config is recorded as failed", async () => {
     const { send, get, drain, inComponent } = await setup();
     const r = await send();
@@ -544,6 +640,45 @@ describe("hardening", () => {
 });
 
 describe("error text", () => {
+  test("a permanent failure stores one line with no signed url, still capped", async () => {
+    const { send, get, drain } = await setup([
+      {
+        ok: false,
+        retryable: false,
+        error: `${"z".repeat(3000)} GET https://cdn.example/a?X-Amz-Signature=s3cr3t\n    at handler (src/x.ts:1:1)`,
+      },
+    ]);
+    const r = await send();
+    await drain();
+    const e = (await get(r.messageId)).error ?? "";
+    expect(e).not.toContain("\n");
+    expect(e).not.toContain("s3cr3t");
+    expect(e.length).toBeLessThanOrEqual(1000);
+  });
+
+  test("a permanent failure's signed url becomes [url]", async () => {
+    const { send, get, drain } = await setup([
+      {
+        ok: false,
+        retryable: false,
+        error: "GET https://cdn.example/a?X-Amz-Signature=s3cr3t\n    at x",
+      },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).error).toBe("GET [url]");
+  });
+
+  test("a thrown error's stack frames are not stored", async () => {
+    const { fake, send, get, drain } = await setup();
+    fake.send = async () => {
+      throw new Error("boom\n    at handler (src/x.ts:1:1)");
+    };
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).error).toBe("boom");
+  });
+
   test("a long thrown error is stored cut to 1000 characters", async () => {
     const { fake, send, get, drain } = await setup();
     fake.send = async () => {
@@ -707,6 +842,112 @@ describe("retrySend", () => {
     await drain();
     expect((await get(r.messageId)).status).toBe("sent");
     expect(fake.sent).toHaveLength(9);
+  });
+
+  test("a forced retry clears deliveryAmbiguous, so a later definite failure retries without force", async () => {
+    const { t, email, send, get, drain } = await setup([
+      {
+        ok: false,
+        retryable: true,
+        ambiguous: true,
+        error: "timeout",
+      },
+      ...Array.from({ length: 7 }, () => ({
+        ok: false as const,
+        retryable: true,
+        error: "503",
+      })),
+      { ok: false, retryable: false, error: "invalid" },
+      { ok: true, providerId: "p3" },
+    ]);
+    const r = await send();
+    await drain();
+    expect(await get(r.messageId)).toMatchObject({
+      status: "failed",
+      deliveryAmbiguous: true,
+    });
+    const first = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+      force: true,
+    });
+    expect(first).toBe("queued");
+    expect((await get(r.messageId)).deliveryAmbiguous).toBeUndefined();
+    await drain();
+    const failed = await get(r.messageId);
+    expect(failed.status).toBe("failed");
+    expect(failed.deliveryAmbiguous).toBeUndefined();
+    const second = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+    });
+    expect(second).toBe("queued");
+    await drain();
+    expect(await get(r.messageId)).toMatchObject({
+      status: "sent",
+      providerId: "p3",
+    });
+  });
+
+  test("retry sends nothing when test mode is on and a recipient is not allowlisted", async () => {
+    const { t, email, fake, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid" },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).status).toBe("failed");
+    await patchComponent(t, async (db) => {
+      const row = await db.query("config").first();
+      if (!row) throw new Error("no config");
+      await db.patch(row._id, { testMode: true, testAllowlist: [] });
+    });
+    const status = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+    });
+    expect(status).toBe("test");
+    expect((await get(r.messageId)).status).toBe("test");
+    await drain();
+    expect(fake.sent).toHaveLength(1);
+  });
+
+  test("retry queues when test mode is on and every recipient is allowlisted", async () => {
+    const { t, email, fake, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid" },
+    ]);
+    const r = await send();
+    await drain();
+    await patchComponent(t, async (db) => {
+      const row = await db.query("config").first();
+      if (!row) throw new Error("no config");
+      await db.patch(row._id, { testMode: true, testAllowlist: [" A@X.io "] });
+    });
+    const status = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+    });
+    expect(status).toBe("queued");
+    await drain();
+    expect((await get(r.messageId)).status).toBe("sent");
+    expect(fake.sent).toHaveLength(2);
+  });
+
+  test("retry with test mode on and the only To suppressed is suppressed, not test", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid" },
+    ]);
+    const r = await send();
+    await drain();
+    await t.mutation(email.suppression.add, {
+      address: "a@x.io",
+      reason: "manual",
+    });
+    await patchComponent(t, async (db) => {
+      const row = await db.query("config").first();
+      if (!row) throw new Error("no config");
+      await db.patch(row._id, { testMode: true, testAllowlist: [] });
+    });
+    const status = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+    });
+    expect(status).toBe("suppressed");
+    expect((await get(r.messageId)).status).toBe("suppressed");
   });
 
   test("an adapter that throws leaves the delivery ambiguous", async () => {
