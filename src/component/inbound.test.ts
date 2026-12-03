@@ -1404,6 +1404,11 @@ function expectDerivedAwsText(m: InboundForApp) {
   expect(text).toContain("Thank you,\nExample Web Services Team");
   expect(text).toContain(CONSOLE_URL);
   expect(text).toContain("Privacy Policy [https://example.com/privacy]");
+  // Starts at the body's first sentence: neither the <title> nor the hidden
+  // preheader is part of the text.
+  expect(text.startsWith("Hello,")).toBe(true);
+  expect(text).not.toContain("Root user email address change");
+  expect(text).not.toContain("Your root user email address is changing");
   expect(text).not.toContain("<");
   expect(text).not.toContain("track.example.net");
   expect(text).not.toContain("logo.png");
@@ -1580,6 +1585,22 @@ describe("text derived from HTML-only mail", () => {
       1024 * 1024,
     );
     expect(stored.length).toBeGreaterThan(0);
+  });
+
+  test("HTML past the 2 MiB input cap is not read, and the message is truncated", async () => {
+    const s = await setup({ onInbound: true });
+    const html = `<p>early</p><p>${"x".repeat(2 * 1024 * 1024)}</p><p>LATE</p>`;
+    s.setMail(mail({ text: undefined, html }));
+    await s.notify(note());
+    const m = last();
+    expect(m.textFromHtml).toBe(true);
+    expect(m.truncated).toBe(true);
+    const [msg] = await s.messages();
+    const stored = (await s.text(msg?.textStorageId)) ?? "";
+    expect(stored.startsWith("early")).toBe(true);
+    expect(stored).not.toContain("LATE");
+    // The stored HTML itself is whole.
+    expect(await s.text(msg?.htmlStorageId)).toContain("LATE");
   });
 
   test("a retry hands the app the same derived text and flag", async () => {

@@ -147,4 +147,64 @@ describe("htmlToText", () => {
     );
     expect(performance.now() - started).toBeLessThan(1000);
   });
+
+  it.each([
+    ["title", "<title>SECRET</title>"],
+    ["noscript", "<noscript>SECRET</noscript>"],
+    ["template", "<template><p>SECRET</p></template>"],
+    ["svg", "<svg><text>SECRET</text><g><title>SECRET</title></g></svg>"],
+    ["math", "<math><mi>SECRET</mi></math>"],
+    ["object", "<object>SECRET</object>"],
+    ["iframe", "<iframe>SECRET</iframe>"],
+    ["hidden attribute", "<div hidden>SECRET</div>"],
+    [
+      "display:none",
+      '<div style="color:red; DISPLAY : None !important">SECRET</div>',
+    ],
+    ["visibility:hidden", '<span style="visibility:hidden">SECRET</span>'],
+    ["style with a trailing semicolon", '<p style="display:none;">SECRET</p>'],
+  ])("skips the whole subtree of %s", (_name, hidden) => {
+    expect(htmlToText(`<p>before</p>${hidden}<p>after</p>`)).toBe(
+      "before\n\nafter",
+    );
+  });
+
+  it("skips hidden content nested deep inside visible content", () => {
+    expect(
+      htmlToText(
+        '<div>a<span>b<div style="display:none"><p>x<b>SECRET</b></p><div>SECRET</div></div>c</span>d</div>',
+      ),
+    ).toBe("abcd");
+  });
+
+  it("keeps visible text after a hidden sibling and does not over-skip", () => {
+    expect(
+      htmlToText(
+        '<div style="display:none">SECRET<br></div>visible<span style="display:block">shown</span><div style="margin:0;color:red">kept</div>',
+      ),
+    ).toBe("visibleshown\nkept");
+  });
+
+  it("reads the style attribute without regex backtracking", () => {
+    const started = performance.now();
+    expect(
+      htmlToText(
+        `<div style="${";".repeat(100_000)}${" ".repeat(100_000)}display:none">SECRET</div>ok`,
+      ),
+    ).toBe("ok");
+    htmlToText(`<div style="${"a:".repeat(100_000)}">x</div>`);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("adds no blank line for whitespace between blocks", () => {
+    expect(htmlToText("<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>")).toBe(
+      "- a\n- b",
+    );
+    expect(
+      htmlToText(
+        "<table>\n<tr>\n<td>a</td>\n<td>b</td>\n</tr>\n<tr>\n<td>c</td>\n</tr>\n</table>",
+      ),
+    ).toBe("a b\nc");
+    expect(htmlToText("<b>a</b> <i>b</i>")).toBe("a b");
+  });
 });

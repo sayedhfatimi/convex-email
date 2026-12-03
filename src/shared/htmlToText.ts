@@ -8,6 +8,10 @@ const SKIPPED = new Set([
   "title",
   "template",
   "noscript",
+  "svg",
+  "math",
+  "object",
+  "iframe",
   "img",
 ]);
 /** A paragraph break (blank line) on both sides. */
@@ -30,7 +34,32 @@ const CELLS = new Set(["td", "th"]);
 
 const ZERO_WIDTH = /\u200B|\u200C|\u200D|\u2060|\uFEFF|\u034F|\u00AD/g;
 const HORIZONTAL = /[ \t\u00A0\u2000-\u200A\u202F\u205F\u3000]+/g;
-const HIDDEN_STYLE = /(^|;)\s*(display\s*:\s*none|visibility\s*:\s*hidden)\b/i;
+
+/**
+ * True when an inline style sets display:none or visibility:hidden. Split on
+ * ';' and the first ':' with indexOf, so no regex can backtrack on it.
+ */
+function isHiddenStyle(style: string): boolean {
+  let from = 0;
+  while (from <= style.length) {
+    let end = style.indexOf(";", from);
+    if (end === -1) end = style.length;
+    const colon = style.indexOf(":", from);
+    if (colon !== -1 && colon < end) {
+      const prop = style.slice(from, colon).trim().toLowerCase();
+      if (prop === "display" || prop === "visibility") {
+        const value = style
+          .slice(colon + 1, end)
+          .trim()
+          .toLowerCase();
+        if (prop === "display" && value.startsWith("none")) return true;
+        if (prop === "visibility" && value.startsWith("hidden")) return true;
+      }
+    }
+    from = end + 1;
+  }
+  return false;
+}
 const LINK_HREF = /^(https?:\/\/|mailto:)/i;
 
 /** One line of visible text, for comparing a link's text with its href. */
@@ -49,7 +78,10 @@ const bare = (s: string) => {
 const MAX_LINK_TEXT = 8192;
 
 /**
- * Plain text from (already cleaned) HTML, for mail that has no text part.
+ * Plain text from HTML, for mail that has no text part. Meant for the RAW
+ * HTML: the sanitiser keeps the text of tags it drops (title, noscript) and
+ * strips style attributes, so hidden content could only be skipped before it.
+ * The output is plain text and never rendered, so raw input is safe.
  * Streams through htmlparser2, keeps no tree and does not recurse, so deep
  * nesting is safe. Pure JS: runs in Convex's default runtime.
  *
@@ -102,7 +134,7 @@ export function htmlToText(html: string): string {
         if (
           SKIPPED.has(name) ||
           attribs.hidden !== undefined ||
-          HIDDEN_STYLE.test(attribs.style ?? "")
+          isHiddenStyle(attribs.style ?? "")
         ) {
           skip = 1;
           open.push("skipped");
@@ -129,7 +161,20 @@ export function htmlToText(html: string): string {
       },
       ontext(data) {
         if (skip > 0) return;
-        write(pre > 0 ? data : data.replace(/[ \t\r\n\f]+/g, " "));
+        if (pre > 0) {
+          write(data);
+          return;
+        }
+        const flatText = data.replace(/[ \t\r\n\f]+/g, " ");
+        // Whitespace between tags is not content: after a block or at the
+        // start it would only add blank lines.
+        if (
+          flatText === " " &&
+          (owed > 0 || trailing > 0 || out.length === 0)
+        ) {
+          return;
+        }
+        write(flatText);
       },
       onclosetag(name) {
         const kind = open.pop();

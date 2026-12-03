@@ -445,20 +445,22 @@ export const process = internalAction({
         hasRemoteImages = clean.hasRemoteImages;
       }
       // HTML-only mail (no text part, or a blank one) gets its text from the
-      // cleaned HTML, so apps that read only `text` still see the message.
+      // RAW html: the sanitiser keeps the text of tags it drops (title) and
+      // strips the styles that hide a preheader. Plain text is never rendered.
       let text = parsed.text;
       let textFromHtml = false;
       let derivedCut = false;
-      if (html !== undefined && (text === undefined || text.trim() === "")) {
+      const raw = parsed.html;
+      if (raw !== undefined && (text === undefined || text.trim() === "")) {
         const source =
-          html.length > MAX_DERIVED_HTML
-            ? cutBytes(html.slice(0, MAX_DERIVED_HTML), MAX_DERIVED_HTML)
-            : html;
+          raw.length > MAX_DERIVED_HTML
+            ? cutBytes(raw.slice(0, MAX_DERIVED_HTML), MAX_DERIVED_HTML)
+            : raw;
         const derived = htmlToText(source);
         if (derived !== "") {
           text = cutBytes(derived, MAX_DERIVED_TEXT);
           derivedCut =
-            source.length !== html.length || text.length !== derived.length;
+            source.length !== raw.length || text.length !== derived.length;
           textFromHtml = true;
         }
       }
