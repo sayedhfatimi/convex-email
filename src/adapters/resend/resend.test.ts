@@ -152,6 +152,44 @@ describe("send", () => {
     });
   });
 
+  test("a 5xx is retryable and ambiguous", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ message: "oops" }, 503));
+    expect(await resendAdapter.send(creds, payload())).toEqual({
+      ok: false,
+      retryable: true,
+      ambiguous: true,
+      error: "oops",
+    });
+    fetchMock.mockResolvedValueOnce(new Response("not json", { status: 500 }));
+    expect(await resendAdapter.send(creds, payload())).toEqual({
+      ok: false,
+      retryable: true,
+      ambiguous: true,
+      error: "Resend responded 500",
+    });
+  });
+
+  test("a quota 429 is not retryable, a rate-limit 429 is", async () => {
+    for (const name of ["daily_quota_exceeded", "monthly_quota_exceeded"]) {
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ name, message: "quota" }, 429),
+      );
+      expect(await resendAdapter.send(creds, payload())).toEqual({
+        ok: false,
+        retryable: false,
+        error: "quota",
+      });
+    }
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ name: "rate_limit_exceeded", message: "Slow down" }, 429),
+    );
+    expect(await resendAdapter.send(creds, payload())).toEqual({
+      ok: false,
+      retryable: true,
+      error: "Slow down",
+    });
+  });
+
   test("a concurrent idempotent request is retryable, a reused key is not", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(

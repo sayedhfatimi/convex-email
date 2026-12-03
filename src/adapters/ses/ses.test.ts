@@ -252,6 +252,29 @@ describe("send", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  test("a 5xx is retryable and ambiguous", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ message: "boom" }, 503));
+    expect(await sesAdapter.send(creds, payload())).toMatchObject({
+      ok: false,
+      retryable: true,
+      ambiguous: true,
+    });
+    fetchMock.mockResolvedValue(
+      jsonResponse({ __type: "ValidationError", message: "bad" }, 400),
+    );
+    expect(await sesAdapter.send(creds, payload())).not.toHaveProperty(
+      "ambiguous",
+    );
+    fetchMock.mockResolvedValue(
+      jsonResponse({ message: "slow down" }, 429, {
+        "x-amzn-errortype": "TooManyRequestsException",
+      }),
+    );
+    expect(await sesAdapter.send(creds, payload())).not.toHaveProperty(
+      "ambiguous",
+    );
+  });
+
   test("throttling is retryable (429 and by type)", async () => {
     fetchMock.mockResolvedValue(
       jsonResponse({ message: "slow down" }, 429, {
@@ -1104,6 +1127,7 @@ describe("response size", () => {
     expect(await sesAdapter.send(creds, payload())).toEqual({
       ok: false,
       retryable: true,
+      ambiguous: true,
       error: "SES responded 503",
     });
   });

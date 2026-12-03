@@ -117,9 +117,18 @@ export async function sendViaResend(
     typeof json.message === "string" && json.message
       ? scrub(json.message, creds.apiKey).slice(0, MAX_ERROR)
       : `Resend responded ${res.status}`;
+  // An exhausted quota stays exhausted for hours: retrying only burns attempts.
+  const quota =
+    res.status === 429 &&
+    (json.name === "daily_quota_exceeded" ||
+      json.name === "monthly_quota_exceeded");
   const retryable =
-    res.status === 429 ||
+    (res.status === 429 && !quota) ||
     res.status >= 500 ||
     (res.status === 409 && json.name === "concurrent_idempotent_requests");
+  // A 5xx may follow an acceptance, so the message may already be delivered.
+  if (res.status >= 500) {
+    return { ok: false, retryable, ambiguous: true, error: message };
+  }
   return { ok: false, retryable, error: message };
 }
