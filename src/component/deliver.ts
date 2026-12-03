@@ -18,6 +18,7 @@ import {
   redact,
   secretStrings,
 } from "./credentials.js";
+import { adoptOrphans } from "./events.js";
 
 /** Separate lanes so a newsletter cannot delay a sign-in email. */
 const pools: Record<Stream, Workpool> = {
@@ -146,6 +147,10 @@ async function recordSent(
     ...(unacknowledgedFailure ? { deliveryAmbiguous: undefined } : {}),
     updatedAt: Date.now(),
   });
+  // Events that arrived before the provider id was recorded apply now; they
+  // need the message as patched, which carries the provider id.
+  const patched = await ctx.db.get(message._id);
+  if (patched) await adoptOrphans(ctx, patched);
   return true;
 }
 

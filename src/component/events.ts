@@ -80,6 +80,108 @@ async function suppress(
   }
 }
 
+/**
+ * Apply an event to the message it matched: the Message-ID, the status (by
+ * rank), suppression and the app's `onEvent`. The caller stores the event row.
+ */
+export async function applyMatched(
+  ctx: MutationCtx,
+  config: Doc<"config"> | null,
+  message: Doc<"messages">,
+  event: NormalizedEvent,
+): Promise<void> {
+  const patch: Partial<Doc<"messages">> = {};
+  if (
+    event.rfcMessageId &&
+    event.rfcMessageId !== message.rfcMessageId &&
+    // Never trade a real Message-ID (has "@") for a bare provider id.
+    !(
+      event.rfcMessageId.includes("@") === false &&
+      message.rfcMessageId?.includes("@")
+    )
+  ) {
+    // SES's Send event names the Message-ID it actually used.
+    patch.rfcMessageId = event.rfcMessageId;
+  }
+  if (RANK[event.type] > RANK[message.status]) patch.status = event.type;
+  if (Object.keys(patch).length > 0) {
+    await ctx.db.patch(message._id, { ...patch, updatedAt: Date.now() });
+  }
+
+  const reason = suppressionReason(event);
+  if (reason) await suppress(ctx, message, event, reason);
+
+  if (config?.onEventHandle) {
+    const forApp: EventForApp = {
+      messageId: message._id,
+      type: event.type,
+      bounceType: event.bounceType,
+      at: event.at,
+      tags: message.tags,
+    };
+    // The app's handler arrives as a function handle string, which
+    // Workpool accepts in place of a reference.
+    const handler = config.onEventHandle as unknown as FunctionReference<
+      "mutation",
+      "internal",
+      EventForApp,
+      unknown
+    >;
+    await callbacks.enqueueMutation(ctx, handler, forApp);
+  }
+}
+
+/** Orphans adopted per recorded send; more than this for one id is not a real case. */
+const MAX_ADOPT = 100;
+
+/**
+ * Apply the events that arrived before this message's provider id was
+ * recorded (stored as orphans). Takes the message as it is after the id was
+ * recorded. Only orphans from an account-level route or the message's own
+ * tenant's route are adopted, the same rule `apply` matches by.
+ */
+export async function adoptOrphans(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
+): Promise<void> {
+  const { provider, providerId } = message;
+  if (provider === "raw" || providerId === undefined) return;
+  const config = await getConfig(ctx);
+  const orphans = await ctx.db
+    .query("events")
+    .withIndex("by_provider_providerId_orphan", (q) =>
+      q
+        .eq("provider", provider)
+        .eq("providerId", providerId)
+        .eq("orphan", true),
+    )
+    .take(MAX_ADOPT);
+  for (const orphan of orphans) {
+    if (orphan.tenant !== undefined && orphan.tenant !== message.tenant) {
+      continue;
+    }
+    await ctx.db.patch(orphan._id, {
+      messageId: message._id,
+      orphan: false,
+      recipients: undefined,
+      rfcMessageId: undefined,
+    });
+    // The previous event may have moved the status.
+    const current = await ctx.db.get(message._id);
+    if (!current) return;
+    await applyMatched(ctx, config, current, {
+      providerId: orphan.providerId,
+      providerEventId: orphan.providerEventId,
+      type: orphan.type,
+      bounceType: orphan.bounceType,
+      at: orphan.at,
+      detail: orphan.detail,
+      recipients: orphan.recipients ?? [],
+      rfcMessageId: orphan.rfcMessageId,
+    });
+  }
+}
+
 export const apply = internalMutation({
   args: {
     provider: vProviderName,
@@ -125,7 +227,14 @@ export const apply = internalMutation({
         detail: event.detail,
       };
       if (!message) {
-        await ctx.db.insert("events", { ...row, orphan: true });
+        // Possibly early: the send may not have recorded its provider id
+        // yet. Keep what `adoptOrphans` needs to apply it when it does.
+        await ctx.db.insert("events", {
+          ...row,
+          orphan: true,
+          recipients: event.recipients,
+          rfcMessageId: event.rfcMessageId,
+        });
         continue;
       }
       await ctx.db.insert("events", {
@@ -133,46 +242,7 @@ export const apply = internalMutation({
         messageId: message._id,
         orphan: false,
       });
-
-      const patch: Partial<Doc<"messages">> = {};
-      if (
-        event.rfcMessageId &&
-        event.rfcMessageId !== message.rfcMessageId &&
-        // Never trade a real Message-ID (has "@") for a bare provider id.
-        !(
-          event.rfcMessageId.includes("@") === false &&
-          message.rfcMessageId?.includes("@")
-        )
-      ) {
-        // SES's Send event names the Message-ID it actually used.
-        patch.rfcMessageId = event.rfcMessageId;
-      }
-      if (RANK[event.type] > RANK[message.status]) patch.status = event.type;
-      if (Object.keys(patch).length > 0) {
-        await ctx.db.patch(message._id, { ...patch, updatedAt: Date.now() });
-      }
-
-      const reason = suppressionReason(event);
-      if (reason) await suppress(ctx, message, event, reason);
-
-      if (config?.onEventHandle) {
-        const forApp: EventForApp = {
-          messageId: message._id,
-          type: event.type,
-          bounceType: event.bounceType,
-          at: event.at,
-          tags: message.tags,
-        };
-        // The app's handler arrives as a function handle string, which
-        // Workpool accepts in place of a reference.
-        const handler = config.onEventHandle as unknown as FunctionReference<
-          "mutation",
-          "internal",
-          EventForApp,
-          unknown
-        >;
-        await callbacks.enqueueMutation(ctx, handler, forApp);
-      }
+      await applyMatched(ctx, config, message, event);
     }
     return null;
   },

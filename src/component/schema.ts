@@ -169,13 +169,24 @@ export default defineSchema({
     detail: v.optional(v.string()),
     /** True when no message of ours carries `providerId`. */
     orphan: v.boolean(),
+    /**
+     * Orphans only: what the event named, kept so it can be applied when a
+     * message records `providerId` later. Cleared once it is.
+     */
+    recipients: v.optional(v.array(v.string())),
+    rfcMessageId: v.optional(v.string()),
   })
     .index("by_tenant_provider_eventId", [
       "tenant",
       "provider",
       "providerEventId",
     ])
-    .index("by_message", ["messageId"]),
+    .index("by_message", ["messageId"])
+    .index("by_provider_providerId_orphan", [
+      "provider",
+      "providerId",
+      "orphan",
+    ]),
 
   /** Inbound mail, one row per provider notification (or raw hand-in). */
   inbound: defineTable({
