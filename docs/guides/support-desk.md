@@ -12,7 +12,7 @@ Every code block here is copied from [`example/convex/guides/supportDesk.ts`](..
 
 You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [What your app writes](../../README.md#what-your-app-writes), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`. In your app, put them in `convex/supportDesk.ts`, add the four tables to `defineSchema` under their names, and use the builders from `./_generated/server`.
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `UserIdentity`, `GenericDatabaseReader` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the four tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericMutationCtx<DataModel>` is `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
 
 ## How it fits together
 
@@ -60,7 +60,9 @@ export const supportMessages = defineTable({
   bodyByReference: v.boolean(),
   attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
   at: v.number(),
-}).index("by_ticket", ["ticketId", "at"]);
+})
+  .index("by_ticket", ["ticketId", "at"])
+  .index("by_message", ["messageId"]);
 
 /** Mail set aside as spam: enough to find a false positive. */
 export const supportSpam = defineTable({
@@ -145,10 +147,11 @@ export const fileSupportMail = internalMutation({
 
     // A follow-up. Anyone who quotes the thread's Message-ID joins it, so it
     // changes the ticket only when DMARC passed and it comes from the
-    // customer: a recipient of the mail it answers, or the address that
+    // customer: a recipient of our reply on this ticket, or the address that
     // opened the ticket when it answers no mail of ours.
     const fromCustomer = m.parent
-      ? m.parent.senderWasRecipient
+      ? m.parent.senderWasRecipient &&
+        (await isReplyOnTicket(ctx, ticket._id, m.parent.messageId))
       : sender === ticket.customer;
     const verified = m.verdicts.dmarc === "pass" && fromCustomer;
     await fileMessage(ctx, ticket._id, m, verified);
@@ -163,6 +166,23 @@ export const fileSupportMail = internalMutation({
     return { handled: true };
   },
 });
+
+/**
+ * Whether `messageId` is a reply of ours filed on this ticket. The component
+ * takes the thread and the `parent` from different headers, so a message can
+ * join this ticket's thread while its `parent` is a reply on another ticket.
+ */
+async function isReplyOnTicket(
+  ctx: GenericMutationCtx<DataModel>,
+  ticketId: GenericId<"supportTickets">,
+  messageId: string,
+): Promise<boolean> {
+  const row = await ctx.db
+    .query("supportMessages")
+    .withIndex("by_message", (q) => q.eq("messageId", messageId))
+    .first();
+  return row?.ticketId === ticketId && row.direction === "outbound";
+}
 
 async function fileMessage(
   ctx: GenericMutationCtx<DataModel>,
@@ -199,7 +219,8 @@ What it does with each message:
 Threading follows the `In-Reply-To` and `References` headers the sender wrote, so anyone who quotes a thread's Message-ID joins it. The trust rule decides what a message is allowed to do:
 
 - **A new ticket** needs `verdicts.dmarc === "pass"`: the sender's domain vouches for the `From` address. A customer's first email answers none of your mail, so it has no `parent`, and DMARC is the only check there is.
-- **A reply to your mail** (it has a `parent`) changes a ticket only with a DMARC pass and `parent.senderWasRecipient`: the sender was one of the recipients of the mail it answers. Without that check, anyone who saw your reply's Message-ID could reopen the ticket.
+- **A reply to your mail** (it has a `parent`) changes a ticket only with a DMARC pass, a `parent` that is your reply on this ticket (an outbound `supportMessages` row of the ticket), and `parent.senderWasRecipient`: the sender was a recipient of our reply on this ticket. Without `senderWasRecipient`, anyone who saw your reply's Message-ID could reopen the ticket.
+- **The `parent` must be on this ticket** because the component takes the thread and the `parent` from the headers separately: the thread from the first Message-ID it knows in `In-Reply-To` or `References`, the `parent` from the first that is one of your outbound messages. A customer of another ticket could put this ticket's Message-ID in `In-Reply-To` and your reply to them in `References`: the message would join this ticket's thread with a `parent` they really were a recipient of. `isReplyOnTicket` files such a message unverified.
 - **A follow-up that answers none of your mail** (the customer writing again in their own thread) changes a ticket only with a DMARC pass and the same address that opened the ticket.
 
 An unverified message is still filed, with `verified: false`, so an agent can read it. Show it marked as unverified, and never take an address, a ticket id or an instruction from it.
@@ -230,13 +251,42 @@ async function requireAgent(ctx: { auth: Auth }): Promise<UserIdentity> {
   return agent;
 }
 
-/** Your app's rule for tenants: here, a `tenant` claim on the identity. */
-function requireTenant(agent: UserIdentity, tenant: string | undefined): void {
-  if (agent.tenant !== tenant) throw new Error("not your tenant");
+/**
+ * Your app's rule for tenants: here, a `tenant` claim on the identity. No
+ * tenant, on either side, means the `tenant` in your `Email` options, as it
+ * does in the component. Returns the tenant to read.
+ */
+function requireTenant(
+  agent: UserIdentity,
+  tenant: string | undefined,
+): string | undefined {
+  const scope = tenant ?? mail.options.tenant;
+  if ((agent.tenant ?? mail.options.tenant) !== scope) {
+    throw new Error("not your tenant");
+  }
+  return scope;
+}
+
+/** A message filed on a ticket of the agent's tenant: the way to its body. */
+async function messageOfAgent(
+  ctx: { auth: Auth; db: GenericDatabaseReader<DataModel> },
+  messageId: string,
+): Promise<Doc<"supportMessages">> {
+  const agent = await requireAgent(ctx);
+  const row = await ctx.db
+    .query("supportMessages")
+    .withIndex("by_message", (q) => q.eq("messageId", messageId))
+    .first();
+  const ticket = row ? await ctx.db.get(row.ticketId) : null;
+  if (!row || !ticket) throw new Error("no such message");
+  requireTenant(agent, ticket.tenant);
+  return row;
 }
 ```
 
-Every public query, mutation and action below calls `requireAgent`, then `requireTenant`: against the ticket's own tenant when it loads a ticket, against the component message's tenant when it reads a body or an attachment, and against the tenant argument when it lists. A single-tenant app has no tenant, and the check passes when the identity has no `tenant` claim either.
+Every public query, mutation and action below calls `requireAgent`, then `requireTenant`: against the ticket's own tenant when it loads a ticket, against the tenant of the ticket a message is filed on when it reads a body or an attachment (through `messageOfAgent`), and against the tenant argument when it lists.
+
+No tenant means the `tenant` in your `Email` options, on both sides: the component stores that default on every message that has no tenant of its own, and `listUnhandled` reads it when given none. So `requireTenant` fills the default in for the identity's claim and for the row's tenant or the argument before it compares them, and the lists read the tenant it returns. Without that, a claim-less identity would pass the check on a list but fail it on the tickets the list returns. A single-tenant app with no default has no tenant anywhere, and the check passes when the identity has no `tenant` claim.
 
 The tenant here is the one the component stored. With per-tenant webhook routes, or SES, that is the route's tenant. On one shared Resend account mounted with one account-level route, inbound mail arrives with no tenant (see [Tenants](../../README.md#tenants)); an app that serves several customers from such an account works out the tenant from the recipient address in its own code instead.
 
@@ -249,12 +299,10 @@ A list of tickets by status, one ticket with its messages, and the two fields th
 export const tickets = query({
   args: { tenant: v.optional(v.string()), status: vTicketStatus },
   handler: async (ctx, { tenant, status }) => {
-    requireTenant(await requireAgent(ctx), tenant);
+    const scope = requireTenant(await requireAgent(ctx), tenant);
     return await ctx.db
       .query("supportTickets")
-      .withIndex("by_status", (q) =>
-        q.eq("tenant", tenant).eq("status", status),
-      )
+      .withIndex("by_status", (q) => q.eq("tenant", scope).eq("status", status))
       .order("desc")
       .take(50);
   },
@@ -365,25 +413,24 @@ export const reply = mutation({
 
 Where the reply goes depends on whether the customer's message passed DMARC. If it did, the reply goes to its `Reply-To` and its `From` (once, when they are the same), so the customer can answer from either. If it did not (a held message a person admitted), the reply goes to its `From` only, because its `Reply-To` is whatever an unauthenticated sender wrote.
 
-When the customer answers, the answer carries the same `threadId`, and its `parent` is your reply. `senderWasRecipient` is `true` only when they answer from an address the reply was sent to; an answer from any other address (a colleague, a second mailbox) is filed unverified and leaves the ticket as it was. A verified answer, with a DMARC pass, is filed on the ticket and sets it back to `open`.
+When the customer answers, the answer carries the same `threadId`, and its `parent` is your reply. `senderWasRecipient` is `true` only when they answer from an address the reply was sent to, and `fileSupportMail` counts it only when that reply is filed on this ticket; an answer from any other address (a colleague, a second mailbox) is filed unverified and leaves the ticket as it was. A verified answer, with a DMARC pass, is filed on the ticket and sets it back to `open`.
 
 The reply only queues the message: `send` returns its id at once, and delivery happens in the background. While the component is in test mode, only allowlisted addresses really receive it.
 
 ## Large bodies and attachments
 
 ```ts
-/** The full body, text and cleaned HTML, read from storage. */
-export const messageBody = action({
+/** URLs for the stored text and cleaned HTML, for any size of body. */
+export const messageBody = query({
   args: { messageId: v.string() },
   handler: async (
     ctx,
     { messageId },
-  ): Promise<{ text?: string; html?: string }> => {
-    const agent = await requireAgent(ctx);
+  ): Promise<{ textUrl: string | null; htmlUrl: string | null }> => {
+    await messageOfAgent(ctx, messageId);
     const message = await mail.get(ctx, messageId);
-    if (!message) throw new Error("no such message");
-    requireTenant(agent, message.tenant);
-    return await mail.inboundBody(ctx, messageId);
+    if (!message) throw new Error("the message is gone");
+    return { textUrl: message.textUrl, htmlUrl: message.htmlUrl };
   },
 });
 
@@ -391,11 +438,8 @@ export const messageBody = action({
 export const attachmentLink = query({
   args: { messageId: v.string(), attachmentId: v.string() },
   handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
-    const agent = await requireAgent(ctx);
-    const message = await mail.get(ctx, messageId);
-    if (!message) throw new Error("no such message");
-    requireTenant(agent, message.tenant);
-    if (!message.attachments.some((a) => a.id === attachmentId)) {
+    const row = await messageOfAgent(ctx, messageId);
+    if (!row.attachments.some((a) => a.id === attachmentId)) {
       throw new Error("not an attachment of this message");
     }
     return await mail.attachmentUrl(ctx, attachmentId);
@@ -403,9 +447,11 @@ export const attachmentLink = query({
 });
 ```
 
-`inboundBody` reads from file storage, so it needs an action. Use it for a message stored with `bodyByReference: true`, or to show the HTML. The HTML is cleaned with an allow-list, but remote images are kept and flagged (`data-remote-image`): block them by default.
+Both take a component message id and authorise it through your own `supportMessages` row, its ticket and the ticket's tenant (`messageOfAgent`), never through the tenant `get` returns. So an agent reads only mail filed on a ticket of their tenant, not any message of the tenant by guessing an id.
 
-`attachmentUrl` returns a short-lived URL from the deployment's storage origin, served with the sender's content type. Link to it; never open it on an origin that holds your session.
+`messageBody` returns the URLs that `get` gives for the stored text and cleaned HTML, so a query can check the ticket first. Use it for a message stored with `bodyByReference: true`, or to show the HTML. Either URL is `null` when there is no such body, or after `cleanup` removed it. To read the body with `inboundBody` instead, which needs an action, have the action run an internal query that does the same check through `messageOfAgent` before it calls `inboundBody`. The HTML is cleaned with an allow-list, but remote images are kept and flagged (`data-remote-image`): block them by default.
+
+`attachmentUrl` returns a short-lived URL from the deployment's storage origin, served with the sender's content type, and the body URLs are on the same origin. Link to them, or show the HTML in a sandboxed frame; never open them on an origin that holds your session.
 
 ## Reviewing held mail and spam
 
@@ -419,8 +465,8 @@ const QUEUE = 50;
 export const heldMail = query({
   args: { tenant: v.optional(v.string()) },
   handler: async (ctx, { tenant }) => {
-    requireTenant(await requireAgent(ctx), tenant);
-    return await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    const scope = requireTenant(await requireAgent(ctx), tenant);
+    return await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
   },
 });
 
@@ -432,8 +478,8 @@ export const review = mutation({
     outcome: vOutcome,
   },
   handler: async (ctx, { tenant, inboundId, outcome }): Promise<void> => {
-    requireTenant(await requireAgent(ctx), tenant);
-    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    const scope = requireTenant(await requireAgent(ctx), tenant);
+    const held = await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
     const row = held.find((r) => r.id === inboundId);
     if (!row?.messageId) throw new Error("not a held message of this tenant");
     const messageId = row.messageId;
@@ -450,8 +496,8 @@ export const review = mutation({
 export const processAgain = action({
   args: { tenant: v.optional(v.string()), inboundId: v.string() },
   handler: async (ctx, { tenant, inboundId }) => {
-    requireTenant(await requireAgent(ctx), tenant);
-    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    const scope = requireTenant(await requireAgent(ctx), tenant);
+    const held = await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
     if (!held.some((r) => r.id === inboundId)) {
       throw new Error("not a held message of this tenant");
     }
@@ -463,10 +509,10 @@ export const processAgain = action({
 export const spam = query({
   args: { tenant: v.optional(v.string()) },
   handler: async (ctx, { tenant }) => {
-    requireTenant(await requireAgent(ctx), tenant);
+    const scope = requireTenant(await requireAgent(ctx), tenant);
     return await ctx.db
       .query("supportSpam")
-      .withIndex("by_tenant", (q) => q.eq("tenant", tenant))
+      .withIndex("by_tenant", (q) => q.eq("tenant", scope))
       .order("desc")
       .take(50);
   },
@@ -475,9 +521,9 @@ export const spam = query({
 
 The flow for one held message:
 
-1. `heldMail` lists the tenant's unhandled and failed mail.
+1. `heldMail` lists the tenant's unhandled and failed mail. `listUnhandled` returns the oldest first, so only the oldest `QUEUE` held messages are reachable until they are cleared.
 2. `review` records the decision, keyed by the component message id.
-3. `processAgain` calls `retryInbound`, which calls `fileSupportMail` again. It reads the decision, deletes it, and either opens a ticket (or, if one was opened for the thread in the meantime, files the message on it) or files the message as spam. Either way the message is now handled, and the retention `cleanup` can remove it.
+3. `processAgain` calls `retryInbound`, which calls `fileSupportMail` again. It reads the decision, deletes it, and either opens a ticket (or, if one was opened for the thread in the meantime, files the message on it) or files the message as spam. Either way the message is then handled, and the retention `cleanup` can remove it.
 
 Admitting a message does not authenticate its sender. The ticket opens, but the message is filed with `verified: false`, and `reply` answers its `From` only, never its `Reply-To`. Its `From` may still be forged: the real owner of that address gets the answer, not the forger, but an agent should confirm who they are talking to before sharing anything about an account.
 

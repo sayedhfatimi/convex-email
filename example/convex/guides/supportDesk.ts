@@ -6,7 +6,9 @@
 import {
   type Auth,
   type DataModelFromSchemaDefinition,
+  type DocumentByName,
   defineTable,
+  type GenericDatabaseReader,
   type GenericMutationCtx,
   internalMutationGeneric,
   type MutationBuilder,
@@ -14,6 +16,7 @@ import {
   type QueryBuilder,
   queryGeneric,
   type SchemaDefinition,
+  type TableNamesInDataModel,
   type UserIdentity,
 } from "convex/server";
 import { type GenericId, v } from "convex/values";
@@ -25,8 +28,9 @@ import { action } from "../_generated/server";
 import { mail } from "../email";
 
 // Not in the guide. This app's generated data model does not have the tables
-// below, so the builders are typed here with them, as an app's own
-// `./_generated/server` types them once the tables are in its schema.
+// below, so the builders and `Doc` are typed here with them, as an app's own
+// `./_generated/server` and `./_generated/dataModel` type them once the
+// tables are in its schema.
 type DataModel = DataModelFromSchemaDefinition<
   SchemaDefinition<
     {
@@ -37,6 +41,10 @@ type DataModel = DataModelFromSchemaDefinition<
     },
     true
   >
+>;
+type Doc<T extends TableNamesInDataModel<DataModel>> = DocumentByName<
+  DataModel,
+  T
 >;
 const query = queryGeneric as QueryBuilder<DataModel, "public">;
 const mutation = mutationGeneric as MutationBuilder<DataModel, "public">;
@@ -79,7 +87,9 @@ export const supportMessages = defineTable({
   bodyByReference: v.boolean(),
   attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
   at: v.number(),
-}).index("by_ticket", ["ticketId", "at"]);
+})
+  .index("by_ticket", ["ticketId", "at"])
+  .index("by_message", ["messageId"]);
 
 /** Mail set aside as spam: enough to find a false positive. */
 export const supportSpam = defineTable({
@@ -156,10 +166,11 @@ export const fileSupportMail = internalMutation({
 
     // A follow-up. Anyone who quotes the thread's Message-ID joins it, so it
     // changes the ticket only when DMARC passed and it comes from the
-    // customer: a recipient of the mail it answers, or the address that
+    // customer: a recipient of our reply on this ticket, or the address that
     // opened the ticket when it answers no mail of ours.
     const fromCustomer = m.parent
-      ? m.parent.senderWasRecipient
+      ? m.parent.senderWasRecipient &&
+        (await isReplyOnTicket(ctx, ticket._id, m.parent.messageId))
       : sender === ticket.customer;
     const verified = m.verdicts.dmarc === "pass" && fromCustomer;
     await fileMessage(ctx, ticket._id, m, verified);
@@ -174,6 +185,23 @@ export const fileSupportMail = internalMutation({
     return { handled: true };
   },
 });
+
+/**
+ * Whether `messageId` is a reply of ours filed on this ticket. The component
+ * takes the thread and the `parent` from different headers, so a message can
+ * join this ticket's thread while its `parent` is a reply on another ticket.
+ */
+async function isReplyOnTicket(
+  ctx: GenericMutationCtx<DataModel>,
+  ticketId: GenericId<"supportTickets">,
+  messageId: string,
+): Promise<boolean> {
+  const row = await ctx.db
+    .query("supportMessages")
+    .withIndex("by_message", (q) => q.eq("messageId", messageId))
+    .first();
+  return row?.ticketId === ticketId && row.direction === "outbound";
+}
 
 async function fileMessage(
   ctx: GenericMutationCtx<DataModel>,
@@ -204,9 +232,36 @@ async function requireAgent(ctx: { auth: Auth }): Promise<UserIdentity> {
   return agent;
 }
 
-/** Your app's rule for tenants: here, a `tenant` claim on the identity. */
-function requireTenant(agent: UserIdentity, tenant: string | undefined): void {
-  if (agent.tenant !== tenant) throw new Error("not your tenant");
+/**
+ * Your app's rule for tenants: here, a `tenant` claim on the identity. No
+ * tenant, on either side, means the `tenant` in your `Email` options, as it
+ * does in the component. Returns the tenant to read.
+ */
+function requireTenant(
+  agent: UserIdentity,
+  tenant: string | undefined,
+): string | undefined {
+  const scope = tenant ?? mail.options.tenant;
+  if ((agent.tenant ?? mail.options.tenant) !== scope) {
+    throw new Error("not your tenant");
+  }
+  return scope;
+}
+
+/** A message filed on a ticket of the agent's tenant: the way to its body. */
+async function messageOfAgent(
+  ctx: { auth: Auth; db: GenericDatabaseReader<DataModel> },
+  messageId: string,
+): Promise<Doc<"supportMessages">> {
+  const agent = await requireAgent(ctx);
+  const row = await ctx.db
+    .query("supportMessages")
+    .withIndex("by_message", (q) => q.eq("messageId", messageId))
+    .first();
+  const ticket = row ? await ctx.db.get(row.ticketId) : null;
+  if (!row || !ticket) throw new Error("no such message");
+  requireTenant(agent, ticket.tenant);
+  return row;
 }
 
 // --- The agent's screens ------------------------------------------------------------
@@ -215,12 +270,10 @@ function requireTenant(agent: UserIdentity, tenant: string | undefined): void {
 export const tickets = query({
   args: { tenant: v.optional(v.string()), status: vTicketStatus },
   handler: async (ctx, { tenant, status }) => {
-    requireTenant(await requireAgent(ctx), tenant);
+    const scope = requireTenant(await requireAgent(ctx), tenant);
     return await ctx.db
       .query("supportTickets")
-      .withIndex("by_status", (q) =>
-        q.eq("tenant", tenant).eq("status", status),
-      )
+      .withIndex("by_status", (q) => q.eq("tenant", scope).eq("status", status))
       .order("desc")
       .take(50);
   },
@@ -324,18 +377,17 @@ export const reply = mutation({
 
 // --- Bodies and attachments -----------------------------------------------------
 
-/** The full body, text and cleaned HTML, read from storage. */
-export const messageBody = action({
+/** URLs for the stored text and cleaned HTML, for any size of body. */
+export const messageBody = query({
   args: { messageId: v.string() },
   handler: async (
     ctx,
     { messageId },
-  ): Promise<{ text?: string; html?: string }> => {
-    const agent = await requireAgent(ctx);
+  ): Promise<{ textUrl: string | null; htmlUrl: string | null }> => {
+    await messageOfAgent(ctx, messageId);
     const message = await mail.get(ctx, messageId);
-    if (!message) throw new Error("no such message");
-    requireTenant(agent, message.tenant);
-    return await mail.inboundBody(ctx, messageId);
+    if (!message) throw new Error("the message is gone");
+    return { textUrl: message.textUrl, htmlUrl: message.htmlUrl };
   },
 });
 
@@ -343,11 +395,8 @@ export const messageBody = action({
 export const attachmentLink = query({
   args: { messageId: v.string(), attachmentId: v.string() },
   handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
-    const agent = await requireAgent(ctx);
-    const message = await mail.get(ctx, messageId);
-    if (!message) throw new Error("no such message");
-    requireTenant(agent, message.tenant);
-    if (!message.attachments.some((a) => a.id === attachmentId)) {
+    const row = await messageOfAgent(ctx, messageId);
+    if (!row.attachments.some((a) => a.id === attachmentId)) {
       throw new Error("not an attachment of this message");
     }
     return await mail.attachmentUrl(ctx, attachmentId);
@@ -363,8 +412,8 @@ const QUEUE = 50;
 export const heldMail = query({
   args: { tenant: v.optional(v.string()) },
   handler: async (ctx, { tenant }) => {
-    requireTenant(await requireAgent(ctx), tenant);
-    return await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    const scope = requireTenant(await requireAgent(ctx), tenant);
+    return await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
   },
 });
 
@@ -376,8 +425,8 @@ export const review = mutation({
     outcome: vOutcome,
   },
   handler: async (ctx, { tenant, inboundId, outcome }): Promise<void> => {
-    requireTenant(await requireAgent(ctx), tenant);
-    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    const scope = requireTenant(await requireAgent(ctx), tenant);
+    const held = await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
     const row = held.find((r) => r.id === inboundId);
     if (!row?.messageId) throw new Error("not a held message of this tenant");
     const messageId = row.messageId;
@@ -394,8 +443,8 @@ export const review = mutation({
 export const processAgain = action({
   args: { tenant: v.optional(v.string()), inboundId: v.string() },
   handler: async (ctx, { tenant, inboundId }) => {
-    requireTenant(await requireAgent(ctx), tenant);
-    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    const scope = requireTenant(await requireAgent(ctx), tenant);
+    const held = await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
     if (!held.some((r) => r.id === inboundId)) {
       throw new Error("not a held message of this tenant");
     }
@@ -407,10 +456,10 @@ export const processAgain = action({
 export const spam = query({
   args: { tenant: v.optional(v.string()) },
   handler: async (ctx, { tenant }) => {
-    requireTenant(await requireAgent(ctx), tenant);
+    const scope = requireTenant(await requireAgent(ctx), tenant);
     return await ctx.db
       .query("supportSpam")
-      .withIndex("by_tenant", (q) => q.eq("tenant", tenant))
+      .withIndex("by_tenant", (q) => q.eq("tenant", scope))
       .order("desc")
       .take(50);
   },
