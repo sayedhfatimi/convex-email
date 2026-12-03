@@ -149,7 +149,8 @@ export const fileSupportMail = internalMutation({
         latestFromCustomer: m.messageId,
         lastMessageAt: Date.now(),
       });
-      await fileMessage(ctx, ticketId, m, true);
+      // Admitted by a person is not authenticated: still unverified.
+      await fileMessage(ctx, ticketId, m, m.verdicts.dmarc === "pass");
       return { handled: true };
     }
 
@@ -284,9 +285,17 @@ export const reply = mutation({
     const subject = /^re:/i.test(original.subject)
       ? original.subject
       : `Re: ${original.subject}`;
+    // A verified sender gets the reply at its Reply-To and its From, so an
+    // answer from either is from a recipient. An unverified one (a held
+    // message a person admitted) gets it at its From only: its Reply-To is
+    // whatever the unauthenticated sender wrote.
+    const to =
+      original.verdicts?.dmarc === "pass"
+        ? [...new Set([...original.replyTo, original.from])]
+        : original.from;
     const id = await mail.send(ctx, {
       from: "Support <support@example.com>",
-      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      to,
       subject,
       text,
       // Sets In-Reply-To and References, and joins the ticket's thread.

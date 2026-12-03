@@ -83,7 +83,7 @@ export const supportReviews = defineTable({
 
 A ticket is keyed by `tenant` and `threadId`: the component threads within a tenant, and a thread id is a Message-ID, so two tenants can hold the same one.
 
-`latestFromCustomer` is the component message id of the customer's latest verified message. Replies answer it, so a reply never goes to someone who only joined the thread.
+`latestFromCustomer` is the component message id of the message that opened the ticket, or of the customer's latest verified message after it. Replies answer it, so a reply never goes to someone who only joined the thread.
 
 ## Filing incoming mail
 
@@ -138,7 +138,8 @@ export const fileSupportMail = internalMutation({
         latestFromCustomer: m.messageId,
         lastMessageAt: Date.now(),
       });
-      await fileMessage(ctx, ticketId, m, true);
+      // Admitted by a person is not authenticated: still unverified.
+      await fileMessage(ctx, ticketId, m, m.verdicts.dmarc === "pass");
       return { handled: true };
     }
 
@@ -322,9 +323,17 @@ export const reply = mutation({
     const subject = /^re:/i.test(original.subject)
       ? original.subject
       : `Re: ${original.subject}`;
+    // A verified sender gets the reply at its Reply-To and its From, so an
+    // answer from either is from a recipient. An unverified one (a held
+    // message a person admitted) gets it at its From only: its Reply-To is
+    // whatever the unauthenticated sender wrote.
+    const to =
+      original.verdicts?.dmarc === "pass"
+        ? [...new Set([...original.replyTo, original.from])]
+        : original.from;
     const id = await mail.send(ctx, {
       from: "Support <support@example.com>",
-      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      to,
       subject,
       text,
       // Sets In-Reply-To and References, and joins the ticket's thread.
@@ -354,7 +363,9 @@ export const reply = mutation({
 
 `inReplyTo` takes the component message id of the customer's message. The component sets `In-Reply-To` and `References` from it and puts the reply in the same thread. Without it, the reply would start a new thread, and the customer's answer would open a new ticket.
 
-The reply goes to the customer message's `Reply-To` when it has one, otherwise to its `From`. When the customer answers, the answer carries the same `threadId`, and its `parent` is your reply, with `senderWasRecipient: true` because they were its recipient. `fileSupportMail` files it on the ticket and sets it back to `open`.
+Where the reply goes depends on whether the customer's message passed DMARC. If it did, the reply goes to its `Reply-To` and its `From` (once, when they are the same), so the customer can answer from either. If it did not (a held message a person admitted), the reply goes to its `From` only, because its `Reply-To` is whatever an unauthenticated sender wrote.
+
+When the customer answers, the answer carries the same `threadId`, and its `parent` is your reply. `senderWasRecipient` is `true` only when they answer from an address the reply was sent to; an answer from any other address (a colleague, a second mailbox) is filed unverified and leaves the ticket as it was. A verified answer, with a DMARC pass, is filed on the ticket and sets it back to `open`.
 
 The reply only queues the message: `send` returns its id at once, and delivery happens in the background. While the component is in test mode, only allowlisted addresses really receive it.
 
@@ -467,6 +478,8 @@ The flow for one held message:
 1. `heldMail` lists the tenant's unhandled and failed mail.
 2. `review` records the decision, keyed by the component message id.
 3. `processAgain` calls `retryInbound`, which calls `fileSupportMail` again. It reads the decision, deletes it, and either opens a ticket (or, if one was opened for the thread in the meantime, files the message on it) or files the message as spam. Either way the message is now handled, and the retention `cleanup` can remove it.
+
+Admitting a message does not authenticate its sender. The ticket opens, but the message is filed with `verified: false`, and `reply` answers its `From` only, never its `Reply-To`. Its `From` may still be forged: the real owner of that address gets the answer, not the forger, but an agent should confirm who they are talking to before sharing anything about an account.
 
 `review` and `processAgain` only act on a row they find in the tenant's own queue, so an agent can't act on another tenant's mail by guessing an id. A `failed` row (the provider fetch gave up) has no message yet, so it can't be reviewed: `processAgain` fetches it again.
 
