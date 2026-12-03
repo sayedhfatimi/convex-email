@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.3 — 2026-12-03
+
+Docs only: no code changes, so nothing to migrate.
+
+### Added
+
+- The convex-email lockup and tagline ("Email for Convex, both ways.") at the top of the README, in light and dark versions that match the reader's theme. The images are rendered from `sayedhfatimi/valeon-figures` and kept in `docs/brand/`.
+- A link to the live demo, [convex-email.dev](https://convex-email.dev): a public inbox that groups arrivals into tickets by thread and also sends to Resend's test addresses. The source is [convex-email-demo](https://github.com/sayedhfatimi/convex-email-demo).
+- Three guides in [`docs/guides/`](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/README.md), each with a type-checked sample under `example/convex/guides/`: a support desk, reply by email, and a team inbox per tenant.
+
+### Fixed
+
+- The README said attachment and body URLs are short-lived. Convex documents no expiry for storage URLs, so the README now says to treat them as secrets: anyone with one can fetch the file until `cleanup` deletes it.
+
 ## 0.1.2 — 2026-12-03
 
 Upgrading from 0.1.1: the schema changes are additive (optional fields and new indexes), so no data migration is needed.
