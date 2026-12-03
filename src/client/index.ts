@@ -1,0 +1,549 @@
+import {
+  createFunctionHandle,
+  type FunctionReference,
+  type FunctionReturnType,
+  type GenericActionCtx,
+  type GenericDataModel,
+  type GenericMutationCtx,
+  type GenericQueryCtx,
+  httpActionGeneric,
+  type PaginationOptions,
+  type PublicHttpAction,
+} from "convex/server";
+import type { ComponentApi } from "../component/_generated/component.js";
+import type {
+  CredentialPurpose,
+  EventForApp,
+  InboundForApp,
+  MessageStatus,
+  ProviderName,
+  ResendCredentials,
+  RuntimeConfig,
+  SesCredentials,
+  Stream,
+  UnsubscribeCredentials,
+} from "../shared/types.js";
+
+export type {
+  CredentialPurpose,
+  EventForApp,
+  EventType,
+  InboundForApp,
+  MessageStatus,
+  ProviderName,
+  ResendCredentials,
+  SesCredentials,
+  Stream,
+  UnsubscribeCredentials,
+} from "../shared/types.js";
+export {
+  vCredentialPurpose,
+  vEventForApp,
+  vInboundForApp,
+  vProviderName,
+} from "../shared/validators.js";
+
+export type MessageId = string;
+export type AttachmentId = string;
+export type InboundId = string;
+
+type Verdict = NonNullable<InboundForApp["verdicts"]["spf"]>;
+export type Verdicts = { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict };
+
+export type MessageView = NonNullable<
+  FunctionReturnType<ComponentApi["queries"]["get"]>
+>;
+export type InboundView = FunctionReturnType<
+  ComponentApi["inbound"]["listUnhandled"]
+>[number];
+
+export type SendInput = {
+  from: string;
+  to: string | string[];
+  cc?: string | string[];
+  bcc?: string | string[];
+  replyTo?: string | string[];
+  subject: string;
+  html?: string;
+  text?: string;
+  attachments?: AttachmentId[];
+  /** A component message id or an RFC Message-ID. */
+  inReplyTo?: string;
+  /** Unsubscribe category; adds List-Unsubscribe headers. */
+  category?: string;
+  tenant?: string;
+  stream?: Stream;
+  tags?: Record<string, string>;
+  headers?: { name: string; value: string }[];
+  idempotencyKey?: string;
+};
+
+export type EmailOptions = {
+  /** Every provider this deployment talks to. */
+  providers: ProviderName[];
+  /** The provider new mail goes out on; flipping it is the cutover. */
+  sendVia: ProviderName;
+  /** App function returning the credentials for `{ provider, tenant, purpose }`. */
+  credentials: FunctionReference<
+    "action",
+    "internal",
+    {
+      provider: ProviderName | null;
+      tenant: string | null;
+      purpose: CredentialPurpose;
+    },
+    ResendCredentials | SesCredentials | UnsubscribeCredentials
+  >;
+  onInbound?: FunctionReference<
+    "mutation",
+    "internal",
+    InboundForApp,
+    { handled: boolean; note?: string }
+  >;
+  onEvent?: FunctionReference<"mutation", "internal", EventForApp, null>;
+  /** Default `true`: only allowlisted recipients are really sent to. */
+  testMode?: boolean;
+  testAllowlist?: string[];
+  /** Default tenant for calls that do not pass one. */
+  tenant?: string;
+  resend?: { ownDomains: string[] };
+  unsubscribe?: { url: string; mailto?: string };
+  keepRawMime?: boolean;
+  messageIdDomain?: string;
+  /** `Authentication-Results` authserv-ids to trust for inbound verdicts. */
+  trustedAuthServIds?: string[];
+};
+
+type QueryCtx = Pick<GenericQueryCtx<GenericDataModel>, "runQuery">;
+type MutationCtx = Pick<
+  GenericMutationCtx<GenericDataModel>,
+  "runQuery" | "runMutation"
+>;
+type ActionCtx = Pick<
+  GenericActionCtx<GenericDataModel>,
+  "runQuery" | "runMutation" | "runAction"
+>;
+// Convex types `runQuery` and `runMutation` differently in an action context,
+// so each method accepts either kind; the calls themselves are identical.
+type RunQueryCtx = QueryCtx | MutationCtx | ActionCtx;
+type RunMutationCtx = MutationCtx | ActionCtx;
+type RunActionCtx = ActionCtx;
+
+const asQuery = (ctx: RunQueryCtx) => ctx as QueryCtx;
+const asMutation = (ctx: RunMutationCtx) => ctx as MutationCtx;
+
+const TENANT = /^[A-Za-z0-9._~-]{1,128}$/;
+const MAX_TOKEN = 2048;
+const TEXT = { "content-type": "text/plain; charset=utf-8" };
+
+const plain = (status: number, body: string, extra?: HeadersInit) =>
+  new Response(body, { status, headers: { ...TEXT, ...extra } });
+
+export class Email {
+  constructor(
+    public component: ComponentApi,
+    public options: EmailOptions,
+  ) {
+    if (!options.providers.includes(options.sendVia)) {
+      throw new Error(
+        `sendVia "${options.sendVia}" is not among the configured providers`,
+      );
+    }
+    if (
+      options.providers.includes("resend") &&
+      options.onInbound &&
+      ownDomains(options).length === 0
+    ) {
+      throw new Error(
+        'resend.ownDomains is required when "resend" is a provider and onInbound is set: without it every Resend inbound message is ignored',
+      );
+    }
+  }
+
+  /** The per-call config the component stores; it never carries credentials. */
+  private async config(): Promise<RuntimeConfig> {
+    // Handles are created on each call: they need a live function context.
+    const h = (ref: FunctionReference<"action" | "mutation", "internal">) =>
+      createFunctionHandle(ref as never) as Promise<string>;
+    const o = this.options;
+    return {
+      providers: o.providers,
+      sendVia: o.sendVia,
+      credentialsHandle: await h(o.credentials),
+      onInboundHandle: o.onInbound ? await h(o.onInbound) : undefined,
+      onEventHandle: o.onEvent ? await h(o.onEvent) : undefined,
+      testMode: o.testMode ?? true,
+      testAllowlist: o.testAllowlist ?? [],
+      defaultTenant: o.tenant,
+      adapterOptions: o.resend
+        ? { resend: { ...o.resend, ownDomains: ownDomains(o) } }
+        : {},
+      unsubscribe: o.unsubscribe,
+      keepRawMime: o.keepRawMime ?? false,
+      messageIdDomain: o.messageIdDomain,
+      trustedAuthServIds: o.trustedAuthServIds,
+    };
+  }
+
+  /** Queue a message. Returns at once; delivery happens in the background. */
+  async send(ctx: RunMutationCtx, msg: SendInput): Promise<MessageId> {
+    const { messageId } = await asMutation(ctx).runMutation(
+      this.component.send.enqueue,
+      {
+        config: await this.config(),
+        message: msg,
+      },
+    );
+    return messageId;
+  }
+
+  /**
+   * Queue a `failed` message again (delivery gave up after its retries).
+   * Throws for any other status, or when the provider accepted the message
+   * and reported the failure afterwards. When an attempt got no answer from
+   * the provider (a network error or timeout) the message may already have
+   * been delivered: that is refused unless `force` is set. Suppression and
+   * unsubscribes are checked again; returns `queued`, or `suppressed` when no
+   * To recipient remains.
+   */
+  async retrySend(
+    ctx: RunMutationCtx,
+    id: MessageId,
+    opts: { force?: boolean } = {},
+  ): Promise<"queued" | "suppressed"> {
+    return await asMutation(ctx).runMutation(this.component.send.retry, {
+      messageId: id,
+      ...(opts.force ? { force: true } : {}),
+    });
+  }
+
+  async storeAttachment(
+    ctx: RunMutationCtx,
+    a: {
+      bytes: ArrayBuffer;
+      filename: string;
+      contentType: string;
+      contentId?: string;
+      disposition?: "attachment" | "inline";
+      tenant?: string;
+    },
+  ): Promise<AttachmentId> {
+    return await asMutation(ctx).runMutation(this.component.attachments.store, {
+      ...a,
+      tenant: a.tenant ?? this.options.tenant,
+    });
+  }
+
+  async attachmentUploadUrl(ctx: RunMutationCtx): Promise<string> {
+    return await asMutation(ctx).runMutation(
+      this.component.attachments.uploadUrl,
+      {},
+    );
+  }
+
+  async registerUpload(
+    ctx: RunMutationCtx,
+    a: {
+      storageId: string;
+      filename: string;
+      contentType: string;
+      tenant?: string;
+    },
+  ): Promise<AttachmentId> {
+    return await asMutation(ctx).runMutation(
+      this.component.attachments.register,
+      {
+        ...a,
+        tenant: a.tenant ?? this.options.tenant,
+      },
+    );
+  }
+
+  async status(ctx: RunQueryCtx, id: MessageId): Promise<MessageStatus | null> {
+    return await asQuery(ctx).runQuery(this.component.queries.status, {
+      messageId: id,
+    });
+  }
+
+  async get(ctx: RunQueryCtx, id: MessageId): Promise<MessageView | null> {
+    return await asQuery(ctx).runQuery(this.component.queries.get, {
+      messageId: id,
+    });
+  }
+
+  /**
+   * The text and HTML of a stored message (read it when an inbound message
+   * arrived `bodyByReference`). An action context is needed: only actions
+   * can read file storage.
+   */
+  async inboundBody(
+    ctx: RunActionCtx,
+    id: MessageId,
+  ): Promise<{ text?: string; html?: string }> {
+    return await ctx.runAction(this.component.queries.body, {
+      messageId: id,
+    });
+  }
+
+  async attachmentUrl(
+    ctx: RunQueryCtx,
+    id: AttachmentId,
+  ): Promise<string | null> {
+    return await asQuery(ctx).runQuery(this.component.queries.attachmentUrl, {
+      attachmentId: id,
+    });
+  }
+
+  /** Hand in a raw RFC 822 message the app already holds. */
+  async receiveRaw(
+    ctx: RunActionCtx,
+    a: {
+      mime: ArrayBuffer;
+      tenant?: string;
+      source: string;
+      verdicts?: Verdicts;
+    },
+  ): Promise<InboundId> {
+    return await ctx.runAction(this.component.inbound.receiveRaw, {
+      config: await this.config(),
+      ...a,
+    });
+  }
+
+  /**
+   * An HTTP action for a provider's webhook. With `tenantPathPrefix` (the
+   * route's own `pathPrefix`, e.g. "/email/webhook/ses/") exactly one segment
+   * after the prefix is the tenant; anything else is a 400.
+   */
+  webhookHandler(
+    provider: ProviderName,
+    opts: { tenantPathPrefix?: string } = {},
+  ): PublicHttpAction {
+    const prefix = opts.tenantPathPrefix;
+    if (
+      prefix !== undefined &&
+      !(prefix.startsWith("/") && prefix.endsWith("/"))
+    ) {
+      throw new Error("tenantPathPrefix must start and end with /");
+    }
+    return httpActionGeneric(async (ctx, request) => {
+      let tenant: string | undefined;
+      if (prefix !== undefined) {
+        const tenantFromRequest = tenantAfterPrefix(
+          new URL(request.url).pathname,
+          prefix,
+        );
+        if (tenantFromRequest === null) return plain(400, "invalid tenant");
+        tenant = tenantFromRequest;
+      }
+      try {
+        const headers: Record<string, string> = {};
+        request.headers.forEach((value, key) => {
+          headers[key.toLowerCase()] = value;
+        });
+        const body = await request.text();
+        const reply = await ctx.runAction(this.component.webhooks.ingest, {
+          config: await this.config(),
+          provider,
+          request: { headers, body, tenant },
+        });
+        return plain(reply.status, reply.body);
+      } catch {
+        // Nothing from the failure leaves: it may name a credential.
+        return plain(500, "webhook error");
+      }
+    });
+  }
+
+  /**
+   * An HTTP action for the unsubscribe link. POST (RFC 8058 one-click) records
+   * the unsubscribe; GET only checks the link, then redirects to
+   * `redirectTo?ok=1&category=…` (or `ok=0`) when set.
+   */
+  unsubscribeHandler(opts: { redirectTo?: string } = {}): PublicHttpAction {
+    return httpActionGeneric(async (ctx, request) => {
+      const method = request.method;
+      if (method !== "GET" && method !== "POST") {
+        return plain(405, "method not allowed", { allow: "GET, POST" });
+      }
+      let token = new URL(request.url).searchParams.get("t");
+      if (token === null && method === "POST") {
+        const type = request.headers.get("content-type") ?? "";
+        if (
+          type.toLowerCase().startsWith("application/x-www-form-urlencoded")
+        ) {
+          const text = await request.text();
+          if (text.length <= MAX_TOKEN * 2) {
+            token = new URLSearchParams(text).get("t");
+          }
+        }
+      }
+      let result: { ok: boolean; category?: string } = { ok: false };
+      if (token !== null && token !== "" && token.length <= MAX_TOKEN) {
+        try {
+          result = await ctx.runAction(this.component.unsubscribe.handle, {
+            config: await this.config(),
+            method,
+            token,
+          });
+        } catch {
+          result = { ok: false };
+        }
+      }
+      if (method === "POST") {
+        return plain(result.ok ? 200 : 400, result.ok ? "ok" : "invalid link");
+      }
+      // GET never records. The app's page (or ours) POSTs the token back.
+      if (opts.redirectTo !== undefined) {
+        const [base, hash] = splitHash(opts.redirectTo);
+        const query =
+          result.ok && token !== null
+            ? `ok=1&category=${encodeURIComponent(result.category ?? "")}&t=${encodeURIComponent(token)}`
+            : "ok=0";
+        const sep = base.includes("?") ? "&" : "?";
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: `${base}${sep}${query}${hash}`,
+            "referrer-policy": "no-referrer",
+            "cache-control": "no-store",
+          },
+        });
+      }
+      if (!result.ok || token === null) return plain(400, "invalid link");
+      return new Response(confirmPage(new URL(request.url).pathname, token), {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "referrer-policy": "no-referrer",
+          "cache-control": "no-store",
+        },
+      });
+    });
+  }
+
+  suppressions = {
+    list: async (
+      ctx: RunQueryCtx,
+      a: { tenant?: string; paginationOpts: PaginationOptions },
+    ) =>
+      await asQuery(ctx).runQuery(this.component.suppression.list, {
+        ...a,
+        tenant: a.tenant ?? this.options.tenant,
+      }),
+    add: async (
+      ctx: RunMutationCtx,
+      a: { tenant?: string; address: string },
+    ): Promise<void> => {
+      await asMutation(ctx).runMutation(this.component.suppression.add, {
+        ...a,
+        tenant: a.tenant ?? this.options.tenant,
+        reason: "manual",
+      });
+    },
+    remove: async (
+      ctx: RunMutationCtx,
+      a: { tenant?: string; address: string },
+    ): Promise<void> => {
+      await asMutation(ctx).runMutation(this.component.suppression.remove, {
+        ...a,
+        tenant: a.tenant ?? this.options.tenant,
+      });
+    },
+  };
+
+  unsubscribes = {
+    list: async (ctx: RunQueryCtx, a: { tenant?: string; address: string }) =>
+      await asQuery(ctx).runQuery(this.component.unsubscribe.list, {
+        ...a,
+        tenant: a.tenant ?? this.options.tenant,
+      }),
+    set: async (
+      ctx: RunMutationCtx,
+      a: {
+        tenant?: string;
+        address: string;
+        category: string;
+        unsubscribed: boolean;
+      },
+    ): Promise<void> => {
+      await asMutation(ctx).runMutation(this.component.unsubscribe.set, {
+        ...a,
+        tenant: a.tenant ?? this.options.tenant,
+      });
+    },
+  };
+
+  async listUnhandled(
+    ctx: RunQueryCtx,
+    a: { tenant?: string; limit: number },
+  ): Promise<InboundView[]> {
+    return await asQuery(ctx).runQuery(this.component.inbound.listUnhandled, {
+      ...a,
+      tenant: a.tenant ?? this.options.tenant,
+    });
+  }
+
+  /**
+   * Try an inbound message again. `acted: false` means nothing was done
+   * (the row was not `failed` or `unhandled`); `state` is the row's state.
+   */
+  async retryInbound(
+    ctx: RunActionCtx,
+    id: InboundId,
+  ): Promise<{ acted: boolean; state: InboundView["state"] }> {
+    return await ctx.runAction(this.component.inbound.retry, { id });
+  }
+
+  /**
+   * Remove bodies and attachment files older than `olderThanMs`, keeping
+   * message rows and events. Bounded per call: schedule it again while `more`.
+   */
+  async cleanup(
+    ctx: RunMutationCtx,
+    a: { olderThanMs: number },
+  ): Promise<{ removed: number; more: boolean }> {
+    return await asMutation(ctx).runMutation(this.component.cleanup.run, a);
+  }
+}
+
+/** `" @Mail.Example.com "` and `"mail.example.com"` name the same domain. */
+function ownDomains(options: EmailOptions): string[] {
+  return (options.resend?.ownDomains ?? []).flatMap((d) => {
+    const domain = d.trim().replace(/^@/, "").trim().toLowerCase();
+    return domain ? [domain] : [];
+  });
+}
+
+const escapeHtml = (value: string) =>
+  value.replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ] as string,
+  );
+
+/** One confirm button; the form posts the token back to this route. */
+function confirmPage(action: string, token: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Unsubscribe</title></head><body><form method="post" action="${escapeHtml(action)}"><input type="hidden" name="t" value="${escapeHtml(token)}"><button type="submit">Confirm unsubscribe</button></form></body></html>`;
+}
+
+/** The one tenant segment after `prefix`, or null when the path is not that. */
+function tenantAfterPrefix(pathname: string, prefix: string): string | null {
+  if (!pathname.startsWith(prefix)) return null;
+  const rest = pathname.slice(prefix.length);
+  if (rest === "" || rest.includes("/")) return null;
+  let tenant: string;
+  try {
+    tenant = decodeURIComponent(rest);
+  } catch {
+    return null;
+  }
+  return TENANT.test(tenant) ? tenant : null;
+}
+
+function splitHash(url: string): [string, string] {
+  const i = url.indexOf("#");
+  return i === -1 ? [url, ""] : [url.slice(0, i), url.slice(i)];
+}

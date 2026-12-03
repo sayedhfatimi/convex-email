@@ -1,0 +1,254 @@
+import type { Verdict } from "./authResults.js";
+
+export type ProviderName = "resend" | "ses";
+export type Stream = "transactional" | "bulk";
+export type CredentialPurpose =
+  | "send"
+  | "fetchInbound"
+  | "verifyWebhook"
+  | "unsubscribe";
+
+export type ResendCredentials = {
+  provider: "resend";
+  apiKey: string;
+  webhookSecret: string;
+};
+
+export type SesCredentials = {
+  provider: "ses";
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+  configurationSets: { transactional: string; bulk?: string };
+  trustedTopicArns: string[];
+  /** S3 buckets `fetchInbound` may read; absent or empty refuses all. */
+  inboundBuckets?: string[];
+};
+
+export type UnsubscribeCredentials = { unsubscribeSecret: string };
+
+export type EventType =
+  | "sent"
+  | "delivered"
+  | "delivery_delayed"
+  | "bounced"
+  | "complained"
+  | "failed"
+  | "rejected";
+
+export type Capabilities = {
+  tenants: boolean;
+  listManagement: boolean;
+  inbound: boolean;
+  maxMessageBytes: number;
+  maxAttachmentBytes: number;
+  events: EventType[];
+};
+
+export type NormalizedEvent = {
+  providerId: string;
+  providerEventId: string;
+  type: EventType;
+  bounceType?: "hard" | "soft" | "undetermined";
+  /** Epoch milliseconds. */
+  at: number;
+  recipients: string[];
+  detail?: string;
+  rfcMessageId?: string;
+};
+
+/** What the app's `onEvent` handler receives for each stored delivery event. */
+export type EventForApp = {
+  messageId: string;
+  type: EventType;
+  bounceType?: "hard" | "soft" | "undetermined";
+  /** Epoch milliseconds. */
+  at: number;
+  tags: Record<string, string>;
+};
+
+export type OutboundPayload = {
+  from: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  replyTo: string[];
+  subject: string;
+  html?: string;
+  text?: string;
+  headers: { name: string; value: string }[];
+  attachments: {
+    filename: string;
+    contentType: string;
+    content: ArrayBuffer;
+    contentId?: string;
+    disposition: "attachment" | "inline";
+  }[];
+  tenant?: string;
+  stream: Stream;
+  tags: Record<string, string>;
+};
+
+/**
+ * `rfcMessageId` is set when the provider chose the Message-ID (SES does).
+ * `ambiguous` marks a failure with no definite answer from the provider (a
+ * network error, a timeout, a 2xx without an id): it may have the message.
+ */
+export type SendResult =
+  | { ok: true; providerId: string; rfcMessageId?: string }
+  | { ok: false; retryable: boolean; error: string; ambiguous?: true };
+
+export type WebhookRequest = {
+  headers: Record<string, string>;
+  body: string;
+  tenant?: string;
+};
+
+/** The `handled` branch is for SNS subscription confirmation. */
+export type VerifyResult =
+  | { ok: true; payload: unknown; deliveryId: string }
+  | { ok: true; handled: true; status: number }
+  | { ok: false; status: 401 | 400; reason: string };
+
+export type InboundNotification = {
+  providerId: string;
+  recipients: string[];
+  from?: string;
+  location:
+    | { kind: "resend"; emailId: string }
+    | { kind: "s3"; bucket: string; key: string };
+  verdicts?: Partial<Record<"spf" | "dkim" | "dmarc", Verdict>>;
+};
+
+export type ParsedWebhook = {
+  events: NormalizedEvent[];
+  inbound: InboundNotification[];
+  ignored: number;
+};
+
+export type Addr = { address: string; name?: string };
+
+export type ParsedAttachment = {
+  filename: string;
+  contentType: string;
+  size: number;
+  contentId?: string;
+  disposition: "attachment" | "inline";
+  content: ArrayBuffer;
+};
+
+export type ParsedInbound = {
+  messageId?: string;
+  inReplyTo?: string;
+  references: string[];
+  from: Addr;
+  to: Addr[];
+  cc: Addr[];
+  replyTo: Addr[];
+  subject: string;
+  text?: string;
+  html?: string;
+  headers: { name: string; value: string }[];
+  /** Epoch milliseconds. */
+  date?: number;
+  attachments: ParsedAttachment[];
+  /** True when the adapter skipped content (attachment caps, size limits). */
+  truncated?: boolean;
+  /**
+   * Verdicts the provider itself reported at fetch time (Resend's Receiving
+   * API). They rank with a notification's verdicts: above any
+   * Authentication-Results header.
+   */
+  verdicts?: Partial<Record<"spf" | "dkim" | "dmarc", Verdict>>;
+};
+
+/** What the app's `onInbound` handler receives for each stored inbound message. */
+export type InboundForApp = {
+  messageId: string;
+  tenant?: string;
+  provider: ProviderName | "raw";
+  from: Addr;
+  to: Addr[];
+  cc: Addr[];
+  subject: string;
+  /**
+   * Present whenever the message had any body: the sender's text part, or,
+   * for HTML-only mail, plain text derived from the cleaned `html`.
+   */
+  text?: string;
+  /** True when `text` was derived from the HTML (the sender sent no text part). */
+  textFromHtml?: true;
+  html?: string;
+  /** True when text + html were over 256 KiB: read them with the client's `inboundBody`. */
+  bodyByReference: boolean;
+  hasRemoteImages: boolean;
+  attachments: {
+    id: string;
+    filename: string;
+    contentType: string;
+    size: number;
+  }[];
+  verdicts: { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict };
+  threadId: string;
+  /** True when sender-controlled content was cut to fit storage limits. */
+  truncated?: boolean;
+  /**
+   * Set when the message arrived with no tenant (an account-level route and
+   * no default tenant) and took `tenant` from the outbound message it
+   * answers, because the sender was one of that message's recipients.
+   */
+  tenantAdopted?: true;
+  /**
+   * The outbound message this answers. `senderWasRecipient` is true when the
+   * inbound From is one of that message's recipients; a reply from anyone
+   * else merely quotes our Message-ID, so the app decides whether to trust it.
+   */
+  parent?: {
+    messageId: string;
+    tags: Record<string, string>;
+    senderWasRecipient: boolean;
+  };
+  headers: { name: string; value: string }[];
+};
+
+export type AdapterOptions = { resend?: { ownDomains: string[] } };
+
+export type MessageStatus =
+  | "received"
+  | "queued"
+  | "test"
+  | "suppressed"
+  | "sending"
+  | "sent"
+  | "delivery_delayed"
+  | "delivered"
+  | "bounced"
+  | "complained"
+  | "failed"
+  | "rejected";
+
+/**
+ * Per-call runtime configuration the client passes to the component. It never
+ * carries credentials: those come from the `credentialsHandle` callback.
+ * Function handles are strings.
+ */
+export type RuntimeConfig = {
+  providers: ProviderName[];
+  sendVia: ProviderName;
+  credentialsHandle: string;
+  onInboundHandle?: string;
+  onEventHandle?: string;
+  testMode: boolean;
+  testAllowlist: string[];
+  defaultTenant?: string;
+  adapterOptions: AdapterOptions;
+  unsubscribe?: { url: string; mailto?: string };
+  keepRawMime: boolean;
+  messageIdDomain?: string;
+  /**
+   * `Authentication-Results` authserv-ids this deployment trusts (the host
+   * that added the header). Without a match no header verdicts are recorded.
+   */
+  trustedAuthServIds?: string[];
+};

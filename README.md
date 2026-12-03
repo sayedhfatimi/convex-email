@@ -1,0 +1,701 @@
+# @sayedhfatimi/convex-email
+
+A provider-neutral email component for [Convex](https://convex.dev). One client class, `Email`, sends and receives mail through Resend or Amazon SES, stores every message and delivery event, and keeps suppressions, unsubscribes and threads in one place, so you can move from one provider to the other without losing any of it.
+
+- Sending is queued: `mail.send` returns a message id at once and delivery runs in the background with retries.
+- Credentials never enter the component. Your app supplies them from a callback, per use.
+- Test mode is on by default: only addresses you allowlist are really sent to.
+- Delivery events (sent, delivered, bounced, complained, ...) update the message and, for hard bounces and complaints, suppress the address.
+- Inbound mail (Resend receiving, SES receipt rules, or raw MIME you hold) is parsed, cleaned, threaded and handed to your `onInbound` function.
+- Optional tenants: one deployment can serve several customers, each with their own provider account.
+
+Status: 0.1.0 is not released yet. Resend and SES have been exercised against fakes and recorded payloads; the items still to be confirmed against the live providers are listed under [Not yet verified live](#not-yet-verified-live).
+
+The component runs entirely in Convex's default runtime. Components cannot contain `"use node"` files, so HTML cleaning, SNS signature checks and SigV4 signing all use runtime-neutral libraries.
+
+## Install
+
+```sh
+bun add @sayedhfatimi/convex-email
+# or: npm install @sayedhfatimi/convex-email
+```
+
+Requires `convex` `^1.51.1`. Mount the component in `convex/convex.config.ts`:
+
+```ts
+import { defineApp } from "convex/server";
+import email from "@sayedhfatimi/convex-email/convex.config.js";
+
+const app = defineApp();
+app.use(email);
+
+export default app;
+```
+
+## What your app writes
+
+The example app in [`example/convex`](example/convex) is the working version of the next two files (shown here slightly condensed), and every other sample in this README is copied from [`example/convex/readmeExamples.ts`](example/convex/readmeExamples.ts). Both are type-checked against the real API by `bun run check`.
+
+```ts
+// convex/email.ts
+import { v } from "convex/values";
+import {
+  type CredentialPurpose,
+  Email,
+  type ProviderName,
+  type ResendCredentials,
+  type SesCredentials,
+  type UnsubscribeCredentials,
+  vCredentialPurpose,
+  vEventForApp,
+  vInboundForApp,
+  vProviderName,
+} from "@sayedhfatimi/convex-email";
+import { components, internal } from "./_generated/api";
+import { internalAction, internalMutation } from "./_generated/server";
+
+export const mail = new Email(components.email, {
+  providers: ["resend", "ses"], // every provider this deployment talks to
+  sendVia: "resend", // where new mail goes; flipping it is the cutover
+  credentials: internal.email.credentials,
+  onInbound: internal.email.route, // optional
+  onEvent: internal.email.onEvent, // optional
+  // Mail only really leaves for the allowlist until EMAIL_LIVE=true.
+  testMode: process.env.EMAIL_LIVE !== "true",
+  testAllowlist: ["me@example.com"],
+  resend: { ownDomains: ["example.com"] }, // Resend inbound only, see below
+  unsubscribe: { url: `${process.env.CONVEX_SITE_URL}/email/unsubscribe` },
+});
+
+/**
+ * The only place a secret is read. The component calls this for every send,
+ * inbound fetch, webhook verification and unsubscribe, and keeps nothing.
+ */
+export const credentials = internalAction({
+  args: {
+    provider: v.union(vProviderName, v.null()),
+    tenant: v.union(v.string(), v.null()),
+    purpose: vCredentialPurpose,
+  },
+  handler: async (
+    _ctx,
+    args: {
+      provider: ProviderName | null;
+      tenant: string | null;
+      purpose: CredentialPurpose;
+    },
+  ): Promise<ResendCredentials | SesCredentials | UnsubscribeCredentials> => {
+    // Asked with `provider: null`: the secret belongs to no provider, so
+    // unsubscribe links keep working across a provider cutover.
+    if (args.purpose === "unsubscribe") {
+      return { unsubscribeSecret: process.env.EMAIL_UNSUBSCRIBE_SECRET! };
+    }
+    if (args.provider === "resend") {
+      return {
+        provider: "resend",
+        apiKey: process.env.RESEND_API_KEY!,
+        webhookSecret: process.env.RESEND_WEBHOOK_SECRET!,
+      };
+    }
+    if (args.provider === "ses") {
+      return {
+        provider: "ses",
+        region: process.env.AWS_REGION!,
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+        configurationSets: {
+          transactional: process.env.SES_CONFIGURATION_SET!,
+        },
+        trustedTopicArns: process.env.SES_TOPIC_ARNS!.split(","),
+        inboundBuckets: process.env.SES_INBOUND_BUCKETS!.split(","),
+      };
+    }
+    throw new Error("unknown provider");
+  },
+});
+
+export const route = internalMutation({
+  args: vInboundForApp,
+  handler: async (_ctx, message) => ({
+    handled: message.verdicts.dmarc === "pass",
+  }),
+});
+
+export const onEvent = internalMutation({
+  args: vEventForApp,
+  handler: async () => null,
+});
+```
+
+The `!` assertions keep the snippet short; the example app checks each variable and fails with its name when one is missing.
+
+Create **one `Email` instance per component mount** and use it everywhere. Each call stores the options it was made with (provider list, handles, test mode, adapter options) in a single config row that background work reads; two instances with different options would overwrite each other, last writer wins. A message's unsubscribe settings are the exception: they are captured when it is sent.
+
+Routes are mounted by your app, not by the component:
+
+```ts
+// convex/http.ts
+import { httpRouter } from "convex/server";
+import { mail } from "./email";
+
+const http = httpRouter();
+
+// Each configured provider keeps its own route; both stay mounted in a cutover.
+// On Resend mount ONE account-level route: Resend sends every event to every
+// endpoint, so per-tenant Resend routes would store each inbound mail once per
+// route.
+http.route({
+  path: "/email/webhook/resend",
+  method: "POST",
+  handler: mail.webhookHandler("resend"),
+});
+http.route({
+  path: "/email/webhook/ses",
+  method: "POST",
+  handler: mail.webhookHandler("ses"),
+});
+// Tenants with their own provider accounts mount a tenant path segment.
+http.route({
+  pathPrefix: "/email/webhook/ses/",
+  method: "POST",
+  handler: mail.webhookHandler("ses", {
+    tenantPathPrefix: "/email/webhook/ses/",
+  }),
+});
+
+// The page your app serves at this URL receives `t` and POSTs it back (see
+// Unsubscribe). Without `redirectTo` the built-in confirm page is shown.
+http.route({
+  path: "/email/unsubscribe",
+  method: "GET",
+  handler: mail.unsubscribeHandler({
+    redirectTo: "https://app.example.com/unsubscribed",
+  }),
+});
+http.route({
+  path: "/email/unsubscribe",
+  method: "POST",
+  handler: mail.unsubscribeHandler(),
+});
+
+export default http;
+```
+
+The webhook URLs are on your deployment's HTTP actions domain (`https://<deployment>.convex.site/email/webhook/resend`).
+
+## Sending
+
+`mail.send(ctx, input)` works from a mutation or an action and returns the message id. It validates, writes the message row and the bodies, and queues delivery; it does not wait for the provider.
+
+```ts
+export const sendTicketReply = mutation({
+  args: {
+    to: v.string(),
+    ticketId: v.string(),
+    replyId: v.string(),
+    inReplyTo: v.string(),
+  },
+  handler: async (ctx, { to, ticketId, replyId, inReplyTo }): Promise<string> =>
+    await mail.send(ctx, {
+      from: "Support <support@example.com>",
+      to,
+      subject: "Re: your request",
+      text: "Thanks, we are on it.",
+      inReplyTo,
+      tags: { ticket: ticketId },
+      // One key per reply: a key per ticket would swallow every later reply.
+      idempotencyKey: `ticket-reply-${replyId}`,
+    }),
+});
+```
+
+Fields: `from`, `to`, `cc`, `bcc`, `replyTo` (a string or an array), `subject`, `html` and/or `text` (at least one), `attachments`, `inReplyTo`, `category`, `tenant`, `stream`, `tags`, `headers`, `idempotencyKey`.
+
+- `inReplyTo` is a component message id or an RFC `Message-ID`. The component sets `In-Reply-To` and `References` and puts the message in the parent's thread.
+- `stream` is `"transactional"` (default) or `"bulk"`. Each has its own queue, so a newsletter cannot delay a sign-in email. A bulk send can use a second SES configuration set (`configurationSets.bulk`).
+- `idempotencyKey` is per tenant: a second `send` with the same key returns the first message's id instead of sending again.
+- `tags` come back on `onEvent` and, for replies, on `parent.tags` in `onInbound`. Keys match `^[A-Za-z][A-Za-z0-9_-]{0,63}$`, values match `^[A-Za-z0-9_-]{1,256}$`, at most 50 tags, and the `cx_` prefix is reserved.
+- `headers` are extra headers. You cannot set structural or threading headers (`From`, `To`, `Cc`, `Bcc`, `Sender`, `Reply-To`, `Subject`, `Date`, `Return-Path`, `MIME-Version`, `Message-ID`, `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, anything `Content-*`), and each name may appear once (case-insensitive). At most 50 headers, each value up to 998 characters with no control characters. SESv2 accepts at most 15 custom headers: more than that is a permanent error from SES.
+- At most 100 recipients across `to`, `cc` and `bcc`. Addresses are lower-cased and de-duplicated. Recipients are sent as bare addresses (display names are not kept) in 0.1.0; the `from` display name is kept (on SES a non-ASCII one is RFC 2047 encoded).
+- When `unsubscribe` is configured, a message with a `category` must have exactly one recipient across `to`, `cc` and `bcc`: the unsubscribe link in it names that address.
+- The raw size limit is 10 MiB on both adapters (bodies plus attachments). The providers allow about 30 MiB raw (40 MB after base64), but a send holds the whole message in memory in Convex's default runtime, so the component stays well below that; the live probes measure the real ceiling.
+
+Sending from an action works the same way:
+
+```ts
+export const sendFromAction = action({
+  args: { to: v.string() },
+  handler: async (ctx, { to }): Promise<string> =>
+    await mail.send(ctx, {
+      from: "Example <hello@example.com>",
+      to,
+      subject: "Sent from an action",
+      text: "Hello.",
+    }),
+});
+```
+
+### Attachments
+
+Store the file first, then pass its id. An attachment can be linked to one message only.
+
+```ts
+export const sendWithAttachment = mutation({
+  args: { to: v.string(), bytes: v.bytes() },
+  handler: async (ctx, { to, bytes }): Promise<string> => {
+    const invoice = await mail.storeAttachment(ctx, {
+      bytes,
+      filename: "invoice.pdf",
+      contentType: "application/pdf",
+    });
+    return await mail.send(ctx, {
+      from: "Billing <billing@example.com>",
+      to,
+      subject: "Your invoice",
+      text: "Attached.",
+      attachments: [invoice],
+    });
+  },
+});
+```
+
+For a large file, have the browser upload to a one-time URL instead of passing bytes through a mutation:
+
+```ts
+export const startUpload = mutation({
+  args: {},
+  handler: async (ctx): Promise<string> => await mail.attachmentUploadUrl(ctx),
+});
+
+export const finishUpload = mutation({
+  args: {
+    storageId: v.string(),
+    filename: v.string(),
+    contentType: v.string(),
+  },
+  handler: async (ctx, args): Promise<string> =>
+    await mail.registerUpload(ctx, args),
+});
+```
+
+`storeAttachment` and `registerUpload` also take `contentId` and `disposition: "inline"` for images referenced from the HTML (`cid:`). Files that are stored but never attached are removed by `cleanup`.
+
+### Statuses
+
+A message's `status` is one of `queued`, `test`, `suppressed`, `sending`, `sent`, `delivery_delayed`, `delivered`, `bounced`, `complained`, `failed`, `rejected` (and `received` for inbound mail). It only moves forward, so events that arrive out of order cannot undo a later state. `mail.status(ctx, id)` returns it; `mail.get(ctx, id)` returns the message with its attachments, events and short-lived URLs for the stored bodies (`null` once `cleanup` has removed them).
+
+Delivery to the provider is retried when the failure is transient (8 attempts, backing off from 5 s and doubling: about ten minutes in all), and recorded as `failed` with an error text when it is not or when the attempts run out. The error text never contains a credential and is cut to 1000 characters. The transactional queue runs 4 sends at a time, the bulk queue 2.
+
+`mail.retrySend(ctx, messageId)` queues a `failed` message again (status back to `queued`, error cleared, on its own stream's queue). It re-runs the suppression and unsubscribe checks first, so a recipient who bounced, complained or unsubscribed since is dropped into `suppressedRecipients`; if no `To` recipient is left the message becomes `suppressed` and is not queued. It returns the resulting status (`queued` or `suppressed`). It throws for any other status, and for a failure the provider reported after accepting the message (send that one anew). When an attempt ended without an answer from the provider (a network error or a timeout), the message is marked `deliveryAmbiguous` (readable from `get`): the provider may already have delivered it. `retrySend` then refuses unless you pass `{ force: true }`. Resend drops a resend of the same message within its idempotency window (the key is the component message id); SES has no idempotency key, so a forced retry on SES can deliver twice.
+
+```ts
+export const retryFailedSend = mutation({
+  args: { id: v.string(), force: v.optional(v.boolean()) },
+  handler: async (ctx, { id, force }): Promise<void> => {
+    await mail.retrySend(ctx, id, { force });
+  },
+});
+```
+
+Delivery is at-least-once in one narrow window: if the process dies between the provider accepting a message and the component recording it, the retry sends again. Resend drops the duplicate through the `Idempotency-Key` header (the component message id); SES has no idempotency key, so on SES that window can produce a duplicate.
+
+## Credentials and the security model
+
+The `credentials` callback is an `internalAction` of yours. The component calls it with `{ provider, tenant, purpose }` every time it needs a secret (`send`, `fetchInbound`, `verifyWebhook`, `unsubscribe`), uses the result in memory, and discards it. No API key, AWS secret, webhook secret or unsubscribe secret is written to a table, a log line or an error message. What the component stores is a function handle for your callback (a reference, not a secret).
+
+For one set of credentials from environment variables, see `email.ts` above. For per-tenant secrets, look them up by tenant:
+
+```ts
+type TenantSecrets = {
+  resendApiKey: string;
+  resendWebhookSecret: string;
+  unsubscribeSecret: string;
+};
+
+/** Replace the body with a lookup in your own (encrypted) table. */
+export const tenantSecrets = internalQuery({
+  args: { tenant: v.string() },
+  handler: async (_ctx, { tenant }): Promise<TenantSecrets | null> => {
+    const all: Record<string, TenantSecrets> = JSON.parse(
+      process.env.TENANT_SECRETS ?? "{}",
+    );
+    return all[tenant] ?? null;
+  },
+});
+
+export const tenantCredentials = internalAction({
+  args: {
+    provider: v.union(vProviderName, v.null()),
+    tenant: v.union(v.string(), v.null()),
+    purpose: vCredentialPurpose,
+  },
+  handler: async (
+    ctx,
+    args: {
+      provider: ProviderName | null;
+      tenant: string | null;
+      purpose: CredentialPurpose;
+    },
+  ): Promise<ResendCredentials | SesCredentials | UnsubscribeCredentials> => {
+    if (args.tenant === null) throw new Error("a tenant is required");
+    const secrets: TenantSecrets | null = await ctx.runQuery(
+      internal.readmeExamples.tenantSecrets,
+      { tenant: args.tenant },
+    );
+    if (!secrets) throw new Error("unknown tenant");
+    if (args.purpose === "unsubscribe") {
+      return { unsubscribeSecret: secrets.unsubscribeSecret };
+    }
+    if (args.provider === "resend") {
+      return {
+        provider: "resend",
+        apiKey: secrets.resendApiKey,
+        webhookSecret: secrets.resendWebhookSecret,
+      };
+    }
+    throw new Error("unsupported provider");
+  },
+});
+```
+
+Throw for a tenant you do not know: a message whose credentials cannot be fetched is recorded as `failed`, and a webhook for it gets a 500 and is not stored (the provider retries it).
+
+**Your app authorises reads.** The component has no notion of users. `status`, `get`, `inboundBody` and `attachmentUrl` take bare ids, so anything you expose to a client must first check that the id belongs to the caller (and tenant) in your own tables:
+
+```ts
+export const myMessageStatus = query({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<string | null> => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) throw new Error("not signed in");
+    // Check here that `id` belongs to this user (your own table) before
+    // asking the component about it.
+    return await mail.status(ctx, id);
+  },
+});
+```
+
+Other rules the component keeps for you: it never reads `process.env`, never reads `ctx.auth`, and defines no HTTP routes of its own.
+
+## Test mode
+
+`testMode` defaults to `true`. In test mode, a message is only sent when every remaining recipient (to, cc and bcc) is in `testAllowlist`; otherwise it is stored with status `test` and nothing leaves. Set `testMode: false` (the example uses `EMAIL_LIVE=true`) when you are ready for real recipients. Suppressed and unsubscribed recipients are dropped before the test-mode check.
+
+## Tenants
+
+`tenant` is optional everywhere. The component keeps suppressions, unsubscribes, Message-ID lookups and threads inside a tenant, and passes the tenant to your `credentials` callback.
+
+- A single-tenant app never passes one.
+- An app with one tenant per deployment sets `tenant` in the `Email` options: it is the default for every call that does not pass its own.
+- A multi-tenant app passes `tenant` on each call (`send`, `storeAttachment`, `suppressions.*`, `unsubscribes.*`, `listUnhandled`, `receiveRaw`).
+- On SES the tenant is also sent as the SES `TenantName`. On Resend it is kept by the component only and never sent to the provider.
+
+Webhooks are verified with the tenant's own credentials, so the tenant has to come from the URL, not the payload. Mount the route with a `tenantPathPrefix` (the route's own `pathPrefix`); exactly one path segment after it is the tenant, matching `[A-Za-z0-9._~-]{1,128}`, and anything else is a 400. Events and inbound mail are scoped to the tenant whose credentials verified the webhook.
+
+On a shared provider account mounted with one account-level route (no route tenant and no default `tenant`; the right set-up for Resend), inbound mail arrives with no tenant. When it answers one of your messages and its `From` is one of that message's recipients, it takes that message's tenant and the `onInbound` message carries `tenantAdopted: true`. A stranger quoting the same Message-ID gets neither the tenant nor a `parent`. Known limit: a redelivered, tenant-adopted inbound message that has no Message-ID can be stored twice (rare: Resend inbound always carries one).
+
+Two consequences to plan for:
+
+- An app that sets a default tenant but also sends for other tenants through one shared provider account needs per-tenant routes on SES (one SNS subscription per tenant route): the plain route belongs to the default tenant, so events for other tenants' messages arriving there are stored as unmatched (orphan) events. On a shared Resend account per-tenant routes do not work (Resend sends every event to every endpoint): leave the default tenant unset and mount one account-level route.
+- Messages stored without a tenant become unmatched once a default tenant is configured: events no longer find them. Pick the default before you send.
+
+## Delivery events
+
+Each webhook is verified, parsed into normalized events and appended to the message's event log: `sent`, `delivered`, `delivery_delayed`, `bounced` (with `bounceType`: `hard`, `soft` or `undetermined`), `complained`, `failed`, `rejected`. Duplicates (providers redeliver) are ignored. An event for a message this component did not send, for example from another product on a shared Resend account, is stored as an orphan and otherwise ignored. Orphan events accumulate: `cleanup` does not prune them yet.
+
+`onEvent` is called through a queue for each event that matched a message (not for orphans), so a slow handler never blocks the webhook:
+
+```ts
+export const onEvent = internalMutation({
+  args: vEventForApp, // { messageId, type, bounceType?, at, tags }
+  handler: async (): Promise<null> => null,
+});
+```
+
+### Suppression
+
+A hard bounce or a complaint adds a suppression for the addresses the message went to. Soft and undetermined bounces do not. A suppressed address is dropped from later sends (listed in the message's `suppressedRecipients`); if every recipient is dropped, or every `to` recipient is (no message goes out without a `To`), the message is `suppressed`. Addresses are lower-cased and trimmed, never plus-stripped.
+
+```ts
+export const suppressed = query({
+  args: { paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { paginationOpts }) =>
+    await mail.suppressions.list(ctx, { paginationOpts }),
+});
+
+export const unsuppress = mutation({
+  args: { address: v.string() },
+  handler: async (ctx, { address }): Promise<void> => {
+    await mail.suppressions.remove(ctx, { address });
+  },
+});
+```
+
+`mail.suppressions.add` adds one by hand.
+
+### Unsubscribe
+
+Send with a `category` and, if you configured `unsubscribe: { url, mailto? }`, the message carries `List-Unsubscribe` (your URL with a signed token `t`, plus a `mailto:` when set) and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. The token is signed with the `unsubscribeSecret` from your credentials callback, which is asked with `{ provider: null, tenant, purpose: "unsubscribe" }` both when signing and when checking a link, so links survive a provider cutover. The token names the tenant, address and category. The URL and `mailto` are those configured when the message was sent. A bulk send with a category and no `unsubscribe` option is rejected; on the transactional stream the header is simply left off.
+
+```ts
+export const sendNewsletter = mutation({
+  args: { to: v.string() },
+  handler: async (ctx, { to }): Promise<string> =>
+    await mail.send(ctx, {
+      from: "News <news@example.com>",
+      to,
+      subject: "This month",
+      html: "<p>News.</p>",
+      stream: "bulk",
+      category: "newsletter",
+    }),
+});
+```
+
+How `unsubscribeHandler` behaves:
+
+- **POST** is the RFC 8058 one-click path used by mail clients. It records the unsubscribe and answers `200 ok`, or `400` for a bad link. The token is read from the query string or from a form field `t`.
+- **GET** never records anything (link scanners fetch GETs). With `redirectTo` it redirects to your page with `t`, `category` and `ok` (`ok=1`, or `ok=0` for a bad link) appended; your page should send `Referrer-Policy: no-referrer`, show a confirm button and POST `t` back to the unsubscribe route. Without `redirectTo` it serves a built-in page with one confirm button that posts the token back.
+
+Read and change a person's choices from your own preferences screen:
+
+```ts
+export const preferences = query({
+  args: { address: v.string() },
+  handler: async (ctx, { address }) =>
+    await mail.unsubscribes.list(ctx, { address }),
+});
+
+export const resubscribe = mutation({
+  args: { address: v.string() },
+  handler: async (ctx, { address }): Promise<void> => {
+    await mail.unsubscribes.set(ctx, {
+      address,
+      category: "newsletter",
+      unsubscribed: false,
+    });
+  },
+});
+```
+
+## Inbound mail
+
+Mail arrives from a provider webhook (Resend receiving, an SES receipt rule) or from `mail.receiveRaw`. Each one gets a stored row. A queued job fetches the full message, parses the MIME, cleans the HTML, stores bodies and attachments in file storage, resolves the thread, and calls your `onInbound` function with a normalized message. You return `{ handled: boolean, note?: string }`. If the function throws or returns `handled: false`, the message is kept as `unhandled`.
+
+```ts
+export const routeInbound = internalMutation({
+  args: vInboundForApp,
+  handler: async (
+    _ctx,
+    message,
+  ): Promise<{ handled: boolean; note?: string }> => {
+    if (message.verdicts.dmarc !== "pass") {
+      return { handled: false, note: "DMARC did not pass" };
+    }
+    // `parent.tags` are the tags this app set when it sent the original. A
+    // reply from someone who was not a recipient only quotes our Message-ID,
+    // so check `senderWasRecipient` before trusting them.
+    const ticket = message.parent?.senderWasRecipient
+      ? message.parent.tags.ticket
+      : undefined;
+    if (ticket === undefined) {
+      return { handled: false, note: "not a reply to a ticket" };
+    }
+    return { handled: true };
+  },
+});
+```
+
+What the handler receives (`InboundForApp`): `messageId`, `tenant`, `provider` (`"resend"`, `"ses"` or `"raw"`), `from`, `to`, `cc`, `subject`, `text`, `textFromHtml`, cleaned `html`, `bodyByReference`, `hasRemoteImages`, `attachments` (`id`, `filename`, `contentType`, `size`), `verdicts` (`spf`, `dkim`, `dmarc`), `threadId`, `parent`, `truncated`, `tenantAdopted`, and the stored `headers`. The `note` you return is kept on the inbound row (`appNote` in `listUnhandled`), handled or not.
+
+- **Bodies.** Text plus HTML over 256 KiB are not passed inline (`bodyByReference: true`); read them in an action with `mail.inboundBody(ctx, messageId)`. Attachment bytes: `mail.attachmentUrl(ctx, attachmentId)` returns a short-lived URL.
+- **Text.** `text` is present whenever the message had any body. When the sender sent no text part (absent, empty or only whitespace) but did send HTML (common for automated senders), the component derives `text` from the HTML (read before cleaning, so `<title>`, `<noscript>`, `<template>`, `<svg>`, `hidden` and `display:none` content such as preheaders is left out) and sets `textFromHtml: true` on the `onInbound` message and on the `get` view. Blocks and `<br>` become line breaks, list items get `- `, a link reads `text [url]` (just the text when it equals the URL), entities are decoded, and images, styles, scripts, zero-width padding and tracking pixels are dropped. A real text part is kept verbatim and `textFromHtml` is absent. A message with no readable content in either part has no `text`. Derived text is cut at 1 MiB (and the message marked `truncated`), and the HTML it is read from at 2 MiB.
+- **HTML** is cleaned with an allow-list. Remote images are kept but flagged (`hasRemoteImages`, and each one carries `data-remote-image`) so you can block or allow them; block them by default. Inline raster `data:` images (png, jpeg, gif, webp; base64 only) are kept and not flagged, since Resend's Receiving API may inline `cid:` images as data URIs; every other `data:` source is dropped. Bodies and attachments served by short-lived URLs come from the deployment's storage origin with the sender's content type: never open them on a sensitive origin (one that holds your session).
+- **Parent.** When the message answers one of ours, `parent` has the outbound message id and its `tags`. `senderWasRecipient` is `true` only when the inbound `From` was one of that message's recipients; check it before trusting `parent.tags` (ticket ids, say), because anyone can quote our Message-ID.
+- **Adopted tenant.** `tenantAdopted: true` (also readable from `get`) means the message arrived with no tenant (an account-level route) and took `tenant` from the outbound message it answers, because its `From` was one of that message's recipients. `From` is not authenticated by itself: check `verdicts` (DMARC) before acting on an adopted tenant.
+- **Message-IDs** are stored in `<…>` form whatever the provider hands over, so replies thread to your outbound mail on every adapter.
+- **Verdicts.** SPF, DKIM and DMARC come from the provider where it gives them and those always win: SES always does, and Resend does too, from the `authentication` block of its Receiving API (read when the message is fetched). So `trustedAuthServIds` is not needed for Resend. Its receiving host signs `Authentication-Results` as `receive.forge.rmta.net` (observed 2026-12-03), should you ever want the header instead. Otherwise they are read from an `Authentication-Results` header, but only when `trustedAuthServIds` lists the id of the host that added it. Set that list only for a receiving service that adds its own header and strips forged ones carrying its id; only the topmost header is considered. With no match, no verdicts are recorded.
+- **Duplicates.** A second notification for the same provider id does nothing. Inbound mail with the same Message-ID, sender and content as a stored message is a duplicate; a Message-ID reused by a different message is stored separately and flagged.
+- **Limits.** Sender-controlled fields are bounded so a row always fits Convex's 1 MiB document limit: subject 2000 bytes, 200 headers (8 KiB per value, 64 KiB in total), 500 addresses per list, 100 attachments, filenames 255 bytes. Anything cut marks the stored message `truncated`. The flag is `truncated` on the `onInbound` message (present only when `true`) and on the `get` view. A message over 10 MiB fails permanently on SES. On Resend, an attachment over the limit is skipped and the message is marked `truncated`.
+- **Failures.** A provider fetch that fails is retried after 30 s, 2 min and 10 min, then the row becomes `failed`. Nothing is dropped silently: failed and unhandled rows stay listable.
+
+```ts
+/** Bodies over 256 KiB arrive `bodyByReference`: read them in an action. */
+export const readBody = internalAction({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<{ text?: string; html?: string }> =>
+    await mail.inboundBody(ctx, id),
+});
+
+/** A support screen: unhandled and failed inbound mail, and a retry. */
+export const unhandled = query({
+  args: {},
+  handler: async (ctx) => await mail.listUnhandled(ctx, { limit: 50 }),
+});
+
+export const retry = action({
+  args: { id: v.string() },
+  handler: async (ctx, { id }) => await mail.retryInbound(ctx, id),
+});
+```
+
+`retryInbound` re-runs a `failed` message from the start, and calls `onInbound` again for an `unhandled` one. For any other state it does nothing and returns `{ acted: false, state }`. The id to pass is the inbound row's `id` from `listUnhandled`.
+
+If you already hold the raw message (for example your own mail router), hand it in; it runs the same pipeline:
+
+```ts
+export const receiveFromRouter = action({
+  args: { mime: v.bytes() },
+  handler: async (ctx, { mime }): Promise<string> =>
+    await mail.receiveRaw(ctx, {
+      mime,
+      source: "console-router",
+      // Omit `verdicts` to fall back to a trusted Authentication-Results header.
+      verdicts: { spf: "pass", dkim: "pass", dmarc: "pass" },
+    }),
+});
+```
+
+Verdicts you pass are recorded with `source` as their origin, never as the provider's, and are authoritative: no header is read, even when you pass `{}`. The `keepRawMime` option applies to `receiveRaw` only: the raw bytes are stored for it and deleted after parsing unless `keepRawMime` is `true`. Provider-delivered mail is never kept raw by the component.
+
+## Resend set-up
+
+1. Add and verify your sending domain in Resend (the DNS records it shows), and create an API key.
+2. Add a webhook pointing at `https://<deployment>.convex.site/email/webhook/resend` (or the per-tenant route). Subscribe to the email events (`email.sent`, `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.complained`, `email.failed`) and, for inbound, `email.received`. Resend signs with Svix: its signing secret (`whsec_...`) is the `webhookSecret` you return from `credentials`.
+3. Mount one account-level Resend route (no `tenantPathPrefix`) per Resend account and leave the default `tenant` unset if the account is shared by tenants: Resend sends every event to every endpoint, so per-tenant routes would store each inbound mail once per route. Inbound replies take their tenant from the message they answer (see Tenants).
+4. For inbound, enable receiving on a domain (its MX record) and set `resend: { ownDomains: ["example.com"] }` (entries are trimmed, lower-cased and lose a leading `@`). Resend delivers every domain on the account to every webhook, so the adapter keeps only mail with a recipient whose domain exactly matches one of `ownDomains` (subdomains are not matched; list them). The `Email` constructor throws if `"resend"` is a provider, `onInbound` is set and `ownDomains` is missing or empty, because every Resend inbound message would otherwise be ignored.
+5. Return `{ provider: "resend", apiKey, webhookSecret }` from your callback.
+
+Resend dedupes sends through the `Idempotency-Key` header, which the component sets to the message id. Tags starting `cx_` are never sent to Resend.
+
+## Amazon SES set-up
+
+1. **Identity.** Verify the domain (or address) you send from in SES, in the region you will use, and move the account out of the sandbox.
+2. **Configuration sets, one per stream.** Create a configuration set for the transactional stream (and a second one for bulk if you want separate reputation and metrics). Add an event destination to each that publishes to an SNS topic, with the event types `Send`, `Delivery`, `DeliveryDelay`, `Bounce`, `Complaint`, `Reject` and `Rendering Failure`. Return them as `configurationSets: { transactional, bulk? }`; a bulk send uses the transactional set when no bulk one is given.
+3. **SNS to the webhook.** Subscribe each topic over HTTPS to `https://<deployment>.convex.site/email/webhook/ses` (or the per-tenant route). The component confirms the subscription itself. It verifies every SNS message signature (the signing certificate is fetched only from an `sns.<region>.amazonaws.com` host) and refuses topics that are not listed: put every topic ARN, including the inbound one, in `trustedTopicArns`. A failed verification is a 401; a certificate that cannot be fetched (network error, timeout, non-2xx) is a 500, so SNS delivers the message again.
+4. **Inbound (optional).** Verify the receiving domain's MX record, create an S3 bucket, and add a receipt rule with an S3 action that writes to the bucket and notifies an SNS topic (the notification must carry the bucket and object key, so set the topic on the S3 action). Subscribe the topic to the same webhook. List the bucket in `inboundBuckets`: the adapter will only read buckets named there, and with none listed it refuses all inbound fetches. SES receiving is only available in some regions.
+5. **IAM.** The credentials you return need to send and, for inbound, to read the bucket. A starting policy:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ses:SendEmail",
+      "Resource": [
+        "arn:aws:ses:eu-west-1:111122223333:identity/example.com",
+        "arn:aws:ses:eu-west-1:111122223333:configuration-set/transactional",
+        "arn:aws:ses:eu-west-1:111122223333:configuration-set/bulk"
+      ],
+      "Condition": {
+        "StringLike": { "ses:FromAddress": "*@example.com" }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::example-inbound-mail/*"
+    }
+  ]
+}
+```
+
+The `ses:FromAddress` condition stops the key from being used to send as any other address. Adjust regions, account id, names and the sender pattern; if you use SES tenants, also grant what AWS requires for them. Use a dedicated IAM user with just this policy.
+
+Return `{ provider: "ses", region, accessKeyId, secretAccessKey, sessionToken?, configurationSets, trustedTopicArns, inboundBuckets }` from your callback.
+
+SES chooses the `Message-ID` itself, so the component sends none: it learns the real one from the `Send` event and updates the message. The tenant, when there is one, is sent as the SES `TenantName`.
+
+## Capabilities
+
+|                                | Resend                                                         | Amazon SES                                                                                       |
+| ------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Inbound                        | yes (Receiving API)                                            | yes (receipt rule to S3 + SNS)                                                                   |
+| Provider-side tenants          | no (tenant kept by the component only)                         | yes (`TenantName`)                                                                               |
+| Provider-side list management  | no                                                             | available in SES; unused, because the component sends its own `List-Unsubscribe` headers on both |
+| Max message / attachment (raw) | 10 MiB / 10 MiB                                                | 10 MiB / 10 MiB                                                                                  |
+| Idempotency on send            | yes (`Idempotency-Key`)                                        | no                                                                                               |
+| Custom headers per message     | 50 (the component's limit)                                     | 15 (SESv2); more is a permanent error                                                            |
+| Events                         | sent, delivered, delivery_delayed, bounced, complained, failed | sent, delivered, delivery_delayed, bounced, complained, rejected, failed                         |
+| Webhook verification           | Svix signature, 5 min tolerance                                | SNS signature + trusted topics                                                                   |
+
+A `send` that is over the size limit of the provider in `sendVia` throws at the call. A tenant on Resend is not an error: it is honoured by the component (records, suppression, unsubscribes, credentials) and never sent to Resend, so provider-side isolation of tenants needs SES.
+
+## Moving from Resend to SES
+
+One component instance can hold both providers, so moving keeps every suppression, unsubscribe, thread and live unsubscribe link, and can be rolled back.
+
+1. Keep `providers: ["resend", "ses"]`, set up SES as above, and keep both webhook routes mounted (Resend still reports events for mail it already sent, and inbound keeps arriving there until the MX record moves).
+2. Make your `credentials` callback return SES credentials for `provider: "ses"`.
+3. Flip `sendVia`:
+
+```ts
+/** The same options as the main example, with SES as the sending provider. */
+export const mailOnSes = new Email(components.email, {
+  providers: ["resend", "ses"],
+  sendVia: "ses",
+  credentials: internal.email.credentials,
+  onInbound: internal.email.route,
+  testMode: process.env.EMAIL_LIVE !== "true",
+  testAllowlist: ["me@example.com"],
+  resend: { ownDomains: ["example.com"] },
+});
+```
+
+Every message records the provider that sent or received it, and an old message's events are still matched to it. Flip `sendVia` back to roll back. A configuration where `sendVia` is not in `providers` throws on construction.
+
+## Housekeeping
+
+`cleanup({ olderThanMs })` deletes stored bodies, attachment rows and files, and the kept raw MIME of handled inbound mail, for messages older than the cut-off. It keeps message rows and events, so history and threading survive. It never touches `queued` or `sending` messages, or inbound mail that is unhandled or failed. It is global (not per tenant) and bounded per call: when it returns `more: true`, call it again. A duplicate inbound row never purges the message it points at; only the row that stored that message does. Orphan events are not pruned yet.
+
+```ts
+/** Runs `cleanup` again while it reports `more`. */
+export const cleanupAll = internalAction({
+  args: {},
+  handler: async (ctx): Promise<number> => {
+    let removed = 0;
+    for (;;) {
+      const batch: { removed: number; more: boolean } = await ctx.runMutation(
+        internal.email.cleanup,
+        {},
+      );
+      removed += batch.removed;
+      if (!batch.more) return removed;
+    }
+  },
+});
+
+/** Export this as the default from `convex/crons.ts`. */
+export const exampleCrons = () => {
+  const crons = cronJobs();
+  crons.interval("clean email", { hours: 24 }, internal.email.cleanup);
+  return crons;
+};
+```
+
+where `internal.email.cleanup` is the `internalMutation` in the example app that calls `mail.cleanup(ctx, { olderThanMs: 90 * 24 * 60 * 60 * 1000 })`.
+
+## Not yet verified live
+
+These points depend on how the real providers behave and are confirmed in a live test before 0.1.0 is released:
+
+- Whether Resend keeps the `Message-ID` header the component generates (the component relies on it to match replies to messages).
+- The format of the SES `Message-ID` host (the adapter derives `<id@email.amazonses.com>` or a regional host; the `Send` event's value replaces it).
+- The field names of Resend's Receiving API and `email.received` webhook.
+- How large a message the default runtime can send and receive (the 10 MiB cap is deliberately conservative until then).
+
+## Development
+
+- `bun install`
+- `bun run check` runs Biome, `tsc --noEmit` for `src` and `example/convex`, and the vitest suite (`vitest run --typecheck`).
+- `bun run build` emits `dist`.
+- `bun run build:codegen` regenerates `src/component/_generated` and `example/convex/_generated`, then builds. It needs a Convex deployment (`convex codegen` has none to talk to otherwise), so run it locally against a local deployment after you change a component function. The generated files are committed, and CI relies on them instead of running codegen.
+- Tests use `vi.useFakeTimers()`, register the component with `register(t)` from `@sayedhfatimi/convex-email/test`, and drain queued jobs with `await t.finishAllScheduledFunctions(vi.runAllTimers)`.
+- TypeScript 7.0.2, Biome for lint and format, bun for everything. npm is used only by the release workflow to publish.
+- Releases are cut from `v*` tags. The workflow checks the tag against `package.json`, requires the tagged commit to be on `main`, and runs the checks. It then packs the tested build. A separate job, which installs and runs nothing from the project, stages that tarball on npm through trusted publishing (OIDC, no npm token, bound to the `npm` environment that only `v*` tags may use), with provenance. A staged version goes public only when the maintainer approves it with 2FA (`npm stage approve`). A version with a `-` (for example `0.2.0-rc.1`) is staged under the `next` dist-tag, and a version already on npm is skipped.
+- Release checklist: run `bun run build:codegen` before tagging, and commit any change it makes to the `_generated` files (a test fails when a public function is missing from `src/component/_generated/component.ts`).
+
+## License
+
+Apache-2.0

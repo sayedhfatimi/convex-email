@@ -1,0 +1,222 @@
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+import {
+  vAdapterOptions,
+  vAddr,
+  vDisposition,
+  vEventType,
+  vInboundNotification,
+  vMessageStatus,
+  vProviderName,
+  vStream,
+  vVerdicts,
+} from "../shared/validators.js";
+
+export const vSuppressionReason = v.union(
+  v.literal("hard_bounce"),
+  v.literal("complaint"),
+  v.literal("manual"),
+);
+
+export const vInboundProvider = v.union(vProviderName, v.literal("raw"));
+
+export const vInboundState = v.union(
+  v.literal("received"),
+  v.literal("fetched"),
+  v.literal("handled"),
+  v.literal("unhandled"),
+  v.literal("failed"),
+);
+
+export default defineSchema({
+  /** Singleton: the runtime config last passed by the client. No credentials. */
+  config: defineTable({
+    providers: v.array(vProviderName),
+    sendVia: vProviderName,
+    credentialsHandle: v.string(),
+    onInboundHandle: v.optional(v.string()),
+    onEventHandle: v.optional(v.string()),
+    testMode: v.boolean(),
+    testAllowlist: v.array(v.string()),
+    defaultTenant: v.optional(v.string()),
+    adapterOptions: vAdapterOptions,
+    unsubscribe: v.optional(
+      v.object({ url: v.string(), mailto: v.optional(v.string()) }),
+    ),
+    keepRawMime: v.boolean(),
+    messageIdDomain: v.optional(v.string()),
+    trustedAuthServIds: v.optional(v.array(v.string())),
+  }),
+
+  messages: defineTable({
+    direction: v.union(v.literal("outbound"), v.literal("inbound")),
+    /**
+     * Outbound: `config.sendVia` at enqueue time (a later cutover never
+     * re-routes it). Inbound: the provider it arrived through, or `raw`.
+     */
+    provider: vInboundProvider,
+    tenant: v.optional(v.string()),
+    stream: vStream,
+    from: v.string(),
+    to: v.array(v.string()),
+    cc: v.array(v.string()),
+    bcc: v.array(v.string()),
+    replyTo: v.array(v.string()),
+    subject: v.string(),
+    htmlStorageId: v.optional(v.id("_storage")),
+    textStorageId: v.optional(v.id("_storage")),
+    /** App-supplied extra headers (never Message-ID, threading or unsubscribe). */
+    headers: v.array(v.object({ name: v.string(), value: v.string() })),
+    rfcMessageId: v.string(),
+    inReplyTo: v.optional(v.string()),
+    references: v.array(v.string()),
+    threadId: v.string(),
+    providerId: v.optional(v.string()),
+    status: vMessageStatus,
+    category: v.optional(v.string()),
+    /**
+     * True when the delivery worker must add `List-Unsubscribe` and
+     * `List-Unsubscribe-Post` (it signs the token, since it holds credentials).
+     */
+    unsubscribeHeader: v.optional(v.boolean()),
+    /**
+     * With `unsubscribeHeader`: the unsubscribe url and mailto at send time,
+     * so a later config change (another Email instance) never alters them.
+     */
+    unsubscribe: v.optional(
+      v.object({ url: v.string(), mailto: v.optional(v.string()) }),
+    ),
+    tags: v.record(v.string(), v.string()),
+    idempotencyKey: v.optional(v.string()),
+    error: v.optional(v.string()),
+    /**
+     * Outbound only: an attempt ended with no definite provider answer (a
+     * network error, a timeout), so the provider may have the message.
+     * `retrySend` then needs `force`. Never cleared.
+     */
+    deliveryAmbiguous: v.optional(v.literal(true)),
+    /** Recipients dropped by suppression or an unsubscribe, normalised. */
+    suppressedRecipients: v.array(v.string()),
+    /**
+     * Inbound only: the `inbound` row that created it. A duplicate row may
+     * point at this message too, but only this row may purge its bodies.
+     */
+    inboundId: v.optional(v.id("inbound")),
+    /** Inbound only: SPF/DKIM/DMARC verdicts and who vouched for them. */
+    verdicts: v.optional(vVerdicts),
+    verdictsSource: v.optional(v.string()),
+    /** Inbound only: the cleaned HTML still has remote images (marked). */
+    hasRemoteImages: v.optional(v.boolean()),
+    /** Inbound only: the parsed addresses, exactly as parsed (never re-parsed). */
+    addrs: v.optional(
+      v.object({ from: vAddr, to: v.array(vAddr), cc: v.array(vAddr) }),
+    ),
+    /** Inbound only: SHA-256 over subject, bodies and attachment names/sizes. */
+    contentHash: v.optional(v.string()),
+    /** Inbound only: the stored text was derived from the HTML (set only when true). */
+    textFromHtml: v.optional(v.literal(true)),
+    /** Inbound only: a field was cut to fit the bounds (set only when true). */
+    truncated: v.optional(v.boolean()),
+    /**
+     * Inbound only: it arrived with no tenant and took its parent's (the
+     * sender was one of that outbound message's recipients).
+     */
+    tenantAdopted: v.optional(v.literal(true)),
+    /** Inbound only: another inbound message already used this Message-ID. */
+    messageIdReused: v.optional(v.boolean()),
+    /** Set by `cleanup` once the bodies and attachments have been removed. */
+    bodiesPurgedAt: v.optional(v.number()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_status_purged", ["status", "bodiesPurgedAt"])
+    .index("by_tenant_rfcMessageId", ["tenant", "rfcMessageId"])
+    /** Parent lookup for inbound mail that arrived with no tenant. */
+    .index("by_rfcMessageId", ["rfcMessageId"])
+    .index("by_provider_providerId", ["provider", "providerId"])
+    .index("by_tenant_thread", ["tenant", "threadId"])
+    .index("by_tenant_idempotencyKey", ["tenant", "idempotencyKey"])
+    .index("by_status_updatedAt", ["status", "updatedAt"]),
+
+  attachments: defineTable({
+    /** Unset until a send links it; an attachment links to one message only. */
+    messageId: v.optional(v.id("messages")),
+    /** The tenant it was stored for; only that tenant's sends may link it. */
+    tenant: v.optional(v.string()),
+    storageId: v.id("_storage"),
+    filename: v.string(),
+    contentType: v.string(),
+    size: v.number(),
+    contentId: v.optional(v.string()),
+    disposition: vDisposition,
+  })
+    .index("by_message", ["messageId"])
+    .index("by_storageId", ["storageId"]),
+
+  /** Delivery events from webhooks, kept even when no message matches. */
+  events: defineTable({
+    /** The webhook route's tenant, which scopes matching and de-duplication. */
+    tenant: v.optional(v.string()),
+    messageId: v.optional(v.id("messages")),
+    provider: vProviderName,
+    providerId: v.string(),
+    providerEventId: v.string(),
+    type: vEventType,
+    bounceType: v.optional(
+      v.union(v.literal("hard"), v.literal("soft"), v.literal("undetermined")),
+    ),
+    at: v.number(),
+    detail: v.optional(v.string()),
+    /** True when no message of ours carries `providerId`. */
+    orphan: v.boolean(),
+  })
+    .index("by_tenant_provider_eventId", [
+      "tenant",
+      "provider",
+      "providerEventId",
+    ])
+    .index("by_message", ["messageId"]),
+
+  /** Inbound mail, one row per provider notification (or raw hand-in). */
+  inbound: defineTable({
+    provider: vInboundProvider,
+    providerId: v.optional(v.string()),
+    tenant: v.optional(v.string()),
+    /** What the provider told us: where the content lives, who it was for. */
+    notification: v.optional(vInboundNotification),
+    source: v.optional(v.string()),
+    /** Verdicts the caller handed to `receiveRaw`. */
+    verdicts: v.optional(vVerdicts),
+    state: vInboundState,
+    messageId: v.optional(v.id("messages")),
+    rawStorageId: v.optional(v.id("_storage")),
+    failure: v.optional(v.string()),
+    /** Scheduled fetch re-attempts used so far. */
+    attempts: v.optional(v.number()),
+    appNote: v.optional(v.string()),
+    /** Set by `cleanup` once the message bodies and raw MIME are gone. */
+    purgedAt: v.optional(v.number()),
+  })
+    .index("by_state_purged", ["state", "purgedAt"])
+    .index("by_tenant_provider_providerId", [
+      "tenant",
+      "provider",
+      "providerId",
+    ])
+    .index("by_tenant_state", ["tenant", "state"]),
+
+  suppressions: defineTable({
+    tenant: v.optional(v.string()),
+    address: v.string(),
+    reason: vSuppressionReason,
+    sourceMessageId: v.optional(v.id("messages")),
+    createdAt: v.number(),
+  }).index("by_tenant_address", ["tenant", "address"]),
+
+  unsubscribes: defineTable({
+    tenant: v.optional(v.string()),
+    address: v.string(),
+    category: v.string(),
+    createdAt: v.number(),
+  }).index("by_tenant_address_category", ["tenant", "address", "category"]),
+});

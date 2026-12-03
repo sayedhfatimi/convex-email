@@ -1,0 +1,42 @@
+{
+  "created_at": "2026-12-03T13:41:52.000Z",
+  "data": {
+    "attachments": [
+      {
+        "content_disposition": "attachment",
+        "content_id": null,
+        "content_type": "image/png",
+        "filename": "icon-512.png",
+        "id": "8e37005e-916f-473f-9026-136761ec6531"
+      },
+      {
+        "content_disposition": "attachment",
+        "content_id": null,
+        "content_type": "application/pgp-keys",
+        "filename": "publickey.asc",
+        "id": "f4f0515b-7058-477b-b5c7-d132dbdbf35e"
+      },
+      {
+        "content_disposition": "attachment",
+        "content_id": null,
+        "content_type": "application/pgp-signature",
+        "filename": "signature.asc",
+        "id": "e66a4b52-8fd1-4508-a573-7a594f86c72c"
+      }
+    ],
+    "bcc": [],
+    "cc": [],
+    "created_at": "2026-12-03T13:41:57.814Z",
+    "email_id": "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
+    "from": "sender@example.org",
+    "message_id": "<abc123example@example.org>",
+    "received_for": [
+      "probe@resend-test.convex-email.dev"
+    ],
+    "subject": "Re: convex-email probe: attachment",
+    "to": [
+      "probe@resend-test.convex-email.dev"
+    ]
+  },
+  "type": "email.received"
+}

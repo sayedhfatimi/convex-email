@@ -1,0 +1,25 @@
+{
+  "created_at": "2026-12-03T11:24:24.341Z",
+  "data": {
+    "bounce": {
+      "diagnosticCode": [
+        "smtp; 550 5.1.1 As requested: user unknown <bounce@simulator.amazonses.com>"
+      ],
+      "message": "The recipient's email provider sent a hard bounce message, but didn't specify the reason for the hard bounce. We recommend removing the recipient's email address from your mailing list. Sending messages to addresses that produce hard bounces can have a negative impact on your reputation as a sender.",
+      "subType": "General",
+      "type": "Permanent"
+    },
+    "created_at": "2026-12-03T11:24:23.790Z",
+    "email_id": "01a23ba5-fcf9-72a6-8190-58d33167570f",
+    "from": "Probe <probe@resend-test.convex-email.dev>",
+    "message_id": "<010201a23ba5fe6e-33216222-296f-4d90-91c4-7ed7bea09e8d-000000@eu-west-1.amazonses.com>",
+    "subject": "convex-email probe: bounce",
+    "tags": {
+      "probe": "bounce"
+    },
+    "to": [
+      "bounced@resend.dev"
+    ]
+  },
+  "type": "email.bounced"
+}

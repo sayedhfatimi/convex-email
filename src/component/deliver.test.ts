@@ -1,0 +1,724 @@
+/// <reference types="vite/client" />
+import { createFunctionHandle, makeFunctionReference } from "convex/server";
+import { convexTest } from "convex-test";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import appSchema from "../../test/app/schema.js";
+import {
+  type CredentialsCall,
+  resetScript,
+  script,
+} from "../../test/app/script.js";
+import { createFakeAdapter } from "../adapters/fake.js";
+import {
+  resetAdaptersForTesting,
+  setAdapterForTesting,
+} from "../adapters/registry.js";
+import type { RuntimeConfig, SendResult } from "../shared/types.js";
+import { verifyUnsubToken } from "../shared/unsubToken.js";
+import { register } from "../test.js";
+import type { Doc, Id } from "./_generated/dataModel.js";
+
+const appModules = import.meta.glob("../../test/app/**/*.*s");
+
+const RESEND = {
+  provider: "resend",
+  apiKey: "re_secret_key",
+  webhookSecret: "whsec",
+};
+const SECRET = "unsub-secret-for-tests";
+
+const respondOk = (call: CredentialsCall) =>
+  call.purpose === "unsubscribe" ? { unsubscribeSecret: SECRET } : RESEND;
+
+async function setup(sendResults: SendResult[] = []) {
+  vi.useFakeTimers();
+  resetScript();
+  script.respond = respondOk;
+  const fake = createFakeAdapter({ sendResults });
+  setAdapterForTesting("resend", fake);
+  const t = convexTest(appSchema, appModules);
+  const email = register(t);
+  const handle = await t.run(
+    async () =>
+      await createFunctionHandle(
+        makeFunctionReference<"action">("credentials:get"),
+      ),
+  );
+  const config: RuntimeConfig = {
+    providers: ["resend"],
+    sendVia: "resend",
+    credentialsHandle: handle,
+    testMode: false,
+    testAllowlist: [],
+    adapterOptions: {},
+    keepRawMime: false,
+    unsubscribe: { url: "https://app.example/email/unsubscribe" },
+  };
+  type Message = Record<string, unknown>;
+  const send = async (message: Message = {}, cfg: RuntimeConfig = config) =>
+    await t.run(async (ctx) => {
+      const r = await ctx.runMutation(email.send.enqueue, {
+        config: cfg,
+        message: {
+          from: "Example <support@example.com>",
+          to: "a@x.io",
+          subject: "s",
+          text: "t",
+          ...message,
+        },
+      } as never);
+      return {
+        messageId: r.messageId as unknown as Id<"messages">,
+        status: r.status,
+      };
+    });
+  const get = async (id: Id<"messages">) => {
+    const m = await (
+      t as unknown as {
+        runInComponent: (
+          path: string,
+          fn: (ctx: {
+            db: {
+              get: (id: Id<"messages">) => Promise<Doc<"messages"> | null>;
+            };
+          }) => Promise<Doc<"messages"> | null>,
+        ) => Promise<Doc<"messages"> | null>;
+      }
+    ).runInComponent("email", (ctx) => ctx.db.get(id));
+    if (!m) throw new Error("no such message");
+    return m;
+  };
+  const drain = () => t.finishAllScheduledFunctions(vi.runAllTimers);
+  const inComponent = async <R>(
+    fn: (ctx: {
+      db: {
+        query: (table: "config") => {
+          first: () => Promise<{ _id: never } | null>;
+        };
+        delete: (id: never) => Promise<void>;
+      };
+    }) => Promise<R>,
+  ): Promise<R> =>
+    await (
+      t as unknown as {
+        runInComponent: (path: string, f: typeof fn) => Promise<R>;
+      }
+    ).runInComponent("email", fn);
+  return { t, email, fake, config, send, get, drain, inComponent };
+}
+
+type PatchDb = {
+  query: (table: "config") => {
+    first: () => Promise<{ _id: Id<"config"> } | null>;
+  };
+  patch: (id: Id<"config"> | Id<"messages">, v: object) => Promise<void>;
+};
+async function patchComponent(
+  t: { run: unknown },
+  fn: (db: PatchDb) => Promise<void>,
+): Promise<void> {
+  await (
+    t as unknown as {
+      runInComponent: (
+        path: string,
+        f: (ctx: { db: PatchDb }) => Promise<void>,
+      ) => Promise<void>;
+    }
+  ).runInComponent("email", (ctx) => fn(ctx.db));
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  resetAdaptersForTesting();
+  resetScript();
+});
+
+describe("deliver.run", () => {
+  test("sends through the adapter and records the provider id", async () => {
+    const { fake, send, get, drain } = await setup([
+      { ok: true, providerId: "p1" },
+    ]);
+    const r = await send();
+    expect(r.status).toBe("queued");
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(m.providerId).toBe("p1");
+    expect(fake.sent).toHaveLength(1);
+    const payload = fake.sent[0];
+    expect(payload?.headers).toContainEqual({
+      name: "Message-ID",
+      value: m.rfcMessageId,
+    });
+    expect(payload?.text).toBe("t");
+    expect(payload?.to).toEqual(["a@x.io"]);
+    expect(payload?.tags.cx_message).toBe(r.messageId);
+    expect(script.calls).toEqual([
+      { provider: "resend", tenant: null, purpose: "send" },
+    ]);
+  });
+
+  test("adds In-Reply-To and References from the stored fields", async () => {
+    const { fake, send, drain } = await setup();
+    await send({ inReplyTo: "<parent@x.io>" });
+    await drain();
+    const headers = fake.sent[0]?.headers ?? [];
+    expect(headers).toContainEqual({
+      name: "In-Reply-To",
+      value: "<parent@x.io>",
+    });
+    expect(headers).toContainEqual({
+      name: "References",
+      value: "<parent@x.io>",
+    });
+  });
+
+  test("provider-chosen Message-ID replaces ours", async () => {
+    const { send, get, drain } = await setup([
+      { ok: true, providerId: "p1", rfcMessageId: "<p1@email.amazonses.com>" },
+    ]);
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(m.rfcMessageId).toBe("<p1@email.amazonses.com>");
+  });
+
+  test("retryable failure retries then succeeds", async () => {
+    const { fake, send, get, drain } = await setup([
+      { ok: false, retryable: true, error: "429 slow down" },
+      { ok: true, providerId: "p2" },
+    ]);
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(m.providerId).toBe("p2");
+    expect(fake.sent).toHaveLength(2);
+  });
+
+  test("retryable failure on the last attempt records failed", async () => {
+    const { fake, send, get, drain } = await setup(
+      Array.from({ length: 8 }, () => ({
+        ok: false as const,
+        retryable: true,
+        error: "503 down",
+      })),
+    );
+    const at: number[] = [];
+    const inner = fake.send;
+    fake.send = async (creds, msg) => {
+      at.push(Date.now());
+      return await inner(creds, msg);
+    };
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error).toContain("503 down");
+    // Eight attempts, backing off from 5 s: an outage of minutes, not seconds.
+    expect(fake.sent).toHaveLength(8);
+    expect((at.at(-1) ?? 0) - (at[0] ?? 0)).toBeGreaterThan(5 * 60_000);
+  });
+
+  test("a seventh transient failure is still followed by an attempt", async () => {
+    const { fake, send, get, drain } = await setup([
+      ...Array.from({ length: 7 }, () => ({
+        ok: false as const,
+        retryable: true,
+        error: "503 down",
+      })),
+      { ok: true, providerId: "p8" },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).status).toBe("sent");
+    expect(fake.sent).toHaveLength(8);
+  });
+
+  test("permanent failure fails once", async () => {
+    const { fake, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid from" },
+    ]);
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error).toBe("invalid from");
+    expect(fake.sent).toHaveLength(1);
+  });
+
+  test("credentials failure is recorded without secrets", async () => {
+    const { fake, send, get, drain } = await setup();
+    script.respond = () => {
+      throw new Error("boom sk_live_123");
+    };
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error).toBe("credentials callback failed");
+    expect(JSON.stringify(m)).not.toContain("sk_live_123");
+    expect(fake.sent).toHaveLength(0);
+    // Retryable: the callback was tried on every attempt.
+    expect(script.calls).toHaveLength(8);
+  });
+
+  test("wrong provider credentials are refused without retrying", async () => {
+    const { fake, send, get, drain } = await setup();
+    script.respond = () => ({
+      provider: "ses",
+      region: "eu-west-2",
+      accessKeyId: "AKIA",
+      secretAccessKey: "secret",
+      configurationSets: { transactional: "tx" },
+      trustedTopicArns: [],
+    });
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error).toBe("credentials provider mismatch: expected resend");
+    expect(script.calls).toHaveLength(1);
+    expect(fake.sent).toHaveLength(0);
+  });
+
+  test("unsubscribe header carries a verifiable token", async () => {
+    const { fake, send, drain } = await setup();
+    await send({ category: "news", tenant: "acme" });
+    await drain();
+    const headers = fake.sent[0]?.headers ?? [];
+    const lu = headers.find((h) => h.name === "List-Unsubscribe");
+    expect(lu?.value).toMatch(
+      /^<https:\/\/app\.example\/email\/unsubscribe\?t=[^>]+>$/,
+    );
+    expect(headers).toContainEqual({
+      name: "List-Unsubscribe-Post",
+      value: "List-Unsubscribe=One-Click",
+    });
+    const token = new URL(lu?.value.slice(1, -1) ?? "").searchParams.get("t");
+    expect(await verifyUnsubToken(SECRET, token ?? "")).toEqual({
+      tenant: "acme",
+      address: "a@x.io",
+      category: "news",
+    });
+    expect(script.calls.map((c) => c.purpose).sort()).toEqual([
+      "send",
+      "unsubscribe",
+    ]);
+    expect(script.calls[0]?.tenant).toBe("acme");
+    // The unsubscribe secret belongs to no provider.
+    expect(script.calls).toContainEqual({
+      provider: null,
+      tenant: "acme",
+      purpose: "unsubscribe",
+    });
+  });
+
+  test("unsubscribe header adds the mailto when configured", async () => {
+    const { fake, config, send, drain } = await setup();
+    await send(
+      { category: "news" },
+      {
+        ...config,
+        unsubscribe: { url: "https://app.example/u", mailto: "u@app.example" },
+      },
+    );
+    await drain();
+    const lu = fake.sent[0]?.headers.find((h) => h.name === "List-Unsubscribe");
+    expect(lu?.value).toMatch(
+      /^<https:\/\/app\.example\/u\?t=[^>]+>, <mailto:u@app\.example>$/,
+    );
+  });
+
+  test("the unsubscribe settings are those of send time", async () => {
+    const { t, fake, config, send, drain } = await setup();
+    await send(
+      { category: "news" },
+      {
+        ...config,
+        unsubscribe: { url: "https://old.example/u", mailto: "u@old.example" },
+      },
+    );
+    // Another Email instance (or a redeploy) rewrites the config singleton.
+    await patchComponent(t, async (db) => {
+      const c = await db.query("config").first();
+      if (c) {
+        await db.patch(c._id, {
+          unsubscribe: { url: "https://new.example/u" },
+        });
+      }
+    });
+    await drain();
+    const lu = fake.sent[0]?.headers.find((h) => h.name === "List-Unsubscribe");
+    expect(lu?.value).toMatch(
+      /^<https:\/\/old\.example\/u\?t=[^>]+>, <mailto:u@old\.example>$/,
+    );
+  });
+
+  test("a List-Unsubscribe message with no stored settings fails permanently", async () => {
+    const { t, fake, send, get, drain } = await setup();
+    const r = await send({ category: "news" });
+    await patchComponent(t, async (db) => {
+      await db.patch(r.messageId, { unsubscribe: undefined });
+    });
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error).toBe(
+      "unsubscribe settings missing for a message that needs List-Unsubscribe",
+    );
+    expect(fake.sent).toHaveLength(0);
+  });
+
+  test("a message without a category gets no unsubscribe headers", async () => {
+    const { fake, send, drain } = await setup();
+    await send();
+    await drain();
+    const names = (fake.sent[0]?.headers ?? []).map((h) => h.name);
+    expect(names).not.toContain("List-Unsubscribe");
+    expect(script.calls.map((c) => c.purpose)).toEqual(["send"]);
+  });
+
+  test("test and suppressed messages are never delivered", async () => {
+    const { fake, config, send, drain } = await setup();
+    const r = await send({}, { ...config, testMode: true });
+    expect(r.status).toBe("test");
+    await drain();
+    expect(fake.sent).toHaveLength(0);
+    expect(script.calls).toHaveLength(0);
+  });
+
+  test("attachments are loaded from storage into the payload", async () => {
+    const { t, email, fake, send, drain } = await setup();
+    const bytes = new TextEncoder().encode("hello").buffer;
+    const attachment = await t.run(
+      async (ctx) =>
+        await ctx.runMutation(email.attachments.store, {
+          bytes,
+          filename: "a.txt",
+          contentType: "text/plain",
+        }),
+    );
+    await send({ attachments: [attachment], html: "<p>h</p>" });
+    await drain();
+    const sent = fake.sent[0];
+    expect(sent?.html).toBe("<p>h</p>");
+    expect(sent?.attachments).toHaveLength(1);
+    expect(sent?.attachments[0]).toMatchObject({
+      filename: "a.txt",
+      contentType: "text/plain",
+      disposition: "attachment",
+    });
+    expect(new TextDecoder().decode(sent?.attachments[0]?.content)).toBe(
+      "hello",
+    );
+  });
+
+  test("bulk uses the bulk pool", async () => {
+    const { t, send, drain } = await setup();
+    const r = await send({ stream: "bulk" });
+    const inPool = async (pool: string) =>
+      await (
+        t as unknown as {
+          runInComponent: (
+            path: string,
+            fn: (ctx: {
+              db: {
+                query: (table: string) => { collect: () => Promise<unknown[]> };
+              };
+            }) => Promise<unknown[]>,
+          ) => Promise<unknown[]>;
+        }
+      ).runInComponent(`email/${pool}`, (ctx) =>
+        ctx.db.query("work").collect(),
+      );
+    expect((await inPool("bulk")).length).toBe(1);
+    expect((await inPool("transactional")).length).toBe(0);
+    await drain();
+    void r;
+  });
+});
+
+describe("hardening", () => {
+  test("adapter exception text is redacted, stored and thrown", async () => {
+    const { fake, send, get, drain } = await setup();
+    setAdapterForTesting("resend", {
+      ...fake,
+      send: async () => {
+        throw new Error("401 for key re_secret_key");
+      },
+    });
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error).toContain("[redacted]");
+    expect(m.error).not.toContain("re_secret_key");
+  });
+
+  test("adapter failure result text is redacted", async () => {
+    const { send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "bad key re_secret_key" },
+    ]);
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.error).toBe("bad key [redacted]");
+  });
+
+  test("a failing record after a successful send does not resend", async () => {
+    const { fake, send, get, drain } = await setup();
+    let reads = 0;
+    let providerCalls = 0;
+    // The first read of providerId is invalid, so the first `record` call
+    // fails argument validation; later reads are fine.
+    const flaky = {
+      ok: true as const,
+      get providerId(): string {
+        reads += 1;
+        return (reads === 1 ? 42 : "p-once") as unknown as string;
+      },
+    };
+    setAdapterForTesting("resend", {
+      ...fake,
+      send: async () => {
+        providerCalls += 1;
+        return flaky;
+      },
+    });
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(m.providerId).toBe("p-once");
+    expect(providerCalls).toBe(1);
+  });
+
+  test("finish never overwrites a message that has a providerId", async () => {
+    const { t, email, send, get, drain } = await setup();
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).status).toBe("sent");
+    // Simulate the late terminal callback of a job that reported failure.
+    await t.run(async (ctx) => {
+      await ctx.runMutation(
+        (email as unknown as { deliver: { finish: never } }).deliver.finish,
+        {
+          workId: "w",
+          context: { messageId: r.messageId },
+          result: { kind: "failed", error: "late" },
+        } as never,
+      );
+    });
+    expect((await get(r.messageId)).status).toBe("sent");
+  });
+
+  test("missing delivery config is recorded as failed", async () => {
+    const { send, get, drain, inComponent } = await setup();
+    const r = await send();
+    await inComponent(async (ctx) => {
+      const c = await ctx.db.query("config").first();
+      if (c) await ctx.db.delete(c._id);
+    });
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error).toBe("delivery config missing");
+  });
+
+  test("unsubscribe credentials without a secret fail permanently", async () => {
+    const { fake, send, get, drain } = await setup();
+    script.respond = (call) =>
+      call.purpose === "unsubscribe" ? { nope: true } : RESEND;
+    const r = await send({ category: "news" });
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error).toBe("unsubscribe credentials missing unsubscribeSecret");
+    expect(fake.sent).toHaveLength(0);
+    expect(
+      script.calls.filter((c) => c.purpose === "unsubscribe"),
+    ).toHaveLength(1);
+  });
+});
+
+describe("error text", () => {
+  test("a long thrown error is stored cut to 1000 characters", async () => {
+    const { fake, send, get, drain } = await setup();
+    fake.send = async () => {
+      throw new Error("x".repeat(5000));
+    };
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error?.length).toBeLessThanOrEqual(1000);
+    expect(m.error?.startsWith("x")).toBe(true);
+  });
+
+  test("a long permanent failure is stored cut to 1000 characters", async () => {
+    const { send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "y".repeat(5000) },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).error?.length).toBeLessThanOrEqual(1000);
+  });
+});
+
+describe("retrySend", () => {
+  test("re-queues a failed message, clears the error and sends it", async () => {
+    const { t, email, fake, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid from" },
+      { ok: true, providerId: "p2" },
+    ]);
+    const r = await send({ stream: "bulk" });
+    await drain();
+    const failed = await get(r.messageId);
+    expect(failed.status).toBe("failed");
+    // An explicit provider rejection: nothing was delivered.
+    expect(failed.deliveryAmbiguous).toBeUndefined();
+    await t.mutation(email.send.retry, { messageId: r.messageId as never });
+    const queued = await get(r.messageId);
+    expect(queued.status).toBe("queued");
+    expect(queued.error).toBeUndefined();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m).toMatchObject({ status: "sent", providerId: "p2" });
+    expect(fake.sent).toHaveLength(2);
+    expect(fake.sent[1]?.stream).toBe("bulk");
+  });
+
+  test("retry drops a recipient suppressed since, and suppresses a message left with no To", async () => {
+    const { t, email, fake, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid" },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).status).toBe("failed");
+    await t.mutation(email.suppression.add, {
+      address: "a@x.io",
+      reason: "manual",
+    });
+    await t.mutation(email.send.retry, { messageId: r.messageId as never });
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("suppressed");
+    expect(m.suppressedRecipients).toEqual(["a@x.io"]);
+    expect(fake.sent).toHaveLength(1);
+  });
+
+  test("retry sends only to the recipients still subscribed to the category", async () => {
+    const { t, email, fake, config, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid" },
+    ]);
+    // Two To recipients, so no unsubscribe header (that needs exactly one).
+    const r = await send(
+      { to: ["a@x.io", "b@x.io"], category: "news" },
+      {
+        ...config,
+        unsubscribe: undefined,
+      },
+    );
+    await drain();
+    expect((await get(r.messageId)).status).toBe("failed");
+    await t.mutation(email.unsubscribe.set, {
+      address: "a@x.io",
+      category: "news",
+      unsubscribed: true,
+    });
+    const status = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+    });
+    expect(status).toBe("queued");
+    await drain();
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(m.to).toEqual(["b@x.io"]);
+    expect(m.suppressedRecipients).toEqual(["a@x.io"]);
+    expect(fake.sent).toHaveLength(2);
+    expect(fake.sent[1]?.to).toEqual(["b@x.io"]);
+  });
+
+  test("refuses any status but failed", async () => {
+    const { t, email, send, get, drain } = await setup();
+    const r = await send();
+    await expect(
+      t.mutation(email.send.retry, { messageId: r.messageId as never }),
+    ).rejects.toThrow(/only a failed message/);
+    await drain();
+    expect((await get(r.messageId)).status).toBe("sent");
+    await expect(
+      t.mutation(email.send.retry, { messageId: r.messageId as never }),
+    ).rejects.toThrow(/only a failed message/);
+  });
+
+  test("refuses a failure the provider reported after accepting it", async () => {
+    const { t, email, send, get, drain } = await setup();
+    const r = await send();
+    await drain();
+    await (
+      t as unknown as {
+        runInComponent: (
+          path: string,
+          fn: (ctx: {
+            db: { patch: (id: never, v: unknown) => Promise<void> };
+          }) => Promise<void>,
+        ) => Promise<void>;
+      }
+    ).runInComponent("email", (ctx) =>
+      ctx.db.patch(r.messageId as never, { status: "failed" }),
+    );
+    await expect(
+      t.mutation(email.send.retry, { messageId: r.messageId as never }),
+    ).rejects.toThrow(/provider accepted/);
+    expect((await get(r.messageId)).status).toBe("failed");
+  });
+
+  test("an attempt with no provider answer needs force", async () => {
+    const timeout = {
+      ok: false as const,
+      retryable: true,
+      ambiguous: true,
+      error: "Resend request failed",
+    };
+    const { t, email, fake, send, get, drain } = await setup([
+      timeout,
+      ...Array.from({ length: 7 }, () => ({
+        ok: false as const,
+        retryable: true,
+        error: "503 down",
+      })),
+      { ok: true, providerId: "p9" },
+    ]);
+    const r = await send();
+    await drain();
+    const failed = await get(r.messageId);
+    expect(failed).toMatchObject({ status: "failed", deliveryAmbiguous: true });
+    await expect(
+      t.mutation(email.send.retry, { messageId: r.messageId as never }),
+    ).rejects.toThrow(/may already have been delivered/);
+    expect((await get(r.messageId)).status).toBe("failed");
+    await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+      force: true,
+    });
+    await drain();
+    expect((await get(r.messageId)).status).toBe("sent");
+    expect(fake.sent).toHaveLength(9);
+  });
+
+  test("an adapter that throws leaves the delivery ambiguous", async () => {
+    const { fake, send, get, drain } = await setup();
+    fake.send = async () => {
+      throw new Error("socket hang up");
+    };
+    const r = await send();
+    await drain();
+    expect(await get(r.messageId)).toMatchObject({
+      status: "failed",
+      deliveryAmbiguous: true,
+    });
+  });
+});

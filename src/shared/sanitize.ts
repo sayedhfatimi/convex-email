@@ -1,0 +1,73 @@
+import sanitizeHtml from "sanitize-html";
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: mirrors the control-char stripping browsers and sanitize-html apply to URLs
+const STRIP = /[\x00-\x20]/g;
+const REMOTE_SRC = /^https?:\/\//;
+// Raster images only, base64, no parameters. Tested on the raw value, so any
+// whitespace or control character fails it.
+const DATA_IMAGE_SRC =
+  /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+=*$/i;
+const CID_SRC = /^cid:[^\s:]+$/;
+
+/**
+ * Clean attacker-controlled inbound HTML. Runs in Convex's default runtime
+ * (proven in Task 1). Allow-list modelled on vemail's inbound sanitiser, but
+ * images are limited to http(s) sources.
+ */
+export function sanitizeInboundHtml(html: string): {
+  html: string;
+  hasRemoteImages: boolean;
+} {
+  let hasRemoteImages = false;
+  const clean = sanitizeHtml(html, {
+    allowedTags: sanitizeHtml.defaults.allowedTags.concat(["img", "h1", "h2"]),
+    allowedAttributes: {
+      a: ["href", "name", "target", "rel"],
+      img: ["src", "alt", "width", "height", "data-remote-image"],
+    },
+    allowedSchemes: ["http", "https", "mailto"],
+    allowedSchemesByTag: { img: ["http", "https", "cid", "data"] },
+    allowProtocolRelative: false,
+    transformTags: {
+      a: (tagName, attribs) => ({
+        tagName,
+        attribs: { ...attribs, target: "_blank", rel: "noopener noreferrer" },
+      }),
+      img: (tagName, attribs) => {
+        // The marker comes only from the sanitiser, never from input.
+        const { "data-remote-image": _drop, src: rawSrc, ...rest } = attribs;
+        // A data: source stays only when it is a plain raster image; it is
+        // local, so it is not marked remote. Anything else loses its src.
+        if (/^data:/i.test((rawSrc ?? "").replace(STRIP, ""))) {
+          return {
+            tagName,
+            attribs: DATA_IMAGE_SRC.test(rawSrc ?? "")
+              ? { ...rest, src: rawSrc as string }
+              : rest,
+          };
+        }
+        // Decide on the same normalised value the scheme filter keeps.
+        const src = (rawSrc ?? "").replace(STRIP, "").toLowerCase();
+        if (CID_SRC.test(src)) {
+          return {
+            tagName,
+            attribs: { ...rest, src: (rawSrc ?? "").replace(STRIP, "") },
+          };
+        }
+        if (REMOTE_SRC.test(src)) {
+          hasRemoteImages = true;
+          return {
+            tagName,
+            attribs: {
+              ...rest,
+              src: (rawSrc ?? "").replace(STRIP, ""),
+              "data-remote-image": "",
+            },
+          };
+        }
+        return { tagName, attribs: rest };
+      },
+    },
+  });
+  return { html: clean, hasRemoteImages };
+}

@@ -1,0 +1,74 @@
+{
+  "attachments": [
+    {
+      "content_disposition": "attachment",
+      "content_id": null,
+      "content_type": "image/png",
+      "filename": "icon-512.png",
+      "id": "8e37005e-916f-473f-9026-136761ec6531",
+      "size": 3133
+    },
+    {
+      "content_disposition": "attachment",
+      "content_id": null,
+      "content_type": "application/pgp-keys",
+      "filename": "publickey.asc",
+      "id": "f4f0515b-7058-477b-b5c7-d132dbdbf35e",
+      "size": 645
+    },
+    {
+      "content_disposition": "attachment",
+      "content_id": null,
+      "content_type": "application/pgp-signature",
+      "filename": "signature.asc",
+      "id": "e66a4b52-8fd1-4508-a573-7a594f86c72c",
+      "size": 333
+    }
+  ],
+  "authentication": {
+    "dkim": "pass",
+    "dmarc": "pass",
+    "spf": "pass"
+  },
+  "bcc": [],
+  "cc": [],
+  "created_at": "2026-12-03T13:41:57.814Z",
+  "from": "sender@example.org",
+  "headers": {
+    "authentication-results": "receive.forge.rmta.net; spf=pass smtp.mailfrom=sender@example.org; dkim=pass header.d=example.org header.i=@example.org; dmarc=pass header.from=example.org",
+    "content-type": "multipart/signed",
+    "date": "\"2026-12-03T13:41:52.000Z\"",
+    "dkim-signature": "v=1",
+    "feedback-id": "00000000:user:example",
+    "from": "\"Example Sender\" <sender@example.org>",
+    "in-reply-to": "<010201a23ba57308-7f5476e8-0b46-4aef-a4e9-7d49e92c56af-000000@eu-west-1.amazonses.com>",
+    "message-id": "<abc123example@example.org>",
+    "mime-version": "1.0",
+    "received": "from mail.example.org (192.0.2.10) by receive.forge.rmta.net (KumoMTA 10.1.1.12)  with ESMTPS (TLSv1_3:TLS13_AES_256_GCM_SHA384)  id 4e51c14bef1f11f198a10afff3a6c63d for <probe@resend-test.convex-email.dev>; Thu, 3 Dec 2026 13:41:56 +0000",
+    "received-spf": "pass (receive.forge.rmta.net: domain of example.org designates 192.0.2.10 as permitted sender) client-ip=192.0.2.10; envelope-from=sender@example.org; helo=mail.example.org;",
+    "references": "<010201a23ba57308-7f5476e8-0b46-4aef-a4e9-7d49e92c56af-000000@eu-west-1.amazonses.com>",
+    "return-path": "sender@example.org",
+    "subject": "Re: convex-email probe: attachment",
+    "to": "\"Probe\" <probe@resend-test.convex-email.dev>",
+    "x-kumoref": "eyJfQF8iOiJcXF8vIiwicmVjaXBpZW50IjoicHJvYmVAcmVzZW5kLXRlc3QuY29udmV4LWVtYWl sLmRldiJ9",
+    "x-pm-message-id": "0000000000000000000000000000000000000000"
+  },
+  "html": "<div style=\"font-family: Arial, sans-serif; font-size: 14px;\"><br></div><div style=\"font-family: Arial, sans-serif; font-size: 14px;\"><br></div>\n<div style=\"font-family: Arial, sans-serif; font-size: 14px;\" class=\"protonmail_signature_block\">\n    <div class=\"protonmail_signature_block-user protonmail_signature_block-empty\">\n        \n            </div>\n    \n            <div class=\"protonmail_signat",
+  "html_format": "data_uri",
+  "id": "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
+  "message_id": "<abc123example@example.org>",
+  "object": "email",
+  "raw": {
+    "download_url": "https://cdn.resend.app/receiving/raw/4e51c14bef1f11f198a10afff3a6c63d?Signature=REDACTED",
+    "expires_at": "2026-12-03T14:43:50.493Z"
+  },
+  "received_for": [
+    "probe@resend-test.convex-email.dev"
+  ],
+  "reply_to": [],
+  "subject": "Re: convex-email probe: attachment",
+  "text": "\n\n\nSent with Proton Mail secure email.\n\nOn Thursday, 3 December 2026 at 11:23, Probe <probe@resend-test.convex-email.dev> wrote:\n\n> This is a convex-email probe. Please reply to this message once, ideally with an attachment.",
+  "to": [
+    "probe@resend-test.convex-email.dev"
+  ]
+}

@@ -1,0 +1,311 @@
+/**
+ * Every code sample in the README is copied from this file, so the samples
+ * are type-checked against the real API by `bun run check`. Nothing here is
+ * called by the example app itself.
+ */
+import { cronJobs, paginationOptsValidator } from "convex/server";
+import { v } from "convex/values";
+import {
+  type CredentialPurpose,
+  Email,
+  type ProviderName,
+  type ResendCredentials,
+  type SesCredentials,
+  type UnsubscribeCredentials,
+  vCredentialPurpose,
+  vInboundForApp,
+  vProviderName,
+} from "../../src/client/index.js";
+import { components, internal } from "./_generated/api";
+import {
+  action,
+  internalAction,
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+} from "./_generated/server";
+import { mail } from "./email";
+
+// --- Credentials for one tenant per call ---------------------------------
+
+type TenantSecrets = {
+  resendApiKey: string;
+  resendWebhookSecret: string;
+  unsubscribeSecret: string;
+};
+
+/** Replace the body with a lookup in your own (encrypted) table. */
+export const tenantSecrets = internalQuery({
+  args: { tenant: v.string() },
+  handler: async (_ctx, { tenant }): Promise<TenantSecrets | null> => {
+    const all: Record<string, TenantSecrets> = JSON.parse(
+      process.env.TENANT_SECRETS ?? "{}",
+    );
+    return all[tenant] ?? null;
+  },
+});
+
+export const tenantCredentials = internalAction({
+  args: {
+    provider: v.union(vProviderName, v.null()),
+    tenant: v.union(v.string(), v.null()),
+    purpose: vCredentialPurpose,
+  },
+  handler: async (
+    ctx,
+    args: {
+      provider: ProviderName | null;
+      tenant: string | null;
+      purpose: CredentialPurpose;
+    },
+  ): Promise<ResendCredentials | SesCredentials | UnsubscribeCredentials> => {
+    if (args.tenant === null) throw new Error("a tenant is required");
+    const secrets: TenantSecrets | null = await ctx.runQuery(
+      internal.readmeExamples.tenantSecrets,
+      { tenant: args.tenant },
+    );
+    if (!secrets) throw new Error("unknown tenant");
+    if (args.purpose === "unsubscribe") {
+      return { unsubscribeSecret: secrets.unsubscribeSecret };
+    }
+    if (args.provider === "resend") {
+      return {
+        provider: "resend",
+        apiKey: secrets.resendApiKey,
+        webhookSecret: secrets.resendWebhookSecret,
+      };
+    }
+    throw new Error("unsupported provider");
+  },
+});
+
+// --- Cutover from Resend to SES ------------------------------------------
+
+/** The same options as the main example, with SES as the sending provider. */
+export const mailOnSes = new Email(components.email, {
+  providers: ["resend", "ses"],
+  sendVia: "ses",
+  credentials: internal.email.credentials,
+  onInbound: internal.email.route,
+  testMode: process.env.EMAIL_LIVE !== "true",
+  testAllowlist: ["me@example.com"],
+  resend: { ownDomains: ["example.com"] },
+});
+
+// --- Sending ---------------------------------------------------------------
+
+/** A reply to a stored message, with a tag the app can read back. */
+export const sendTicketReply = mutation({
+  args: {
+    to: v.string(),
+    ticketId: v.string(),
+    replyId: v.string(),
+    inReplyTo: v.string(),
+  },
+  handler: async (ctx, { to, ticketId, replyId, inReplyTo }): Promise<string> =>
+    await mail.send(ctx, {
+      from: "Support <support@example.com>",
+      to,
+      subject: "Re: your request",
+      text: "Thanks, we are on it.",
+      inReplyTo,
+      tags: { ticket: ticketId },
+      // One key per reply: a key per ticket would swallow every later reply.
+      idempotencyKey: `ticket-reply-${replyId}`,
+    }),
+});
+
+/** `send` works from an action too. */
+export const sendFromAction = action({
+  args: { to: v.string() },
+  handler: async (ctx, { to }): Promise<string> =>
+    await mail.send(ctx, {
+      from: "Example <hello@example.com>",
+      to,
+      subject: "Sent from an action",
+      text: "Hello.",
+    }),
+});
+
+/** Queue a failed message again; `force` only after checking it never arrived. */
+export const retryFailedSend = mutation({
+  args: { id: v.string(), force: v.optional(v.boolean()) },
+  handler: async (ctx, { id, force }): Promise<void> => {
+    await mail.retrySend(ctx, id, { force });
+  },
+});
+
+/** A newsletter: its own lane, with an unsubscribe link for the category. */
+export const sendNewsletter = mutation({
+  args: { to: v.string() },
+  handler: async (ctx, { to }): Promise<string> =>
+    await mail.send(ctx, {
+      from: "News <news@example.com>",
+      to,
+      subject: "This month",
+      html: "<p>News.</p>",
+      stream: "bulk",
+      category: "newsletter",
+    }),
+});
+
+/** Store a file, then attach it. An attachment links to one message only. */
+export const sendWithAttachment = mutation({
+  args: { to: v.string(), bytes: v.bytes() },
+  handler: async (ctx, { to, bytes }): Promise<string> => {
+    const invoice = await mail.storeAttachment(ctx, {
+      bytes,
+      filename: "invoice.pdf",
+      contentType: "application/pdf",
+    });
+    return await mail.send(ctx, {
+      from: "Billing <billing@example.com>",
+      to,
+      subject: "Your invoice",
+      text: "Attached.",
+      attachments: [invoice],
+    });
+  },
+});
+
+/** For a large file: the browser uploads to this URL, then registers it. */
+export const startUpload = mutation({
+  args: {},
+  handler: async (ctx): Promise<string> => await mail.attachmentUploadUrl(ctx),
+});
+
+export const finishUpload = mutation({
+  args: {
+    storageId: v.string(),
+    filename: v.string(),
+    contentType: v.string(),
+  },
+  handler: async (ctx, args): Promise<string> =>
+    await mail.registerUpload(ctx, args),
+});
+
+// --- Reading: the app authorises, the component serves by bare id ---------
+
+/** The id of a message this app has recorded as belonging to a user. */
+export const myMessageStatus = query({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<string | null> => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) throw new Error("not signed in");
+    // Check here that `id` belongs to this user (your own table) before
+    // asking the component about it.
+    return await mail.status(ctx, id);
+  },
+});
+
+// --- Inbound ----------------------------------------------------------------
+
+export const routeInbound = internalMutation({
+  args: vInboundForApp,
+  handler: async (
+    _ctx,
+    message,
+  ): Promise<{ handled: boolean; note?: string }> => {
+    if (message.verdicts.dmarc !== "pass") {
+      return { handled: false, note: "DMARC did not pass" };
+    }
+    // `parent.tags` are the tags this app set when it sent the original. A
+    // reply from someone who was not a recipient only quotes our Message-ID,
+    // so check `senderWasRecipient` before trusting them.
+    const ticket = message.parent?.senderWasRecipient
+      ? message.parent.tags.ticket
+      : undefined;
+    if (ticket === undefined) {
+      return { handled: false, note: "not a reply to a ticket" };
+    }
+    return { handled: true };
+  },
+});
+
+/** Bodies over 256 KiB arrive `bodyByReference`: read them in an action. */
+export const readBody = internalAction({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<{ text?: string; html?: string }> =>
+    await mail.inboundBody(ctx, id),
+});
+
+/** Hand in a raw RFC 822 message the app already holds. */
+export const receiveFromRouter = action({
+  args: { mime: v.bytes() },
+  handler: async (ctx, { mime }): Promise<string> =>
+    await mail.receiveRaw(ctx, {
+      mime,
+      source: "console-router",
+      // Omit `verdicts` to fall back to a trusted Authentication-Results header.
+      verdicts: { spf: "pass", dkim: "pass", dmarc: "pass" },
+    }),
+});
+
+/** A support screen: unhandled and failed inbound mail, and a retry. */
+export const unhandled = query({
+  args: {},
+  handler: async (ctx) => await mail.listUnhandled(ctx, { limit: 50 }),
+});
+
+export const retry = action({
+  args: { id: v.string() },
+  handler: async (ctx, { id }) => await mail.retryInbound(ctx, id),
+});
+
+// --- Suppressions and unsubscribes -----------------------------------------
+
+export const suppressed = query({
+  args: { paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { paginationOpts }) =>
+    await mail.suppressions.list(ctx, { paginationOpts }),
+});
+
+export const unsuppress = mutation({
+  args: { address: v.string() },
+  handler: async (ctx, { address }): Promise<void> => {
+    await mail.suppressions.remove(ctx, { address });
+  },
+});
+
+export const preferences = query({
+  args: { address: v.string() },
+  handler: async (ctx, { address }) =>
+    await mail.unsubscribes.list(ctx, { address }),
+});
+
+export const resubscribe = mutation({
+  args: { address: v.string() },
+  handler: async (ctx, { address }): Promise<void> => {
+    await mail.unsubscribes.set(ctx, {
+      address,
+      category: "newsletter",
+      unsubscribed: false,
+    });
+  },
+});
+
+// --- Cleanup ------------------------------------------------------------------
+
+/** Runs `cleanup` again while it reports `more`. */
+export const cleanupAll = internalAction({
+  args: {},
+  handler: async (ctx): Promise<number> => {
+    let removed = 0;
+    for (;;) {
+      const batch: { removed: number; more: boolean } = await ctx.runMutation(
+        internal.email.cleanup,
+        {},
+      );
+      removed += batch.removed;
+      if (!batch.more) return removed;
+    }
+  },
+});
+
+/** Export this as the default from `convex/crons.ts`. */
+export const exampleCrons = () => {
+  const crons = cronJobs();
+  crons.interval("clean email", { hours: 24 }, internal.email.cleanup);
+  return crons;
+};
