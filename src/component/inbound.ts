@@ -5,6 +5,7 @@ import { getAdapter } from "../adapters/index.js";
 import { normalizeAddress } from "../shared/address.js";
 import type { Verdict } from "../shared/authResults.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
+import { htmlToText } from "../shared/htmlToText.js";
 import { parseMime } from "../shared/mime.js";
 import { sanitizeInboundHtml } from "../shared/sanitize.js";
 import type {
@@ -40,6 +41,10 @@ const callbacks = new Workpool(components.callbacks, { maxParallelism: 5 });
 
 /** Text and HTML together over this go by reference, not inline. */
 const BODY_INLINE_LIMIT = 256 * 1024;
+/** Text derived from HTML is cut to this many UTF-8 bytes (and `truncated` set). */
+const MAX_DERIVED_TEXT = 1024 * 1024;
+/** Never parse more HTML than this for derived text (UTF-16 units, then bytes). */
+const MAX_DERIVED_HTML = 2 * 1024 * 1024;
 /** A pathological header must not push the message row past 1 MiB. */
 const MAX_HEADER_VALUE = 8 * 1024;
 const MAX_HEADERS = 200;
@@ -439,7 +444,24 @@ export const process = internalAction({
         html = clean.html;
         hasRemoteImages = clean.hasRemoteImages;
       }
-      const text = parsed.text;
+      // HTML-only mail (no text part, or a blank one) gets its text from the
+      // cleaned HTML, so apps that read only `text` still see the message.
+      let text = parsed.text;
+      let textFromHtml = false;
+      let derivedCut = false;
+      if (html !== undefined && (text === undefined || text.trim() === "")) {
+        const source =
+          html.length > MAX_DERIVED_HTML
+            ? cutBytes(html.slice(0, MAX_DERIVED_HTML), MAX_DERIVED_HTML)
+            : html;
+        const derived = htmlToText(source);
+        if (derived !== "") {
+          text = cutBytes(derived, MAX_DERIVED_TEXT);
+          derivedCut =
+            source.length !== html.length || text.length !== derived.length;
+          textFromHtml = true;
+        }
+      }
 
       const store = async (data: BlobPart, type: string) => {
         const id = await ctx.storage.store(new Blob([data], { type }));
@@ -475,7 +497,8 @@ export const process = internalAction({
         subject: b.subject,
         headers: b.headers,
         contentHash: hash,
-        truncated: b.truncated,
+        truncated: b.truncated || derivedCut,
+        ...(textFromHtml ? { textFromHtml: true as const } : {}),
         textStorageId,
         htmlStorageId,
         hasRemoteImages,
@@ -665,6 +688,7 @@ async function buildForApp(
     cc: addrs.cc,
     subject: message.subject,
     ...(body.byReference || body.text === undefined ? {} : { text: body.text }),
+    ...(message.textFromHtml ? { textFromHtml: true as const } : {}),
     ...(body.byReference || body.html === undefined ? {} : { html: body.html }),
     bodyByReference: body.byReference,
     hasRemoteImages: message.hasRemoteImages ?? false,
@@ -737,6 +761,7 @@ export const commit = internalMutation({
     headers: v.array(v.object({ name: v.string(), value: v.string() })),
     contentHash: v.string(),
     truncated: v.boolean(),
+    textFromHtml: v.optional(v.literal(true)),
     textStorageId: v.optional(v.id("_storage")),
     htmlStorageId: v.optional(v.id("_storage")),
     hasRemoteImages: v.boolean(),
@@ -839,6 +864,7 @@ export const commit = internalMutation({
       addrs: { from: args.from, to: args.to, cc: args.cc },
       contentHash: args.contentHash,
       ...(args.truncated ? { truncated: true } : {}),
+      ...(args.textFromHtml ? { textFromHtml: true as const } : {}),
       ...(reused ? { messageIdReused: true } : {}),
       ...(adopted !== undefined ? { tenantAdopted: true as const } : {}),
       subject: args.subject,

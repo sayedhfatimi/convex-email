@@ -19,4 +19,5 @@ First release (0.1.0, not yet published).
 - Resend inbound dates are read correctly: the JSON-quoted `Date` header is unquoted, and an unparseable one falls back to `created_at`.
 - Resend inbound keeps the sender's display name, taken from the `From` header when it names the same address.
 - Resend inbound skips an oversized attachment before downloading it even when the API gives its size as a string.
+- Inbound mail with HTML but no text part (common for automated senders) now gets `text` derived from the cleaned HTML, flagged `textFromHtml: true` on the `onInbound` message and the `get` view, so `text` is present whenever the message had any body.
 - Inbound HTML keeps inline raster `data:` images (png, jpeg, gif, webp, base64), as Resend may inline cid images that way; SVG and every other `data:` source stay blocked.

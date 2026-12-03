@@ -12,12 +12,14 @@ import {
   setAdapterForTesting,
 } from "../adapters/registry.js";
 import { resendAdapter } from "../adapters/resend/index.js";
+import { sesAdapter } from "../adapters/ses/index.js";
 import type {
   InboundForApp,
   InboundNotification,
   ParsedInbound,
   ResendCredentials,
   RuntimeConfig,
+  SesCredentials,
 } from "../shared/types.js";
 import { register } from "../test.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
@@ -1378,5 +1380,218 @@ describe("hostile Message-IDs", () => {
     // Only the last 50 references are looked at; the hostile one is dropped.
     expect(msg?.references).toHaveLength(49);
     expect(msg?.references.at(-1)).toBe("<last@x>");
+  });
+});
+
+const awsHtml = readFileSync(
+  new URL(
+    "../../test/fixtures/html/aws-root-email-change.html",
+    import.meta.url,
+  ),
+  "utf8",
+);
+const CONSOLE_URL =
+  "https://console.example.com/account/root-email?id=111122223333";
+
+/** The checks every HTML-only AWS-style message must pass in the app's hands. */
+function expectDerivedAwsText(m: InboundForApp) {
+  expect(m.textFromHtml).toBe(true);
+  const text = m.text ?? "";
+  expect(text).toContain(
+    "We received a request to change the root user email address for account 111122223333.",
+  );
+  expect(text).toContain("If you did not make this request, cancel it at");
+  expect(text).toContain("Thank you,\nExample Web Services Team");
+  expect(text).toContain(CONSOLE_URL);
+  expect(text).toContain("Privacy Policy [https://example.com/privacy]");
+  expect(text).not.toContain("<");
+  expect(text).not.toContain("track.example.net");
+  expect(text).not.toContain("logo.png");
+  expect(text).not.toContain("font-family");
+  expect(text).not.toContain("\u200c");
+  expect(text).not.toMatch(/\n{3,}/);
+}
+
+describe("text derived from HTML-only mail", () => {
+  test("the fake-adapter path derives text and flags it", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ text: undefined, html: awsHtml }));
+    await s.notify(note());
+    const m = last();
+    expectDerivedAwsText(m);
+    const [msg] = await s.messages();
+    expect(msg?.textFromHtml).toBe(true);
+    expect(await s.text(msg?.textStorageId)).toBe(m.text);
+    // The stored HTML is still the cleaned HTML, not the text.
+    expect(await s.text(msg?.htmlStorageId)).toContain("<");
+    // get agrees with the message the app received.
+    const view = await s.t.query(s.email.queries.get, {
+      messageId: m.messageId as Id<"messages">,
+    });
+    expect(view?.textFromHtml).toBe(true);
+  });
+
+  test("the Resend Receiving API with text: null", async () => {
+    const s = await setup({ onInbound: true });
+    const api = {
+      ...receivingEmail,
+      attachments: [],
+      text: null,
+      html: awsHtml,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(api), { status: 200 })),
+    );
+    s.setFetch((creds, n) =>
+      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n),
+    );
+    await s.notify(note());
+    expectDerivedAwsText(last());
+  });
+
+  test("the SES path with a text/html-only MIME message", async () => {
+    const s = await setup({ onInbound: true });
+    const ses: SesCredentials = {
+      provider: "ses",
+      region: "eu-west-1",
+      accessKeyId: "AKIATESTACCESSKEY1234",
+      secretAccessKey: "test/secret+access/key/value0123456789abcdef",
+      configurationSets: { transactional: "tx", bulk: "bulk" },
+      trustedTopicArns: ["arn:aws:sns:eu-west-1:123456789012:ses-events"],
+      inboundBuckets: ["my-inbound-bucket"],
+    };
+    const eml = [
+      "From: Example Web Services <no-reply@example.com>",
+      "To: support@example.com",
+      "Subject: Root user email address change",
+      "Message-ID: <aws-1@example.com>",
+      "Date: Thu, 03 Dec 2026 12:00:00 +0000",
+      "MIME-Version: 1.0",
+      "Content-Type: text/html; charset=utf-8",
+      "Content-Transfer-Encoding: 8bit",
+      "",
+      awsHtml.replace(/\n/g, "\r\n"),
+      "",
+    ].join("\r\n");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(eml, { status: 200 })),
+    );
+    // The row is routed by this suite's fake Resend webhook; the fetch itself
+    // is the real SES adapter (signed S3 GET, then the MIME parse).
+    s.setFetch((_creds, n) => sesAdapter.fetchInbound(ses, n));
+    await s.notify(
+      note("ses1", {
+        location: { kind: "s3", bucket: "my-inbound-bucket", key: "mail/ses1" },
+      }),
+    );
+    expectDerivedAwsText(last());
+  });
+
+  test("receiveRaw with a text/html-only MIME message", async () => {
+    const s = await setup({ onInbound: true });
+    const eml = [
+      "From: no-reply@example.com",
+      "To: support@example.com",
+      "Subject: Root user email address change",
+      "Message-ID: <aws-2@example.com>",
+      "MIME-Version: 1.0",
+      "Content-Type: text/html; charset=utf-8",
+      "",
+      awsHtml.replace(/\n/g, "\r\n"),
+      "",
+    ].join("\r\n");
+    await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: new TextEncoder().encode(eml).buffer as ArrayBuffer,
+      source: "mailbox-router",
+    });
+    await s.drain();
+    expectDerivedAwsText(last());
+  });
+
+  test("a real text part is kept verbatim and nothing is flagged", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ text: "  Real text\n", html: awsHtml }));
+    await s.notify(note());
+    const m = last();
+    expect(m.text).toBe("  Real text\n");
+    expect("textFromHtml" in m).toBe(false);
+    const [msg] = await s.messages();
+    expect(msg?.textFromHtml).toBeUndefined();
+    const view = await s.t.query(s.email.queries.get, {
+      messageId: m.messageId as Id<"messages">,
+    });
+    expect(view?.textFromHtml).toBe(false);
+  });
+
+  test("an empty or whitespace-only text part counts as absent", async () => {
+    for (const blank of ["", " \n\t "]) {
+      resetScript();
+      const s = await setup({ onInbound: true });
+      s.setMail(mail({ text: blank, html: "<p>from html</p>" }));
+      await s.notify(note());
+      expect(last().text).toBe("from html");
+      expect(last().textFromHtml).toBe(true);
+      vi.useRealTimers();
+    }
+  });
+
+  test("neither part: text stays absent", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ text: undefined, html: undefined }));
+    await s.notify(note());
+    const m = last();
+    expect(m.text).toBeUndefined();
+    expect("textFromHtml" in m).toBe(false);
+    const [msg] = await s.messages();
+    expect(msg?.textStorageId).toBeUndefined();
+  });
+
+  test("HTML with no readable content derives nothing", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(
+      mail({
+        text: undefined,
+        html: '<img src="https://t.example/p.gif" width="1" height="1">',
+      }),
+    );
+    await s.notify(note());
+    const m = last();
+    expect(m.text).toBeUndefined();
+    expect("textFromHtml" in m).toBe(false);
+  });
+
+  test("derived text goes by reference with the bodies, and is bounded", async () => {
+    const s = await setup({ onInbound: true });
+    const html = `<p>${"é".repeat(700 * 1024)}</p>`;
+    s.setMail(mail({ text: undefined, html }));
+    await s.notify(note());
+    const m = last();
+    expect(m.bodyByReference).toBe(true);
+    expect(m.text).toBeUndefined();
+    expect(m.textFromHtml).toBe(true);
+    // 1 MiB of UTF-8 at most: cut, and the message says so.
+    expect(m.truncated).toBe(true);
+    const [msg] = await s.messages();
+    const stored = (await s.text(msg?.textStorageId)) ?? "";
+    expect(new TextEncoder().encode(stored).byteLength).toBeLessThanOrEqual(
+      1024 * 1024,
+    );
+    expect(stored.length).toBeGreaterThan(0);
+  });
+
+  test("a retry hands the app the same derived text and flag", async () => {
+    const s = await setup({ onInbound: true });
+    script.onInbound = () => ({ handled: false });
+    s.setMail(mail({ text: undefined, html: "<p>hello</p>" }));
+    await s.notify(note());
+    const [row] = await s.rows();
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    await s.drain();
+    expect(receivedInbound).toHaveLength(2);
+    expect(last().text).toBe("hello");
+    expect(last().textFromHtml).toBe(true);
   });
 });

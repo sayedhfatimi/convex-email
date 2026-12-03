@@ -222,6 +222,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           tags: Record<string, string>;
           tenant?: string;
           tenantAdopted: boolean;
+          textFromHtml: boolean;
           textUrl: string | null;
           threadId: string;
           to: Array<string>;

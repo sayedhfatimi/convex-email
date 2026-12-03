@@ -175,6 +175,7 @@ export const vInboundForApp = v.object({
   cc: v.array(vAddr),
   subject: v.string(),
   text: v.optional(v.string()),
+  textFromHtml: v.optional(v.literal(true)),
   html: v.optional(v.string()),
   bodyByReference: v.boolean(),
   hasRemoteImages: v.boolean(),

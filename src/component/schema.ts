@@ -113,6 +113,8 @@ export default defineSchema({
     ),
     /** Inbound only: SHA-256 over subject, bodies and attachment names/sizes. */
     contentHash: v.optional(v.string()),
+    /** Inbound only: the stored text was derived from the HTML (set only when true). */
+    textFromHtml: v.optional(v.literal(true)),
     /** Inbound only: a field was cut to fit the bounds (set only when true). */
     truncated: v.optional(v.boolean()),
     /**

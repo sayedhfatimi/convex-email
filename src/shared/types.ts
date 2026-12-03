@@ -172,7 +172,13 @@ export type InboundForApp = {
   to: Addr[];
   cc: Addr[];
   subject: string;
+  /**
+   * Present whenever the message had any body: the sender's text part, or,
+   * for HTML-only mail, plain text derived from the cleaned `html`.
+   */
   text?: string;
+  /** True when `text` was derived from the HTML (the sender sent no text part). */
+  textFromHtml?: true;
   html?: string;
   /** True when text + html were over 256 KiB: read them with the client's `inboundBody`. */
   bodyByReference: boolean;
