@@ -8,7 +8,7 @@ export default defineSchema({
     from: v.any(),
     subject: v.string(),
     threadId: v.string(),
-    parent: v.any(),
+    parent: v.optional(v.any()),
     verdicts: v.any(),
     attachments: v.any(),
     truncated: v.optional(v.boolean()),

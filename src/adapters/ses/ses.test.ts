@@ -636,7 +636,7 @@ describe("verifyWebhook (SNS)", () => {
 const parse = (p: unknown) => sesAdapter.parseWebhook(p, "d1", {});
 
 describe("parseWebhook", () => {
-  test("Send -> sent with the authoritative rfcMessageId", () => {
+  test("Send -> sent; SES's bare commonHeaders.messageId is not an RFC Message-ID", () => {
     const r = parse(sendFixture);
     expect(r.events).toEqual([
       {
@@ -645,15 +645,27 @@ describe("parseWebhook", () => {
         type: "sent",
         at: Date.parse("2026-12-03T10:00:00.000Z"),
         recipients: ["ada@example.org"],
-        rfcMessageId: "<0100019aexample-0000000-000000@email.amazonses.com>",
       },
     ]);
+    expect(r.events[0]).not.toHaveProperty("rfcMessageId");
   });
 
-  test("a Send messageId without angle brackets is bracketed", () => {
+  test("a Send commonHeaders.messageId that is a full <x@y> is taken as the Message-ID", () => {
+    const p = structuredClone(sendFixture);
+    p.mail.commonHeaders.messageId = "<abc@email.amazonses.com>";
+    expect(parse(p).events[0]?.rfcMessageId).toBe("<abc@email.amazonses.com>");
+  });
+
+  test("a Send messageId with @ but without angle brackets is bracketed", () => {
     const p = structuredClone(sendFixture);
     p.mail.commonHeaders.messageId = "abc@email.amazonses.com";
     expect(parse(p).events[0]?.rfcMessageId).toBe("<abc@email.amazonses.com>");
+  });
+
+  test("a bracketed id without @ is ignored too", () => {
+    const p = structuredClone(sendFixture);
+    p.mail.commonHeaders.messageId = " <0100019aexample-0000000-000000> ";
+    expect(parse(p).events[0]).not.toHaveProperty("rfcMessageId");
   });
 
   test("an SNS envelope is unwrapped", async () => {

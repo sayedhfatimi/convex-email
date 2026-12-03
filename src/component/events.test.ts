@@ -9,9 +9,11 @@ import {
   resetAdaptersForTesting,
   setAdapterForTesting,
 } from "../adapters/registry.js";
+import { sesAdapter } from "../adapters/ses/index.js";
 import type {
   InboundNotification,
   NormalizedEvent,
+  ParsedInbound,
   ParsedWebhook,
   RuntimeConfig,
   VerifyResult,
@@ -332,6 +334,108 @@ describe("webhooks.ingest and events.apply", () => {
     const m = await get(id);
     expect(m.status).toBe("delivered");
     expect(m.rfcMessageId).toBe("<ses-id@email.amazonses.com>");
+  });
+
+  test("an event whose rfcMessageId lacks @ never replaces a stored id that has one", async () => {
+    const { ingest, get, id } = await withMessage();
+    await ingest([ev({ providerEventId: "e1", type: "delivered" })]);
+    const stored = (await get(id)).rfcMessageId;
+    expect(stored).toContain("@");
+    await ingest([
+      ev({
+        providerEventId: "e2",
+        type: "sent",
+        rfcMessageId: "<0100bare-id-000000>",
+      }),
+    ]);
+    expect((await get(id)).rfcMessageId).toBe(stored);
+  });
+
+  test("a bare id still fills a stored id that has no @", async () => {
+    const { ingest, get, id, t } = await withMessage();
+    await t.run(async () => undefined);
+    const inC = (
+      t as unknown as {
+        runInComponent: (
+          path: string,
+          f: (ctx: {
+            db: { patch: (...a: unknown[]) => Promise<void> };
+          }) => Promise<void>,
+        ) => Promise<void>;
+      }
+    ).runInComponent;
+    await inC.call(t, "email", async (ctx) => {
+      await ctx.db.patch(id, { rfcMessageId: "<odd>" });
+    });
+    await ingest([
+      ev({ providerEventId: "e3", type: "sent", rfcMessageId: "<other>" }),
+    ]);
+    expect((await get(id)).rfcMessageId).toBe("<other>");
+  });
+
+  test("a real-shaped SES Send event keeps the send-time id, and a reply threads to the message", async () => {
+    const sesId =
+      "011001a23c7d488d-5173bb7b-1a36-4dd9-a11d-6516b8a83eb8-000000";
+    const sesHeader = `<${sesId}@eu-north-1.amazonses.com>`;
+    const s = await setup();
+    const id = await s.sendMessage();
+    await s.setProvider(id, sesId);
+    await s.t.run(async () => undefined);
+    await (
+      s.t as unknown as {
+        runInComponent: (
+          path: string,
+          f: (ctx: {
+            db: { patch: (...a: unknown[]) => Promise<void> };
+          }) => Promise<void>,
+        ) => Promise<void>;
+      }
+    ).runInComponent("email", async (ctx) => {
+      await ctx.db.patch(id, { rfcMessageId: sesHeader });
+    });
+    const parsedEvents = sesAdapter.parseWebhook(
+      {
+        eventType: "Send",
+        mail: {
+          timestamp: "2026-12-03T10:00:00.000Z",
+          messageId: sesId,
+          destination: ["a@x.io"],
+          commonHeaders: { messageId: sesId, subject: "s" },
+        },
+        send: {},
+      },
+      "d1",
+      {},
+    ).events;
+    expect(parsedEvents).toHaveLength(1);
+    s.fake.fetchInbound = async (): Promise<ParsedInbound> => ({
+      messageId: "<reply1@example.com>",
+      inReplyTo: sesHeader,
+      references: [sesHeader],
+      from: { address: "a@x.io" },
+      to: [{ address: "support@example.com" }],
+      cc: [],
+      replyTo: [],
+      subject: "Re: s",
+      text: "hi",
+      headers: [],
+      attachments: [],
+    });
+    await s.ingest(parsedEvents, { headers: {}, body: "{}" }, [
+      {
+        providerId: "in1",
+        recipients: ["support@example.com"],
+        location: { kind: "resend", emailId: "em-in1" },
+      },
+    ]);
+    await s.drain();
+    const m = await s.get(id);
+    expect(m.rfcMessageId).toBe(sesHeader);
+    const reply = ((await s.all("messages")) as Doc<"messages">[]).filter(
+      (x) => x.direction === "inbound",
+    );
+    expect(reply).toHaveLength(1);
+    expect(reply[0]?.threadId).toBe(m.threadId);
   });
 
   test("verification failure returns 401 and stores nothing", async () => {

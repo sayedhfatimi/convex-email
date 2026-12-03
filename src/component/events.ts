@@ -135,7 +135,15 @@ export const apply = internalMutation({
       });
 
       const patch: Partial<Doc<"messages">> = {};
-      if (event.rfcMessageId && event.rfcMessageId !== message.rfcMessageId) {
+      if (
+        event.rfcMessageId &&
+        event.rfcMessageId !== message.rfcMessageId &&
+        // Never trade a real Message-ID (has "@") for a bare provider id.
+        !(
+          event.rfcMessageId.includes("@") === false &&
+          message.rfcMessageId?.includes("@")
+        )
+      ) {
         // SES's Send event names the Message-ID it actually used.
         patch.rfcMessageId = event.rfcMessageId;
       }

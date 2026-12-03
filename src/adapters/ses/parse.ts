@@ -223,9 +223,13 @@ export function parseSesWebhook(
   }
   if (parts.detail) event.detail = parts.detail.slice(0, 500);
   if (type === "sent") {
-    const rfc = str(section(mail, "commonHeaders").messageId);
-    // The authoritative Message-ID: SES assigns it, whatever we supplied.
-    if (rfc.trim()) event.rfcMessageId = bracketed(rfc);
+    const rfc = str(section(mail, "commonHeaders").messageId).trim();
+    // Real SES puts its bare internal id here (no "@"), which no reply will
+    // ever cite; only a full Message-ID is authoritative. Otherwise keep the
+    // `<id@region.amazonses.com>` stored at send time.
+    if (rfc.replace(/^<|>$/g, "").includes("@")) {
+      event.rfcMessageId = bracketed(rfc);
+    }
   }
   result.events.push(event);
   return result;
