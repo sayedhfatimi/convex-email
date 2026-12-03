@@ -207,4 +207,20 @@ describe("htmlToText", () => {
     ).toBe("a b\nc");
     expect(htmlToText("<b>a</b> <i>b</i>")).toBe("a b");
   });
+
+  it.each([
+    ["semicolons", ";"],
+    ["colons", ":"],
+    ["alternating ;:", ";:"],
+    ["alternating :;", ":;"],
+    ["spaces and semicolons", " ;"],
+  ])("reads a 2 MiB style of %s in linear time", (_name, unit) => {
+    const style = unit.repeat((2 * 1024 * 1024) / unit.length);
+    const started = performance.now();
+    expect(htmlToText(`<div style="${style}">kept</div>`)).toBe("kept");
+    expect(
+      htmlToText(`<div style="${style};display:none">SECRET</div>ok`),
+    ).toBe("ok");
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
 });

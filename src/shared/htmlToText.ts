@@ -44,8 +44,11 @@ function isHiddenStyle(style: string): boolean {
   while (from <= style.length) {
     let end = style.indexOf(";", from);
     if (end === -1) end = style.length;
-    const colon = style.indexOf(":", from);
-    if (colon !== -1 && colon < end) {
+    // Only the first ':' inside this declaration counts, so scan the
+    // segment itself, never beyond it.
+    let colon = from;
+    while (colon < end && style.charCodeAt(colon) !== 58) colon++;
+    if (colon < end) {
       const prop = style.slice(from, colon).trim().toLowerCase();
       if (prop === "display" || prop === "visibility") {
         const value = style
