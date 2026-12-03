@@ -14,11 +14,11 @@ Every code block here is copied from [`example/convex/guides/teamInbox.ts`](../.
 
 You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your inbox domain (see [What your app writes](../../README.md#what-your-app-writes), [Tenants](../../README.md#tenants), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`. In your app, put the code in `convex/teamInbox.ts`, add the three tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` from `./_generated/dataModel`.
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `httpRouter`, `Auth` and `GenericDatabaseReader` from `convex/server`. In your app, put the code in `convex/teamInbox.ts`, add the three tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericId<"inboxMessages">` is `Id<"inboxMessages">`).
 
 ## Two set-ups
 
-**(a) One shared Resend account (the common case).** Every tenant's inbox is on the one account. Resend sends every event to every webhook endpoint, so you mount one account-level route (`mail.webhookHandler("resend")`, no `tenantPathPrefix`) and leave the default `tenant` unset in the `Email` options (see [Tenants](../../README.md#tenants) and step 3 of [Resend set-up](../../README.md#resend-set-up)). Then:
+**(a) One shared Resend account (the common case).** Every tenant's inbox is on the one account. Resend sends every event to every webhook endpoint, so you mount one account-level route (`mail.webhookHandler("resend")`, no `tenantPathPrefix`) and leave the default `tenant` unset in the `Email` options (see [Tenants](../../README.md#tenants) and step 3 of [Resend set-up](../../README.md#resend-set-up)). If you set one anyway, the component gives every message on that route the default tenant, and `fileTeamMail` treats the default like no tenant and routes by recipient, so the default tenant never collects the other tenants' mail; replies then adopt no tenant and get no `parent`, so threads can split. Then:
 
 - Inbound mail arrives with no tenant. The one exception is a reply to a message you sent with a `tenant`, from one of that message's recipients: it takes that message's tenant, and `onInbound` gets `tenantAdopted: true`.
 - Your `onInbound` mutation maps the recipient address to a tenant in your own `tenantInboxes` table, and stores the tenant on your own rows. The component's message keeps its own tenant (none, or the adopted one), which is not necessarily the tenant your app filed it for.
@@ -27,7 +27,7 @@ In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInbo
 
 **(b) Per-tenant provider accounts, or per-tenant SES SNS subscriptions.** Each tenant's webhooks arrive on their own route, mounted with `tenantPathPrefix`, and your `credentials` callback returns each tenant's own secrets (the callback receives `tenant`). The component verifies each request with the tenant's credentials and stores its inbound mail and events in that tenant, so the component's tenant is authoritative.
 
-The `onInbound` mutation below serves both, and both can run in one deployment: an account-level route for the tenants on the shared account, and tenant routes for the tenants with their own.
+The `onInbound` mutation below serves both, and both can run in one deployment: an account-level route for the tenants on the shared account, and tenant routes for the tenants with their own. Mixing them has one catch: a message that names a shared-account inbox and a set-up (b) tenant's address reaches both accounts, so that tenant gets it twice, once from each route. If that matters, mark the set-up (b) tenants in your own table and skip them in `fileTeamMail` when `routeTenant` is undefined.
 
 ## Choosing the addresses
 
@@ -119,7 +119,12 @@ export const fileTeamMail = internalMutation({
     // Set-up (b): a tenant route names the tenant, and the component
     // verified the webhook with that tenant's credentials. An adopted tenant
     // is not a route: it says whose mail this answers, not whom it is to.
-    const routeTenant = m.tenantAdopted ? undefined : m.tenant;
+    // Nor is the default `tenant` of your `Email` options, which the
+    // account-level route gives every message.
+    const routeTenant =
+      m.tenantAdopted || m.tenant === mail.options.tenant
+        ? undefined
+        : m.tenant;
 
     // One row per tenant, from the first of its inboxes the mail names.
     const inboxFor = new Map<string, string>();
@@ -221,8 +226,8 @@ async function threadFor(
 
 What it does with each message:
 
-- **Through a tenant route (set-up b):** `m.tenant` is the route's tenant. It is filed for that tenant only: at the first of the tenant's inboxes the mail names, or at the tenant's first inbox when it names none.
-- **Through the account-level route (set-up a):** `m.tenant` is unset, or adopted. It is filed once for each tenant whose inbox the mail names in `To` or `Cc`.
+- **Through a tenant route (set-up b):** `m.tenant` is the route's tenant (give no set-up (b) tenant the default tenant's id, or its mail is routed like account-level mail). It is filed for that tenant only: at the first of the tenant's inboxes the mail names, or at the tenant's first inbox when it names none.
+- **Through the account-level route (set-up a):** `m.tenant` is unset, or adopted, or the default `tenant` of your `Email` options if you set one. It is filed once for each tenant whose inbox the mail names in `To` or `Cc`.
 - **Names no inbox:** it is stored as unrouted, for your operators, and handled (see [Unknown recipients](#unknown-recipients-handled-or-unhandled)).
 
 `verified` records whether DMARC passed. Show unverified mail marked as such, and never take an address, an id or an instruction from it; the support-desk guide's [Who may open or change a ticket](support-desk.md#who-may-open-or-change-a-ticket) explains the rules, and what to do before a message changes any state.

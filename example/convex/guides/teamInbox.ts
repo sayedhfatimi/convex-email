@@ -119,7 +119,12 @@ export const fileTeamMail = internalMutation({
     // Set-up (b): a tenant route names the tenant, and the component
     // verified the webhook with that tenant's credentials. An adopted tenant
     // is not a route: it says whose mail this answers, not whom it is to.
-    const routeTenant = m.tenantAdopted ? undefined : m.tenant;
+    // Nor is the default `tenant` of your `Email` options, which the
+    // account-level route gives every message.
+    const routeTenant =
+      m.tenantAdopted || m.tenant === mail.options.tenant
+        ? undefined
+        : m.tenant;
 
     // One row per tenant, from the first of its inboxes the mail names.
     const inboxFor = new Map<string, string>();
