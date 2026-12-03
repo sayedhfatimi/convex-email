@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Docs: SES set-up explains the sandbox rule that the sender's IAM policy must also cover each verified recipient's identity (otherwise `AccessDeniedException`). The SES `Message-ID` paragraph describes the shipped behaviour: the send-time `<id@<region>.amazonses.com>` is kept, and SES's bare event id never replaces it. "Not yet verified live" is replaced by what the 2026-12-03 live tests confirmed and what is still open.
+
 ## 0.1.0 — 2026-12-03
 
 First release.
