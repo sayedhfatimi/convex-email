@@ -85,6 +85,13 @@ export const vEventForApp = v.object({
   tags: v.record(v.string(), v.string()),
 });
 
+export const vUnsubscribeForApp = v.object({
+  tenant: v.optional(v.string()),
+  address: v.string(),
+  category: v.string(),
+  at: v.number(),
+});
+
 const vHeaders = v.array(v.object({ name: v.string(), value: v.string() }));
 
 export const vOutboundPayload = v.object({
@@ -269,6 +276,7 @@ export const vRuntimeConfig = v.object({
   credentialsHandle: v.string(),
   onInboundHandle: v.optional(v.string()),
   onEventHandle: v.optional(v.string()),
+  onUnsubscribeHandle: v.optional(v.string()),
   testMode: v.boolean(),
   testAllowlist: v.array(v.string()),
   defaultTenant: v.optional(v.string()),

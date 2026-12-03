@@ -68,6 +68,16 @@ export type EventForApp = {
   tags: Record<string, string>;
 };
 
+/** What the app's `onUnsubscribe` handler receives for each new opt-out. */
+export type UnsubscribeForApp = {
+  tenant?: string;
+  /** Normalised, as stored. */
+  address: string;
+  category: string;
+  /** When the component stored the opt-out, in epoch milliseconds. */
+  at: number;
+};
+
 export type OutboundPayload = {
   from: string;
   to: string[];
@@ -239,6 +249,7 @@ export type RuntimeConfig = {
   credentialsHandle: string;
   onInboundHandle?: string;
   onEventHandle?: string;
+  onUnsubscribeHandle?: string;
   testMode: boolean;
   testAllowlist: string[];
   defaultTenant?: string;

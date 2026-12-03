@@ -13,9 +13,12 @@ export const script: {
   respond: (call: CredentialsCall) => unknown;
   /** What the app's `onInbound` handler returns (or throws) for a message. */
   onInbound: (message: unknown) => unknown;
+  /** What the app's `onUnsubscribe` handler does (it may throw) for an opt-out. */
+  onUnsubscribe: (opt: unknown) => void;
 } = {
   calls: [],
   onInbound: () => ({ handled: true }),
+  onUnsubscribe: () => undefined,
   respond: () => {
     throw new Error("credentials script not set");
   },
@@ -24,7 +27,9 @@ export const script: {
 export function resetScript() {
   received.length = 0;
   receivedInbound.length = 0;
+  receivedUnsubscribe.length = 0;
   script.onInbound = () => ({ handled: true });
+  script.onUnsubscribe = () => undefined;
   script.calls = [];
   script.respond = () => {
     throw new Error("credentials script not set");
@@ -36,3 +41,6 @@ export const received: unknown[] = [];
 
 /** Inbound messages the test app's `onInbound` handler has received. */
 export const receivedInbound: unknown[] = [];
+
+/** Opt-outs the test app's `onUnsubscribe` handler has received. */
+export const receivedUnsubscribe: unknown[] = [];

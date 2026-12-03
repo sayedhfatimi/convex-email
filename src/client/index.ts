@@ -22,6 +22,7 @@ import type {
   SesCredentials,
   Stream,
   UnsubscribeCredentials,
+  UnsubscribeForApp,
 } from "../shared/types.js";
 
 export type {
@@ -35,12 +36,14 @@ export type {
   SesCredentials,
   Stream,
   UnsubscribeCredentials,
+  UnsubscribeForApp,
 } from "../shared/types.js";
 export {
   vCredentialPurpose,
   vEventForApp,
   vInboundForApp,
   vProviderName,
+  vUnsubscribeForApp,
 } from "../shared/validators.js";
 
 export type MessageId = string;
@@ -101,6 +104,17 @@ export type EmailOptions = {
     { handled: boolean; note?: string }
   >;
   onEvent?: FunctionReference<"mutation", "internal", EventForApp, null>;
+  /**
+   * Called, through a queue, when a recipient's one-click unsubscribe stores a
+   * new opt-out. Not called for `unsubscribes.set`, for a repeat POST, or for
+   * opt-outs stored before it was configured.
+   */
+  onUnsubscribe?: FunctionReference<
+    "mutation",
+    "internal",
+    UnsubscribeForApp,
+    null
+  >;
   /** Default `true`: only allowlisted recipients are really sent to. */
   testMode?: boolean;
   testAllowlist?: string[];
@@ -172,6 +186,9 @@ export class Email {
       credentialsHandle: await h(o.credentials),
       onInboundHandle: o.onInbound ? await h(o.onInbound) : undefined,
       onEventHandle: o.onEvent ? await h(o.onEvent) : undefined,
+      onUnsubscribeHandle: o.onUnsubscribe
+        ? await h(o.onUnsubscribe)
+        : undefined,
       testMode: o.testMode ?? true,
       testAllowlist: o.testAllowlist ?? [],
       defaultTenant: o.tenant,

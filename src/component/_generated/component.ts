@@ -96,6 +96,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             messageIdDomain?: string;
             onEventHandle?: string;
             onInboundHandle?: string;
+            onUnsubscribeHandle?: string;
             providers: Array<"resend" | "ses">;
             sendVia: "resend" | "ses";
             testAllowlist: Array<string>;
@@ -290,6 +291,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             messageIdDomain?: string;
             onEventHandle?: string;
             onInboundHandle?: string;
+            onUnsubscribeHandle?: string;
             providers: Array<"resend" | "ses">;
             sendVia: "resend" | "ses";
             testAllowlist: Array<string>;
@@ -403,6 +405,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             messageIdDomain?: string;
             onEventHandle?: string;
             onInboundHandle?: string;
+            onUnsubscribeHandle?: string;
             providers: Array<"resend" | "ses">;
             sendVia: "resend" | "ses";
             testAllowlist: Array<string>;
@@ -454,6 +457,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             messageIdDomain?: string;
             onEventHandle?: string;
             onInboundHandle?: string;
+            onUnsubscribeHandle?: string;
             providers: Array<"resend" | "ses">;
             sendVia: "resend" | "ses";
             testAllowlist: Array<string>;

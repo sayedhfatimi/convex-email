@@ -1,8 +1,12 @@
+import { Workpool } from "@convex-dev/workpool";
+import type { FunctionReference } from "convex/server";
 import { v } from "convex/values";
 import { normalizeAddress } from "../shared/address.js";
+import type { UnsubscribeForApp } from "../shared/types.js";
 import { peekUnsubTenant, verifyUnsubToken } from "../shared/unsubToken.js";
 import { vRuntimeConfig } from "../shared/validators.js";
-import { internal } from "./_generated/api.js";
+import { components, internal } from "./_generated/api.js";
+import type { Doc } from "./_generated/dataModel.js";
 import {
   action,
   internalMutation,
@@ -10,7 +14,11 @@ import {
   mutation,
   query,
 } from "./_generated/server.js";
+import { getConfig } from "./config.js";
 import { fetchCredentials } from "./credentials.js";
+
+/** Its own lane, shared in kind with `onEvent`: a failing hook delays nothing else. */
+const callbacks = new Workpool(components.callbacks, { maxParallelism: 5 });
 
 const FAILED = { ok: false } as const;
 
@@ -36,20 +44,21 @@ async function setUnsubscribed(
   rawAddress: string,
   category: string,
   unsubscribed: boolean,
-): Promise<void> {
+): Promise<Doc<"unsubscribes"> | null> {
   const address = normalizeAddress(rawAddress);
   const rows = await findUnsubscribe(ctx, tenant, address, category);
   if (!unsubscribed) {
     for (const row of rows) await ctx.db.delete(row._id);
-    return;
+    return null;
   }
-  if (rows.length > 0) return;
-  await ctx.db.insert("unsubscribes", {
+  if (rows.length > 0) return null;
+  const id = await ctx.db.insert("unsubscribes", {
     tenant,
     address,
     category,
     createdAt: Date.now(),
   });
+  return await ctx.db.get(id);
 }
 
 export const record = internalMutation({
@@ -59,7 +68,27 @@ export const record = internalMutation({
     category: v.string(),
   },
   handler: async (ctx, { tenant, address, category }) => {
-    await setUnsubscribed(ctx, tenant, address, category, true);
+    const row = await setUnsubscribed(ctx, tenant, address, category, true);
+    if (!row) return null;
+    // Only a new row calls the hook, and only here: `set` is the app's own call.
+    const handle = (await getConfig(ctx))?.onUnsubscribeHandle;
+    if (handle) {
+      const forApp: UnsubscribeForApp = {
+        ...(row.tenant === undefined ? {} : { tenant: row.tenant }),
+        address: row.address,
+        category: row.category,
+        at: row.createdAt,
+      };
+      // The app's handler arrives as a function handle string, which
+      // Workpool accepts in place of a reference.
+      const handler = handle as unknown as FunctionReference<
+        "mutation",
+        "internal",
+        UnsubscribeForApp,
+        unknown
+      >;
+      await callbacks.enqueueMutation(ctx, handler, forApp);
+    }
     return null;
   },
 });

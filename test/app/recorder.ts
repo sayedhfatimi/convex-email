@@ -1,7 +1,15 @@
 import { internalMutationGeneric } from "convex/server";
 import { v } from "convex/values";
-import { vInboundForApp } from "../../src/shared/validators.js";
-import { received, receivedInbound, script } from "./script.js";
+import {
+  vInboundForApp,
+  vUnsubscribeForApp,
+} from "../../src/shared/validators.js";
+import {
+  received,
+  receivedInbound,
+  receivedUnsubscribe,
+  script,
+} from "./script.js";
 
 /** Stands in for the app's `onEvent` handler. */
 export const record = internalMutationGeneric({
@@ -24,5 +32,15 @@ export const inbound = internalMutationGeneric({
   handler: async (_ctx, args) => {
     receivedInbound.push(args);
     return script.onInbound(args);
+  },
+});
+
+/** Stands in for the app's `onUnsubscribe` handler. */
+export const unsubscribed = internalMutationGeneric({
+  args: vUnsubscribeForApp,
+  handler: async (_ctx, args) => {
+    receivedUnsubscribe.push(args);
+    script.onUnsubscribe(args);
+    return null;
   },
 });

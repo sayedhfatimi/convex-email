@@ -3,7 +3,11 @@ import { createFunctionHandle, makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import appSchema from "../../test/app/schema.js";
-import { resetScript, script } from "../../test/app/script.js";
+import {
+  receivedUnsubscribe,
+  resetScript,
+  script,
+} from "../../test/app/script.js";
 import { createFakeAdapter } from "../adapters/fake.js";
 import {
   resetAdaptersForTesting,
@@ -20,7 +24,7 @@ const SECRET = "unsub_secret_value";
 
 type Db = { query: (table: string) => { collect: () => Promise<unknown[]> } };
 
-async function setup() {
+async function setup(opts: { onUnsubscribe?: boolean } = {}) {
   vi.useFakeTimers();
   resetScript();
   script.respond = () => ({ unsubscribeSecret: SECRET });
@@ -34,10 +38,19 @@ async function setup() {
         makeFunctionReference<"action">("credentials:get"),
       ),
   );
+  const onUnsubscribeHandle = opts.onUnsubscribe
+    ? await t.run(
+        async () =>
+          await createFunctionHandle(
+            makeFunctionReference<"mutation">("recorder:unsubscribed"),
+          ),
+      )
+    : undefined;
   const config: RuntimeConfig = {
     providers: ["resend"],
     sendVia: "resend",
     credentialsHandle: handle,
+    onUnsubscribeHandle,
     testMode: false,
     testAllowlist: [],
     adapterOptions: {},
@@ -72,7 +85,8 @@ async function setup() {
         },
       } as never),
     );
-  return { t, email, config, all, handleToken, send };
+  const drain = () => t.finishAllScheduledFunctions(vi.runAllTimers);
+  return { t, email, config, all, handleToken, send, drain };
 }
 
 afterEach(() => {
@@ -193,6 +207,114 @@ describe("unsubscribe.handle", () => {
     await handleToken("POST", await sign("Ann <A@X.io>"));
     const rows = await all<Doc<"unsubscribes">>("unsubscribes");
     expect(rows[0]?.address).toBe("a@x.io");
+  });
+});
+
+describe("onUnsubscribe", () => {
+  test("one-click unsubscribe calls onUnsubscribe with the stored opt-out", async () => {
+    const { handleToken, all, drain } = await setup({ onUnsubscribe: true });
+    await handleToken("POST", await sign("Alice@Example.com"));
+    expect(receivedUnsubscribe).toHaveLength(0);
+    await drain();
+    expect(receivedUnsubscribe).toEqual([
+      {
+        address: "alice@example.com",
+        category: "news",
+        at: expect.any(Number),
+      },
+    ]);
+    expect(receivedUnsubscribe[0]).not.toHaveProperty("tenant");
+    const rows = await all<Doc<"unsubscribes">>("unsubscribes");
+    expect(rows).toHaveLength(1);
+    expect((receivedUnsubscribe[0] as { at: number }).at).toBe(
+      rows[0]?.createdAt,
+    );
+  });
+
+  test("a tenant's one-click unsubscribe passes the verified tenant", async () => {
+    const { handleToken, drain } = await setup({ onUnsubscribe: true });
+    script.respond = (c) => ({
+      unsubscribeSecret: c.tenant === "acme" ? "acme_secret" : SECRET,
+    });
+    await handleToken(
+      "POST",
+      await sign("a@x.io", "news", "acme", "acme_secret"),
+    );
+    // A token claiming another tenant fails verification and calls nothing.
+    await handleToken(
+      "POST",
+      await sign("b@x.io", "news", "other", "acme_secret"),
+    );
+    await drain();
+    expect(receivedUnsubscribe).toEqual([
+      {
+        tenant: "acme",
+        address: "a@x.io",
+        category: "news",
+        at: expect.any(Number),
+      },
+    ]);
+  });
+
+  test("a second POST for the same address and category calls the hook once", async () => {
+    const { handleToken, drain } = await setup({ onUnsubscribe: true });
+    const token = await sign();
+    await handleToken("POST", token);
+    await handleToken("POST", token);
+    await drain();
+    expect(receivedUnsubscribe).toHaveLength(1);
+    // Another category is a new opt-out.
+    await handleToken("POST", await sign("a@x.io", "digest"));
+    await drain();
+    expect(receivedUnsubscribe).toHaveLength(2);
+  });
+
+  test("unsubscribes.set never calls the hook", async () => {
+    const { t, email, handleToken, drain } = await setup({
+      onUnsubscribe: true,
+    });
+    // Stored config, so a hook handle is known to the component.
+    await handleToken("GET", await sign());
+    for (const unsubscribed of [true, false, true]) {
+      await t.mutation(email.unsubscribe.set, {
+        address: "a@x.io",
+        category: "news",
+        unsubscribed,
+      });
+    }
+    await drain();
+    expect(receivedUnsubscribe).toHaveLength(0);
+  });
+
+  test("GET and an invalid token call nothing", async () => {
+    const { handleToken, drain } = await setup({ onUnsubscribe: true });
+    await handleToken("GET", await sign());
+    await handleToken("POST", await sign("v@x.io", "news", undefined, "other"));
+    await handleToken("POST", "garbage");
+    await handleToken("POST", `${await sign()}x`);
+    await drain();
+    expect(receivedUnsubscribe).toHaveLength(0);
+  });
+
+  test("without onUnsubscribe nothing is enqueued", async () => {
+    const { handleToken, all, drain } = await setup();
+    await handleToken("POST", await sign());
+    await drain();
+    expect(receivedUnsubscribe).toHaveLength(0);
+    const [stored] = await all<Doc<"config">>("config");
+    expect(stored).toBeDefined();
+    expect(stored).not.toHaveProperty("onUnsubscribeHandle");
+  });
+
+  test("a hook that throws leaves the opt-out stored", async () => {
+    const { handleToken, all, drain } = await setup({ onUnsubscribe: true });
+    script.onUnsubscribe = () => {
+      throw new Error("app hook failed");
+    };
+    expect((await handleToken("POST", await sign())).ok).toBe(true);
+    await drain();
+    expect(receivedUnsubscribe).toHaveLength(1);
+    expect(await all("unsubscribes")).toHaveLength(1);
   });
 });
 
