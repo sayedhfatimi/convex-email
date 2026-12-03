@@ -2,7 +2,9 @@
 
 Send **and receive** email in [Convex](https://convex.dev), on Resend or Amazon SES, so you can build inboxes, support desks and reply-by-email into your app. One client class, `Email`, stores every message and delivery event and keeps suppressions, unsubscribes and threads in one place, so you can move from one provider to the other without losing any of it.
 
-Live demo: [convex-email.dev](https://convex-email.dev) (coming soon).
+Live demo: [convex-email.dev](https://convex-email.dev) is a public inbox: email it and watch your message arrive, parsed and verified, grouped into tickets by thread. It also sends to Resend's test addresses. Its source is [convex-email-demo](https://github.com/sayedhfatimi/convex-email-demo).
+
+Guides: [build a support desk, reply-by-email and a team inbox per tenant](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/README.md).
 
 ## Why convex-email
 
@@ -241,6 +243,8 @@ export const filteredResendWebhook = httpAction(async (ctx, request) => {
 ```
 
 ## Build a mailbox
+
+The [guides](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/README.md) go further, starting with the [support desk walkthrough](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/support-desk.md).
 
 With the set-up above, an inbox, a support desk or reply-by-email is a table of your own plus a few functions. Your `onInbound` mutation files each message under its `threadId`; your queries list a thread; replies go out with `inReplyTo`, which puts them in the same thread.
 
