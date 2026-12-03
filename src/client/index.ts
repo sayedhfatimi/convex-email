@@ -203,14 +203,16 @@ export class Email {
    * and reported the failure afterwards. When an attempt got no answer from
    * the provider (a network error or timeout) the message may already have
    * been delivered: that is refused unless `force` is set. Suppression and
-   * unsubscribes are checked again; returns `queued`, or `suppressed` when no
-   * To recipient remains.
+   * unsubscribes are checked again, and test mode is applied again from the
+   * stored config. Returns `queued`, `suppressed` when no To recipient
+   * remains, or `test` when test mode is on and a recipient is not in the
+   * allowlist (nothing is sent). A retry that queues clears `deliveryAmbiguous`.
    */
   async retrySend(
     ctx: RunMutationCtx,
     id: MessageId,
     opts: { force?: boolean } = {},
-  ): Promise<"queued" | "suppressed"> {
+  ): Promise<"queued" | "suppressed" | "test"> {
     return await asMutation(ctx).runMutation(this.component.send.retry, {
       messageId: id,
       ...(opts.force ? { force: true } : {}),

@@ -339,7 +339,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         { force?: boolean; messageId: string },
-        "queued" | "suppressed",
+        "queued" | "suppressed" | "test",
         Name
       >;
     };

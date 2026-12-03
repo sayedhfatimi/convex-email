@@ -709,6 +709,112 @@ describe("retrySend", () => {
     expect(fake.sent).toHaveLength(9);
   });
 
+  test("a forced retry clears deliveryAmbiguous, so a later definite failure retries without force", async () => {
+    const { t, email, send, get, drain } = await setup([
+      {
+        ok: false,
+        retryable: true,
+        ambiguous: true,
+        error: "timeout",
+      },
+      ...Array.from({ length: 7 }, () => ({
+        ok: false as const,
+        retryable: true,
+        error: "503",
+      })),
+      { ok: false, retryable: false, error: "invalid" },
+      { ok: true, providerId: "p3" },
+    ]);
+    const r = await send();
+    await drain();
+    expect(await get(r.messageId)).toMatchObject({
+      status: "failed",
+      deliveryAmbiguous: true,
+    });
+    const first = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+      force: true,
+    });
+    expect(first).toBe("queued");
+    expect((await get(r.messageId)).deliveryAmbiguous).toBeUndefined();
+    await drain();
+    const failed = await get(r.messageId);
+    expect(failed.status).toBe("failed");
+    expect(failed.deliveryAmbiguous).toBeUndefined();
+    const second = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+    });
+    expect(second).toBe("queued");
+    await drain();
+    expect(await get(r.messageId)).toMatchObject({
+      status: "sent",
+      providerId: "p3",
+    });
+  });
+
+  test("retry sends nothing when test mode is on and a recipient is not allowlisted", async () => {
+    const { t, email, fake, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid" },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).status).toBe("failed");
+    await patchComponent(t, async (db) => {
+      const row = await db.query("config").first();
+      if (!row) throw new Error("no config");
+      await db.patch(row._id, { testMode: true, testAllowlist: [] });
+    });
+    const status = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+    });
+    expect(status).toBe("test");
+    expect((await get(r.messageId)).status).toBe("test");
+    await drain();
+    expect(fake.sent).toHaveLength(1);
+  });
+
+  test("retry queues when test mode is on and every recipient is allowlisted", async () => {
+    const { t, email, fake, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid" },
+    ]);
+    const r = await send();
+    await drain();
+    await patchComponent(t, async (db) => {
+      const row = await db.query("config").first();
+      if (!row) throw new Error("no config");
+      await db.patch(row._id, { testMode: true, testAllowlist: [" A@X.io "] });
+    });
+    const status = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+    });
+    expect(status).toBe("queued");
+    await drain();
+    expect((await get(r.messageId)).status).toBe("sent");
+    expect(fake.sent).toHaveLength(2);
+  });
+
+  test("retry with test mode on and the only To suppressed is suppressed, not test", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid" },
+    ]);
+    const r = await send();
+    await drain();
+    await t.mutation(email.suppression.add, {
+      address: "a@x.io",
+      reason: "manual",
+    });
+    await patchComponent(t, async (db) => {
+      const row = await db.query("config").first();
+      if (!row) throw new Error("no config");
+      await db.patch(row._id, { testMode: true, testAllowlist: [] });
+    });
+    const status = await t.mutation(email.send.retry, {
+      messageId: r.messageId as never,
+    });
+    expect(status).toBe("suppressed");
+    expect((await get(r.messageId)).status).toBe("suppressed");
+  });
+
   test("an adapter that throws leaves the delivery ambiguous", async () => {
     const { fake, send, get, drain } = await setup();
     fake.send = async () => {

@@ -92,7 +92,7 @@ export default defineSchema({
     /**
      * Outbound only: an attempt ended with no definite provider answer (a
      * network error, a timeout), so the provider may have the message.
-     * `retrySend` then needs `force`. Never cleared.
+     * `retrySend` then needs `force`. Cleared when `retrySend` queues the message again.
      */
     deliveryAmbiguous: v.optional(v.literal(true)),
     /** Recipients dropped by suppression or an unsubscribe, normalised. */
