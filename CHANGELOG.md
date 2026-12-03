@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `onUnsubscribe` option on `Email`: the component calls your `internalMutation` (arguments `vUnsubscribeForApp`: `{ tenant?, address, category, at }`) through a queue when a recipient's one-click unsubscribe stores a new opt-out, so a preference you keep yourself can follow. It is not called for a repeat POST, a GET, an invalid link or `unsubscribes.set`, and opt-outs stored before it was configured are not replayed. Exports `UnsubscribeForApp` and `vUnsubscribeForApp`. The stored config gains an optional `onUnsubscribeHandle` (additive: no migration).
+
 ## 0.1.3 — 2026-12-03
 
 Docs only: no code changes, so nothing to migrate.

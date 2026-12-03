@@ -28,6 +28,7 @@ import {
   vCredentialPurpose,
   vInboundForApp,
   vProviderName,
+  vUnsubscribeForApp,
 } from "../../src/client/index.js";
 import { components, internal } from "./_generated/api";
 import {
@@ -39,10 +40,17 @@ import {
 import { mail } from "./email";
 
 // Not in the README. This app's schema (the live-test app's) does not have the
-// `mailbox` table, so the builders here are typed with it locally, as an app's
-// own `./_generated/server` types them once the table is in its schema.
+// `mailbox` or `notificationPreferences` tables, so the builders here are typed
+// with them locally, as an app's own `./_generated/server` types them once the
+// tables are in its schema.
 type DataModel = DataModelFromSchemaDefinition<
-  SchemaDefinition<{ mailbox: typeof mailbox }, true>
+  SchemaDefinition<
+    {
+      mailbox: typeof mailbox;
+      notificationPreferences: typeof notificationPreferences;
+    },
+    true
+  >
 >;
 const query = queryGeneric as QueryBuilder<DataModel, "public">;
 const mutation = mutationGeneric as MutationBuilder<DataModel, "public">;
@@ -457,6 +465,58 @@ export const resubscribe = internalMutation({
       address,
       category: "newsletter",
       unsubscribed: false,
+    });
+  },
+});
+
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `notificationPreferences`. */
+export const notificationPreferences = defineTable({
+  address: v.string(), // lower-case, as the component stores it
+  newsletter: v.boolean(),
+}).index("by_address", ["address"]);
+
+/** Set as `onUnsubscribe`: a one-click opt-out switches the preference off. */
+export const onUnsubscribe = internalMutation({
+  args: vUnsubscribeForApp, // { tenant?, address, category, at }
+  handler: async (ctx, { address, category }): Promise<null> => {
+    if (category !== "newsletter") return null;
+    const row = await ctx.db
+      .query("notificationPreferences")
+      .withIndex("by_address", (q) => q.eq("address", address))
+      .unique();
+    if (row) await ctx.db.patch(row._id, { newsletter: false });
+    else
+      await ctx.db.insert("notificationPreferences", {
+        address,
+        newsletter: false,
+      });
+    return null;
+  },
+});
+
+/** Your settings page turns the preference on or off, and the component with it. */
+export const setNewsletter = mutation({
+  args: { on: v.boolean() },
+  handler: async (ctx, { on }): Promise<void> => {
+    // The address comes from the caller's identity, never from an argument.
+    const user = await ctx.auth.getUserIdentity();
+    if (!user?.email) throw new Error("not signed in");
+    const address = user.email.trim().toLowerCase();
+    const row = await ctx.db
+      .query("notificationPreferences")
+      .withIndex("by_address", (q) => q.eq("address", address))
+      .unique();
+    if (row) await ctx.db.patch(row._id, { newsletter: on });
+    else
+      await ctx.db.insert("notificationPreferences", {
+        address,
+        newsletter: on,
+      });
+    // Not an echo: `set` never calls `onUnsubscribe`.
+    await mail.unsubscribes.set(ctx, {
+      address,
+      category: "newsletter",
+      unsubscribed: !on,
     });
   },
 });

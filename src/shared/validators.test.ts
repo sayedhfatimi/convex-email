@@ -23,6 +23,7 @@ import type {
   SesCredentials,
   Stream,
   UnsubscribeCredentials,
+  UnsubscribeForApp,
   VerifyResult,
   WebhookRequest,
 } from "./types.js";
@@ -47,6 +48,7 @@ import {
   vSesCredentials,
   type vStream,
   type vUnsubscribeCredentials,
+  type vUnsubscribeForApp,
   type vVerdict,
   vVerifyResult,
   vWebhookRequest,
@@ -72,6 +74,7 @@ type _TypeChecks = [
   Expect<Equal<Infer<typeof vNormalizedEvent>, NormalizedEvent>>,
   Expect<Equal<Infer<typeof vEventForApp>, EventForApp>>,
   Expect<Equal<Infer<typeof vInboundForApp>, InboundForApp>>,
+  Expect<Equal<Infer<typeof vUnsubscribeForApp>, UnsubscribeForApp>>,
   Expect<Equal<Infer<typeof vOutboundPayload>, OutboundPayload>>,
   Expect<Equal<Infer<typeof vSendResult>, SendResult>>,
   Expect<Equal<Infer<typeof vWebhookRequest>, WebhookRequest>>,
