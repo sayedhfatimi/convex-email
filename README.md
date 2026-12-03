@@ -7,6 +7,8 @@
 
 <p align="center"><strong>Email for Convex, both ways.</strong></p>
 
+<p align="center"><a href="https://www.convex.dev/components/sayedhfatimi/convex-email"><img alt="Convex Component" src="https://www.convex.dev/components/badge/sayedhfatimi/convex-email"></a></p>
+
 # @sayedhfatimi/convex-email
 
 Send **and receive** email in [Convex](https://convex.dev), on Resend or Amazon SES, so you can build inboxes, support desks and reply-by-email into your app. One client class, `Email`, stores every message and delivery event and keeps suppressions, unsubscribes and threads in one place, so you can move from one provider to the other without losing any of it.
