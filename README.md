@@ -1,3 +1,12 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sayedhfatimi/convex-email/main/docs/brand/convex-email.on-dark.svg">
+    <img alt="convex-email, a Valeon project" src="https://raw.githubusercontent.com/sayedhfatimi/convex-email/main/docs/brand/convex-email.svg" width="440">
+  </picture>
+</p>
+
+<p align="center"><strong>Email for Convex, both ways.</strong></p>
+
 # @sayedhfatimi/convex-email
 
 Send **and receive** email in [Convex](https://convex.dev), on Resend or Amazon SES, so you can build inboxes, support desks and reply-by-email into your app. One client class, `Email`, stores every message and delivery event and keeps suppressions, unsubscribes and threads in one place, so you can move from one provider to the other without losing any of it.
