@@ -224,6 +224,7 @@ The table, and the `onInbound` mutation that fills it (set it as `onInbound` in 
 ```ts
 /** Your table: add it to `defineSchema` in `convex/schema.ts` as `mailbox`. */
 export const mailbox = defineTable({
+  tenant: v.optional(v.string()),
   threadId: v.string(),
   messageId: v.string(), // the component's message id
   direction: v.union(v.literal("inbound"), v.literal("outbound")),
@@ -232,7 +233,7 @@ export const mailbox = defineTable({
   text: v.optional(v.string()), // absent when the body came by reference
   attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
   at: v.number(),
-}).index("by_thread", ["threadId", "at"]);
+}).index("by_thread", ["tenant", "threadId", "at"]);
 
 /** Set as `onInbound`: file each message under its thread. */
 export const fileInbound = internalMutation({
@@ -243,6 +244,7 @@ export const fileInbound = internalMutation({
       return { handled: false, note: "DMARC failed" };
     }
     await ctx.db.insert("mailbox", {
+      tenant: m.tenant,
       threadId: m.threadId,
       messageId: m.messageId,
       direction: "inbound",
@@ -263,14 +265,28 @@ Returning `{ handled: true }` marks the message handled. Returning `handled: fal
 List a thread, and read what a row does not hold:
 
 ```ts
+/** Your app's rule for who may read and answer mail: here, anyone signed in. */
+async function requireAgent(ctx: { auth: Auth }): Promise<UserIdentity> {
+  const agent = await ctx.auth.getUserIdentity();
+  if (!agent) throw new Error("not signed in");
+  return agent;
+}
+
+/** Your app's rule for tenants: here, a `tenant` claim on the identity. */
+function requireTenant(agent: UserIdentity, tenant: string | undefined): void {
+  if (agent.tenant !== tenant) throw new Error("not your tenant");
+}
+
 /** One conversation, oldest first. */
 export const thread = query({
-  args: { threadId: v.string() },
-  handler: async (ctx, { threadId }) => {
-    // Check here that the caller may read this thread.
+  args: { tenant: v.optional(v.string()), threadId: v.string() },
+  handler: async (ctx, { tenant, threadId }) => {
+    requireTenant(await requireAgent(ctx), tenant);
     return await ctx.db
       .query("mailbox")
-      .withIndex("by_thread", (q) => q.eq("threadId", threadId))
+      .withIndex("by_thread", (q) =>
+        q.eq("tenant", tenant).eq("threadId", threadId),
+      )
       .take(200);
   },
 });
@@ -281,15 +297,28 @@ export const messageBody = action({
   handler: async (
     ctx,
     { messageId },
-  ): Promise<{ text?: string; html?: string }> =>
-    await mail.inboundBody(ctx, messageId),
+  ): Promise<{ text?: string; html?: string }> => {
+    const agent = await requireAgent(ctx);
+    const message = await mail.get(ctx, messageId);
+    if (!message) throw new Error("no such message");
+    requireTenant(agent, message.tenant);
+    return await mail.inboundBody(ctx, messageId);
+  },
 });
 
 /** A short-lived download URL for one attachment. */
 export const attachmentLink = query({
-  args: { attachmentId: v.string() },
-  handler: async (ctx, { attachmentId }): Promise<string | null> =>
-    await mail.attachmentUrl(ctx, attachmentId),
+  args: { messageId: v.string(), attachmentId: v.string() },
+  handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
+    const agent = await requireAgent(ctx);
+    const message = await mail.get(ctx, messageId);
+    if (!message) throw new Error("no such message");
+    requireTenant(agent, message.tenant);
+    if (!message.attachments.some((a) => a.id === attachmentId)) {
+      throw new Error("not an attachment of this message");
+    }
+    return await mail.attachmentUrl(ctx, attachmentId);
+  },
 });
 ```
 
@@ -302,8 +331,10 @@ Reply in the thread:
 export const replyInThread = mutation({
   args: { messageId: v.string(), text: v.string() },
   handler: async (ctx, { messageId, text }): Promise<string> => {
+    const agent = await requireAgent(ctx);
     const original = await mail.get(ctx, messageId);
     if (!original) throw new Error("no such message");
+    requireTenant(agent, original.tenant);
     const subject = /^re:/i.test(original.subject)
       ? original.subject
       : `Re: ${original.subject}`;
@@ -317,6 +348,7 @@ export const replyInThread = mutation({
       tenant: original.tenant,
     });
     await ctx.db.insert("mailbox", {
+      tenant: original.tenant,
       threadId: original.threadId,
       messageId: id,
       direction: "outbound",
@@ -335,8 +367,8 @@ When the customer answers your reply, the answer arrives with the same `threadId
 
 What your app owns:
 
-- **Auth.** `get`, `inboundBody`, `attachmentUrl` and `status` take bare ids, and the component has no notion of users. Check that the caller may see a thread or message in your own tables before you call them or return rows.
-- **Tenants.** The component threads within a tenant, but a thread id is a Message-ID, so two tenants can hold the same one. In a multi-tenant app, store `m.tenant` on the row, put it first in the index, and check that the caller belongs to it.
+- **Auth.** `get`, `inboundBody`, `attachmentUrl` and `status` take bare ids, and the component has no notion of users. `requireAgent` and `requireTenant` stand in for your own rules: every public function checks both before it returns a row, a body or a link, or sends.
+- **Tenants.** The component threads within a tenant, but a thread id is a Message-ID, so two tenants can hold the same one: the table's index starts with the tenant, and `requireTenant` checks that the caller belongs to it. A single-tenant app has no tenant, and the check passes when the identity has no `tenant` claim either.
 - **Retention.** `cleanup` deletes stored bodies and attachment files past its cut-off, and with `purge: true` the messages too (see [Housekeeping](#housekeeping)); keep in your table what you need for longer.
 - **Trust.** Threading follows the `In-Reply-To` and `References` headers the sender wrote, so anyone who quotes a Message-ID joins its thread. Check `verdicts`, and `parent.senderWasRecipient` for a reply to your own mail, before you act on who a message claims to be from.
 

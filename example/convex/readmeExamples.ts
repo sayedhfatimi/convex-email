@@ -4,6 +4,7 @@
  * called by the example app itself.
  */
 import {
+  type Auth,
   cronJobs,
   type DataModelFromSchemaDefinition,
   defineTable,
@@ -14,6 +15,7 @@ import {
   type QueryBuilder,
   queryGeneric,
   type SchemaDefinition,
+  type UserIdentity,
 } from "convex/server";
 import { v } from "convex/values";
 import {
@@ -53,6 +55,7 @@ const internalMutation = internalMutationGeneric as MutationBuilder<
 
 /** Your table: add it to `defineSchema` in `convex/schema.ts` as `mailbox`. */
 export const mailbox = defineTable({
+  tenant: v.optional(v.string()),
   threadId: v.string(),
   messageId: v.string(), // the component's message id
   direction: v.union(v.literal("inbound"), v.literal("outbound")),
@@ -61,7 +64,7 @@ export const mailbox = defineTable({
   text: v.optional(v.string()), // absent when the body came by reference
   attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
   at: v.number(),
-}).index("by_thread", ["threadId", "at"]);
+}).index("by_thread", ["tenant", "threadId", "at"]);
 
 /** Set as `onInbound`: file each message under its thread. */
 export const fileInbound = internalMutation({
@@ -72,6 +75,7 @@ export const fileInbound = internalMutation({
       return { handled: false, note: "DMARC failed" };
     }
     await ctx.db.insert("mailbox", {
+      tenant: m.tenant,
       threadId: m.threadId,
       messageId: m.messageId,
       direction: "inbound",
@@ -86,14 +90,28 @@ export const fileInbound = internalMutation({
   },
 });
 
+/** Your app's rule for who may read and answer mail: here, anyone signed in. */
+async function requireAgent(ctx: { auth: Auth }): Promise<UserIdentity> {
+  const agent = await ctx.auth.getUserIdentity();
+  if (!agent) throw new Error("not signed in");
+  return agent;
+}
+
+/** Your app's rule for tenants: here, a `tenant` claim on the identity. */
+function requireTenant(agent: UserIdentity, tenant: string | undefined): void {
+  if (agent.tenant !== tenant) throw new Error("not your tenant");
+}
+
 /** One conversation, oldest first. */
 export const thread = query({
-  args: { threadId: v.string() },
-  handler: async (ctx, { threadId }) => {
-    // Check here that the caller may read this thread.
+  args: { tenant: v.optional(v.string()), threadId: v.string() },
+  handler: async (ctx, { tenant, threadId }) => {
+    requireTenant(await requireAgent(ctx), tenant);
     return await ctx.db
       .query("mailbox")
-      .withIndex("by_thread", (q) => q.eq("threadId", threadId))
+      .withIndex("by_thread", (q) =>
+        q.eq("tenant", tenant).eq("threadId", threadId),
+      )
       .take(200);
   },
 });
@@ -104,23 +122,38 @@ export const messageBody = action({
   handler: async (
     ctx,
     { messageId },
-  ): Promise<{ text?: string; html?: string }> =>
-    await mail.inboundBody(ctx, messageId),
+  ): Promise<{ text?: string; html?: string }> => {
+    const agent = await requireAgent(ctx);
+    const message = await mail.get(ctx, messageId);
+    if (!message) throw new Error("no such message");
+    requireTenant(agent, message.tenant);
+    return await mail.inboundBody(ctx, messageId);
+  },
 });
 
 /** A short-lived download URL for one attachment. */
 export const attachmentLink = query({
-  args: { attachmentId: v.string() },
-  handler: async (ctx, { attachmentId }): Promise<string | null> =>
-    await mail.attachmentUrl(ctx, attachmentId),
+  args: { messageId: v.string(), attachmentId: v.string() },
+  handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
+    const agent = await requireAgent(ctx);
+    const message = await mail.get(ctx, messageId);
+    if (!message) throw new Error("no such message");
+    requireTenant(agent, message.tenant);
+    if (!message.attachments.some((a) => a.id === attachmentId)) {
+      throw new Error("not an attachment of this message");
+    }
+    return await mail.attachmentUrl(ctx, attachmentId);
+  },
 });
 
 /** Answer a message in its thread. */
 export const replyInThread = mutation({
   args: { messageId: v.string(), text: v.string() },
   handler: async (ctx, { messageId, text }): Promise<string> => {
+    const agent = await requireAgent(ctx);
     const original = await mail.get(ctx, messageId);
     if (!original) throw new Error("no such message");
+    requireTenant(agent, original.tenant);
     const subject = /^re:/i.test(original.subject)
       ? original.subject
       : `Re: ${original.subject}`;
@@ -134,6 +167,7 @@ export const replyInThread = mutation({
       tenant: original.tenant,
     });
     await ctx.db.insert("mailbox", {
+      tenant: original.tenant,
       threadId: original.threadId,
       messageId: id,
       direction: "outbound",
