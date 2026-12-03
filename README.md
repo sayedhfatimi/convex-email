@@ -1,13 +1,31 @@
 # @sayedhfatimi/convex-email
 
-A provider-neutral email component for [Convex](https://convex.dev). One client class, `Email`, sends and receives mail through Resend or Amazon SES, stores every message and delivery event, and keeps suppressions, unsubscribes and threads in one place, so you can move from one provider to the other without losing any of it.
+Send **and receive** email in [Convex](https://convex.dev), on Resend or Amazon SES, so you can build inboxes, support desks and reply-by-email into your app. One client class, `Email`, stores every message and delivery event and keeps suppressions, unsubscribes and threads in one place, so you can move from one provider to the other without losing any of it.
 
-- Sending is queued: `mail.send` returns a message id at once and delivery runs in the background with retries.
-- Credentials never enter the component. Your app supplies them from a callback, per use.
-- Test mode is on by default: only addresses you allowlist are really sent to.
-- Delivery events (sent, delivered, bounced, complained, ...) update the message and, for hard bounces and complaints, suppress the address.
-- Inbound mail (Resend receiving, SES receipt rules, or raw MIME you hold) is parsed, cleaned, threaded and handed to your `onInbound` function.
-- Optional tenants: one deployment can serve several customers, each with their own provider account.
+Live demo: [convex-email.dev](https://convex-email.dev) (coming soon).
+
+## Why convex-email
+
+Receiving, from Resend receiving, an SES receipt rule, or raw MIME you already hold:
+
+- **Parsed and cleaned.** The MIME is parsed, the HTML cleaned with an allow-list (remote images kept but flagged), and bodies and attachments stored in file storage.
+- **Verdicts.** SPF, DKIM and DMARC from the provider, from verdicts you pass with raw MIME, or from an `Authentication-Results` header you trust.
+- **Threading.** A reply joins the thread of the message it answers. When it answers one of yours, `parent` names that message, its tags, and whether the sender was one of its recipients.
+- **De-duplication.** A provider that delivers the same notification twice gets one stored message.
+- **An `onInbound` hook.** Your mutation gets each message, normalized, and returns `{ handled }`. Unhandled and failed mail stays listable and can be retried.
+- **Text for HTML-only mail.** When the sender sent only HTML, `text` is derived from it and flagged `textFromHtml`.
+
+Sending:
+
+- **An outbox.** `mail.send` returns a message id at once; delivery runs in the background, with retries, on separate transactional and bulk queues.
+- **Suppression.** Hard bounces and complaints suppress the address for later sends.
+- **One-click unsubscribe.** RFC 8058 `List-Unsubscribe` headers with signed links, per category.
+- **Events.** Sent, delivered, bounced, complained and the rest update the message, with an optional `onEvent` hook.
+- **Tenants.** One deployment can serve several customers, each with their own provider account.
+- **Test mode**, on by default: only addresses you allowlist are really sent to.
+- **Resend to SES cutover** (and back) by flipping `sendVia`, keeping suppressions, unsubscribes and threads.
+
+Credentials never enter the component: your app supplies them from a callback, per use.
 
 Status: released (0.1.x) and tested live against Resend and Amazon SES. What was confirmed, and what is still open, is under [Verified live, and what is not yet](#verified-live-and-what-is-not-yet).
 
@@ -196,6 +214,131 @@ export const filteredResendWebhook = httpAction(async (ctx, request) => {
   return await mail.handleWebhook(ctx, request, "resend");
 });
 ```
+
+## Build a mailbox
+
+With the set-up above, an inbox, a support desk or reply-by-email is a table of your own plus a few functions. Your `onInbound` mutation files each message under its `threadId`; your queries list a thread; replies go out with `inReplyTo`, which puts them in the same thread.
+
+The table, and the `onInbound` mutation that fills it (set it as `onInbound` in the `Email` options):
+
+```ts
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `mailbox`. */
+export const mailbox = defineTable({
+  threadId: v.string(),
+  messageId: v.string(), // the component's message id
+  direction: v.union(v.literal("inbound"), v.literal("outbound")),
+  from: v.string(),
+  subject: v.string(),
+  text: v.optional(v.string()), // absent when the body came by reference
+  attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
+  at: v.number(),
+}).index("by_thread", ["threadId", "at"]);
+
+/** Set as `onInbound`: file each message under its thread. */
+export const fileInbound = internalMutation({
+  args: vInboundForApp,
+  handler: async (ctx, m): Promise<{ handled: boolean; note?: string }> => {
+    if (m.verdicts.dmarc === "fail") {
+      // Not handled: it stays in `listUnhandled` for a person to look at.
+      return { handled: false, note: "DMARC failed" };
+    }
+    await ctx.db.insert("mailbox", {
+      threadId: m.threadId,
+      messageId: m.messageId,
+      direction: "inbound",
+      from: m.from.address,
+      subject: m.subject,
+      // HTML-only mail gets `text` derived from its HTML (`textFromHtml`).
+      text: m.text,
+      attachments: m.attachments.map(({ id, filename }) => ({ id, filename })),
+      at: Date.now(),
+    });
+    return { handled: true };
+  },
+});
+```
+
+Returning `{ handled: true }` marks the message handled. Returning `handled: false`, or throwing, keeps it `unhandled`: `mail.listUnhandled` lists it, with the `note` you returned, and `mail.retryInbound` calls `onInbound` again (see [Inbound mail](#inbound-mail)). Only the `onInbound` result sets this flag; keep your own open or answered state in your table.
+
+List a thread, and read what a row does not hold:
+
+```ts
+/** One conversation, oldest first. */
+export const thread = query({
+  args: { threadId: v.string() },
+  handler: async (ctx, { threadId }) => {
+    // Check here that the caller may read this thread.
+    return await ctx.db
+      .query("mailbox")
+      .withIndex("by_thread", (q) => q.eq("threadId", threadId))
+      .take(200);
+  },
+});
+
+/** The full body: text and cleaned HTML, read from storage. */
+export const messageBody = action({
+  args: { messageId: v.string() },
+  handler: async (
+    ctx,
+    { messageId },
+  ): Promise<{ text?: string; html?: string }> =>
+    await mail.inboundBody(ctx, messageId),
+});
+
+/** A short-lived download URL for one attachment. */
+export const attachmentLink = query({
+  args: { attachmentId: v.string() },
+  handler: async (ctx, { attachmentId }): Promise<string | null> =>
+    await mail.attachmentUrl(ctx, attachmentId),
+});
+```
+
+The row keeps `text` for the thread view. `messageBody` reads the text and cleaned HTML from storage, which is also the only way to get them when together they are over 256 KiB: `onInbound` then gets `bodyByReference: true` and no `text` or `html`. Show the HTML with remote images blocked by default (`hasRemoteImages` tells you there are some), and open stored bodies and attachment URLs away from your app's own origin (see [Inbound mail](#inbound-mail)).
+
+Reply in the thread:
+
+```ts
+/** Answer a message in its thread. */
+export const replyInThread = mutation({
+  args: { messageId: v.string(), text: v.string() },
+  handler: async (ctx, { messageId, text }): Promise<string> => {
+    const original = await mail.get(ctx, messageId);
+    if (!original) throw new Error("no such message");
+    const subject = /^re:/i.test(original.subject)
+      ? original.subject
+      : `Re: ${original.subject}`;
+    const id = await mail.send(ctx, {
+      from: "Support <support@example.com>",
+      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      subject,
+      text,
+      // Sets In-Reply-To and References, and joins the original's thread.
+      inReplyTo: messageId,
+      tenant: original.tenant,
+    });
+    await ctx.db.insert("mailbox", {
+      threadId: original.threadId,
+      messageId: id,
+      direction: "outbound",
+      from: "support@example.com",
+      subject,
+      text,
+      attachments: [],
+      at: Date.now(),
+    });
+    return id;
+  },
+});
+```
+
+When the customer answers your reply, the answer arrives with the same `threadId` and a `parent` naming your message, so it lands in the same conversation.
+
+What your app owns:
+
+- **Auth.** `get`, `inboundBody`, `attachmentUrl` and `status` take bare ids, and the component has no notion of users. Check that the caller may see a thread or message in your own tables before you call them or return rows.
+- **Tenants.** The component threads within a tenant, but a thread id is a Message-ID, so two tenants can hold the same one. In a multi-tenant app, store `m.tenant` on the row, put it first in the index, and check that the caller belongs to it.
+- **Retention.** `cleanup` deletes stored bodies and attachment files past its cut-off, and with `purge: true` the messages too (see [Housekeeping](#housekeeping)); keep in your table what you need for longer.
+- **Trust.** Threading follows the `In-Reply-To` and `References` headers the sender wrote, so anyone who quotes a Message-ID joins its thread. Check `verdicts`, and `parent.senderWasRecipient` for a reply to your own mail, before you act on who a message claims to be from.
 
 ## Sending
 

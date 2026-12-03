@@ -3,7 +3,18 @@
  * are type-checked against the real API by `bun run check`. Nothing here is
  * called by the example app itself.
  */
-import { cronJobs, paginationOptsValidator } from "convex/server";
+import {
+  cronJobs,
+  type DataModelFromSchemaDefinition,
+  defineTable,
+  internalMutationGeneric,
+  type MutationBuilder,
+  mutationGeneric,
+  paginationOptsValidator,
+  type QueryBuilder,
+  queryGeneric,
+  type SchemaDefinition,
+} from "convex/server";
 import { v } from "convex/values";
 import {
   type CredentialPurpose,
@@ -21,12 +32,120 @@ import {
   action,
   httpAction,
   internalAction,
-  internalMutation,
   internalQuery,
-  mutation,
-  query,
 } from "./_generated/server";
 import { mail } from "./email";
+
+// Not in the README. This app's generated data model predates its schema, so
+// the builders are typed here with the `mailbox` table below, as an app's own
+// `./_generated/server` types them once the table is in its schema.
+type DataModel = DataModelFromSchemaDefinition<
+  SchemaDefinition<{ mailbox: typeof mailbox }, true>
+>;
+const query = queryGeneric as QueryBuilder<DataModel, "public">;
+const mutation = mutationGeneric as MutationBuilder<DataModel, "public">;
+const internalMutation = internalMutationGeneric as MutationBuilder<
+  DataModel,
+  "internal"
+>;
+
+// --- Build a mailbox ----------------------------------------------------------
+
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `mailbox`. */
+export const mailbox = defineTable({
+  threadId: v.string(),
+  messageId: v.string(), // the component's message id
+  direction: v.union(v.literal("inbound"), v.literal("outbound")),
+  from: v.string(),
+  subject: v.string(),
+  text: v.optional(v.string()), // absent when the body came by reference
+  attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
+  at: v.number(),
+}).index("by_thread", ["threadId", "at"]);
+
+/** Set as `onInbound`: file each message under its thread. */
+export const fileInbound = internalMutation({
+  args: vInboundForApp,
+  handler: async (ctx, m): Promise<{ handled: boolean; note?: string }> => {
+    if (m.verdicts.dmarc === "fail") {
+      // Not handled: it stays in `listUnhandled` for a person to look at.
+      return { handled: false, note: "DMARC failed" };
+    }
+    await ctx.db.insert("mailbox", {
+      threadId: m.threadId,
+      messageId: m.messageId,
+      direction: "inbound",
+      from: m.from.address,
+      subject: m.subject,
+      // HTML-only mail gets `text` derived from its HTML (`textFromHtml`).
+      text: m.text,
+      attachments: m.attachments.map(({ id, filename }) => ({ id, filename })),
+      at: Date.now(),
+    });
+    return { handled: true };
+  },
+});
+
+/** One conversation, oldest first. */
+export const thread = query({
+  args: { threadId: v.string() },
+  handler: async (ctx, { threadId }) => {
+    // Check here that the caller may read this thread.
+    return await ctx.db
+      .query("mailbox")
+      .withIndex("by_thread", (q) => q.eq("threadId", threadId))
+      .take(200);
+  },
+});
+
+/** The full body: text and cleaned HTML, read from storage. */
+export const messageBody = action({
+  args: { messageId: v.string() },
+  handler: async (
+    ctx,
+    { messageId },
+  ): Promise<{ text?: string; html?: string }> =>
+    await mail.inboundBody(ctx, messageId),
+});
+
+/** A short-lived download URL for one attachment. */
+export const attachmentLink = query({
+  args: { attachmentId: v.string() },
+  handler: async (ctx, { attachmentId }): Promise<string | null> =>
+    await mail.attachmentUrl(ctx, attachmentId),
+});
+
+/** Answer a message in its thread. */
+export const replyInThread = mutation({
+  args: { messageId: v.string(), text: v.string() },
+  handler: async (ctx, { messageId, text }): Promise<string> => {
+    const original = await mail.get(ctx, messageId);
+    if (!original) throw new Error("no such message");
+    const subject = /^re:/i.test(original.subject)
+      ? original.subject
+      : `Re: ${original.subject}`;
+    const id = await mail.send(ctx, {
+      from: "Support <support@example.com>",
+      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      subject,
+      text,
+      // Sets In-Reply-To and References, and joins the original's thread.
+      inReplyTo: messageId,
+      tenant: original.tenant,
+    });
+    await ctx.db.insert("mailbox", {
+      threadId: original.threadId,
+      messageId: id,
+      direction: "outbound",
+      from: "support@example.com",
+      subject,
+      text,
+      attachments: [],
+      at: Date.now(),
+    });
+    return id;
+  },
+});
 
 // --- Credentials for one tenant per call ---------------------------------
 
