@@ -17,6 +17,7 @@ import type { RuntimeConfig, SendResult } from "../shared/types.js";
 import { verifyUnsubToken } from "../shared/unsubToken.js";
 import { register } from "../test.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
+import { RECORD_FAILED } from "./deliver.js";
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
 
@@ -512,6 +513,101 @@ describe("hardening", () => {
       );
     });
     expect((await get(r.messageId)).status).toBe("sent");
+  });
+
+  test("a late successful record upgrades a failed message that has no provider id", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "x" },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).status).toBe("failed");
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { deliveryAmbiguous: true }),
+    );
+    await t.run(async (ctx) => {
+      await ctx.runMutation(
+        (email as unknown as { deliver: { record: never } }).deliver.record,
+        {
+          messageId: r.messageId,
+          result: { ok: true, providerId: "p-late" },
+        } as never,
+      );
+    });
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(m.providerId).toBe("p-late");
+    expect(m.error).toBeUndefined();
+    expect(m.deliveryAmbiguous).toBeUndefined();
+  });
+
+  test("a late record never touches a failed message that has a provider id", async () => {
+    const { t, email, send, get, drain } = await setup();
+    const r = await send();
+    await drain();
+    const sent = await get(r.messageId);
+    expect(sent.status).toBe("sent");
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { status: "failed" }),
+    );
+    await t.run(async (ctx) => {
+      await ctx.runMutation(
+        (email as unknown as { deliver: { record: never } }).deliver.record,
+        {
+          messageId: r.messageId,
+          result: { ok: true, providerId: "p2" },
+        } as never,
+      );
+    });
+    const m = await get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.providerId).toBe(sent.providerId);
+  });
+
+  test("finish records a success the run could not record", async () => {
+    const { t, email, send, get } = await setup();
+    const r = await send();
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { status: "sending" }),
+    );
+    await t.run(async (ctx) => {
+      await ctx.runMutation(
+        (email as unknown as { deliver: { finish: never } }).deliver.finish,
+        {
+          workId: "w",
+          context: { messageId: r.messageId },
+          result: { kind: "success", returnValue: { providerId: "p-late" } },
+        } as never,
+      );
+    });
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(m.providerId).toBe("p-late");
+  });
+
+  test("a run that ends with no recordable result leaves the message failed and ambiguous, never sending", async () => {
+    // A number, so every `record` call fails argument validation.
+    const { t, email, fake, send, get, drain } = await setup([
+      { ok: true, providerId: 42 as unknown as string },
+    ]);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const r = await send();
+      await drain();
+      const m = await get(r.messageId);
+      expect(m.status).toBe("failed");
+      expect(m.deliveryAmbiguous).toBe(true);
+      expect(m.error).toBe(RECORD_FAILED);
+      expect(fake.sent).toHaveLength(1);
+      const args = logged.mock.calls.flat();
+      expect(JSON.stringify(args)).toContain(r.messageId);
+      expect(JSON.stringify(args)).not.toContain("re_secret_key");
+      await expect(
+        t.mutation(email.send.retry, { messageId: r.messageId as never }),
+      ).rejects.toThrow(/may already have been delivered/);
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   test("missing delivery config is recorded as failed", async () => {

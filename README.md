@@ -297,7 +297,7 @@ export const retryFailedSend = mutation({
 });
 ```
 
-Delivery is at-least-once in one narrow window: if the process dies between the provider accepting a message and the component recording it, the retry sends again. Resend drops the duplicate through the `Idempotency-Key` header (the component message id); SES has no idempotency key, so on SES that window can produce a duplicate.
+Delivery is at-least-once in one narrow window: if the process dies between the provider accepting a message and the component recording it, the retry sends again. Resend drops the duplicate through the `Idempotency-Key` header (the component message id); SES has no idempotency key, so on SES that window can produce a duplicate. If recording the provider's acceptance keeps failing, the message ends `failed` and `deliveryAmbiguous` (error text: "the provider may have accepted this message, but its result could not be recorded"), never stuck in `sending`; a later successful record still upgrades it to `sent`.
 
 ## Credentials and the security model
 

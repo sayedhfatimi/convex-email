@@ -116,6 +116,39 @@ export const markAmbiguous = internalMutation({
   },
 });
 
+/** Stored when the provider accepted a message but its result could not be recorded. */
+export const RECORD_FAILED =
+  "the provider may have accepted this message, but its result could not be recorded";
+
+type Accepted = { providerId: string; rfcMessageId?: string };
+
+/**
+ * The one place a provider's acceptance is recorded. Acts on a message still
+ * in flight (`queued`, `sending`) and on a `failed` one the provider never
+ * acknowledged (no `providerId`): an acceptance that arrives late wins over
+ * the failure recorded meanwhile. Returns whether it acted.
+ */
+async function recordSent(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
+  result: Accepted,
+): Promise<boolean> {
+  const inFlight = message.status === "queued" || message.status === "sending";
+  const unacknowledgedFailure =
+    message.status === "failed" && message.providerId === undefined;
+  if (!inFlight && !unacknowledgedFailure) return false;
+  await ctx.db.patch(message._id, {
+    status: "sent",
+    providerId: result.providerId,
+    ...(result.rfcMessageId ? { rfcMessageId: result.rfcMessageId } : {}),
+    error: undefined,
+    // A failure that turns out to be an acceptance is no longer in doubt.
+    ...(unacknowledgedFailure ? { deliveryAmbiguous: undefined } : {}),
+    updatedAt: Date.now(),
+  });
+  return true;
+}
+
 export const record = internalMutation({
   args: {
     messageId: v.id("messages"),
@@ -131,37 +164,66 @@ export const record = internalMutation({
   handler: async (ctx, { messageId, result }) => {
     const message = await ctx.db.get(messageId);
     if (!message) return null;
+    if (result.ok) {
+      await recordSent(ctx, message, result);
+      return null;
+    }
     if (message.status !== "sending" && message.status !== "queued") {
       return null;
     }
-    const at = Date.now();
-    if (result.ok) {
-      await ctx.db.patch(messageId, {
-        status: "sent",
-        providerId: result.providerId,
-        ...(result.rfcMessageId ? { rfcMessageId: result.rfcMessageId } : {}),
-        updatedAt: at,
-      });
-    } else {
-      await ctx.db.patch(messageId, {
-        status: "failed",
-        error: capError(result.error),
-        updatedAt: at,
-      });
-    }
+    await ctx.db.patch(messageId, {
+      status: "failed",
+      error: capError(result.error),
+      updatedAt: Date.now(),
+    });
     return null;
   },
 });
 
 /**
  * Terminal outcome of the job. A normal run settles the message itself
- * (`record`); this catches the runs that ended by throwing, i.e. a retryable
- * failure out of attempts, a credentials failure or a crash.
+ * (`record`). On success `run` returns the provider's result whenever the
+ * provider accepted, so an acceptance `run` could not record is recorded
+ * here; `null` means `run` settled the message itself (or found nothing to
+ * do), and it is left alone. A failure catches the runs that ended by
+ * throwing, i.e. a retryable failure out of attempts, a credentials failure
+ * or a crash.
  */
 export const finish = internalMutation({
   args: vOnCompleteArgs(v.object({ messageId: v.id("messages") })),
   handler: async (ctx, { context, result }) => {
-    if (result.kind === "success") return null;
+    if (result.kind === "success") {
+      const accepted: unknown = result.returnValue;
+      if (typeof accepted !== "object" || accepted === null) return null;
+      const message = await ctx.db.get(context.messageId);
+      if (!message) return null;
+      const { providerId, rfcMessageId } = accepted as {
+        providerId?: unknown;
+        rfcMessageId?: unknown;
+      };
+      if (typeof providerId === "string") {
+        await recordSent(ctx, message, {
+          providerId,
+          ...(typeof rfcMessageId === "string" ? { rfcMessageId } : {}),
+        });
+        return null;
+      }
+      // The provider accepted, but there is nothing valid to record: never
+      // leave the message `sending`, and never let a plain retry resend it.
+      if (message.status !== "sending" && message.status !== "queued") {
+        return null;
+      }
+      console.error(
+        `[convex-email] message ${context.messageId}: the provider accepted it but its result could not be recorded`,
+      );
+      await ctx.db.patch(context.messageId, {
+        status: "failed",
+        deliveryAmbiguous: true,
+        error: RECORD_FAILED,
+        updatedAt: Date.now(),
+      });
+      return null;
+    }
     const message = await ctx.db.get(context.messageId);
     if (!message) return null;
     if (message.status !== "sending" && message.status !== "queued") {
@@ -241,7 +303,7 @@ async function readText(ctx: ActionCtx, id: Id<"_storage"> | undefined) {
 
 export const run = internalAction({
   args: { messageId: v.id("messages") },
-  handler: async (ctx, { messageId }): Promise<null> => {
+  handler: async (ctx, { messageId }): Promise<Accepted | null> => {
     const loaded: Loaded | null = await ctx.runQuery(internal.deliver.load, {
       messageId,
     });
@@ -354,27 +416,29 @@ export const run = internalAction({
     // The provider has the message. From here nothing may throw, or Workpool
     // would rerun the action and send it again. A crash between the provider
     // call and `record` remains at-least-once (adapters add idempotency keys).
+    // The result goes back to Workpool too: `finish` records it if `record`
+    // could not, or marks the message failed and ambiguous.
+    const accepted = (): Accepted => ({
+      providerId: result.providerId,
+      rfcMessageId: result.rfcMessageId,
+    });
     const recordArgs = () => ({
       messageId,
-      result: {
-        ok: true as const,
-        providerId: result.providerId,
-        rfcMessageId: result.rfcMessageId,
-      },
+      result: { ok: true as const, ...accepted() },
     });
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await ctx.runMutation(internal.deliver.record, recordArgs());
-        return null;
+        return accepted();
       } catch {
         // try again
       }
     }
-    try {
-      await ctx.scheduler.runAfter(0, internal.deliver.record, recordArgs());
-    } catch {
-      // Nothing more to do without risking a resend.
-    }
-    return null;
+    const { providerId } = accepted();
+    console.error(
+      "[convex-email] recording a provider acceptance failed; finish will settle it",
+      { messageId, providerId },
+    );
+    return accepted();
   },
 });
