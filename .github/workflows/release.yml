@@ -6,7 +6,9 @@ on:
 
 permissions:
   contents: read
-  id-token: write # npm provenance
+  # npm trusted publishing (OIDC): no npm token is stored anywhere. npm also
+  # attaches provenance automatically for a public repo and package.
+  id-token: write
 
 jobs:
   publish:
@@ -18,11 +20,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      # npm is used only to publish; it is what signs the provenance statement.
+      # npm is used only to publish. Trusted publishing needs npm >= 11.5.1 and
+      # `npm stage publish` needs npm 12.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+      - run: npm install --global npm@12
       - name: Tag matches package.json
         run: |
           version="$(bun -e 'console.log(require("./package.json").version)')"
@@ -42,11 +46,23 @@ jobs:
       # files are committed (see ci.yml).
       - run: bun run check
       - run: bun run build
-      - name: Publish
+      # 0.1.0 was published by hand (a trusted publisher can only be added to a
+      # package that exists), so a version already on npm is skipped, not failed.
+      - name: Already on npm?
+        id: published
+        run: |
+          name="$(bun -e 'console.log(require("./package.json").name)')"
+          version="$(bun -e 'console.log(require("./package.json").version)')"
+          if npm view "${name}@${version}" version >/dev/null 2>&1; then
+            echo "${name}@${version} is already on npm; nothing to publish"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Staged: the release waits on npmjs.com until the owner approves it with
+      # 2FA (`npm stage approve`), so a CI run alone can never make it public.
+      - name: Stage for publishing
+        if: steps.published.outputs.skip != 'true'
         run: |
           case "${GITHUB_REF_NAME}" in
-            *-*) npm publish --provenance --access public --tag next ;;
-            *) npm publish --provenance --access public ;;
+            *-*) npm stage publish --access public --tag next ;;
+            *) npm stage publish --access public ;;
           esac
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
