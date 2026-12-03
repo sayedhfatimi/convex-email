@@ -6,17 +6,15 @@
 import {
   type Auth,
   type DataModelFromSchemaDefinition,
-  type DocumentByName,
   defineTable,
-  type GenericDatabaseReader,
   type GenericMutationCtx,
+  type GenericQueryCtx,
   internalMutationGeneric,
   type MutationBuilder,
   mutationGeneric,
   type QueryBuilder,
   queryGeneric,
   type SchemaDefinition,
-  type TableNamesInDataModel,
   type UserIdentity,
 } from "convex/server";
 import { type GenericId, v } from "convex/values";
@@ -28,9 +26,8 @@ import { action } from "../_generated/server";
 import { mail } from "../email";
 
 // Not in the guide. This app's generated data model does not have the tables
-// below, so the builders and `Doc` are typed here with them, as an app's own
-// `./_generated/server` and `./_generated/dataModel` type them once the
-// tables are in its schema.
+// below, so the builders are typed here with them, as an app's own
+// `./_generated/server` types them once the tables are in its schema.
 type DataModel = DataModelFromSchemaDefinition<
   SchemaDefinition<
     {
@@ -41,10 +38,6 @@ type DataModel = DataModelFromSchemaDefinition<
     },
     true
   >
->;
-type Doc<T extends TableNamesInDataModel<DataModel>> = DocumentByName<
-  DataModel,
-  T
 >;
 const query = queryGeneric as QueryBuilder<DataModel, "public">;
 const mutation = mutationGeneric as MutationBuilder<DataModel, "public">;
@@ -248,20 +241,35 @@ function requireTenant(
   return scope;
 }
 
-/** A message filed on a ticket of the agent's tenant: the way to its body. */
+/**
+ * A message the agent may read: filed on a ticket of their tenant, or held
+ * in their tenant's queue for review. Returns its attachment ids.
+ */
 async function messageOfAgent(
-  ctx: { auth: Auth; db: GenericDatabaseReader<DataModel> },
+  ctx: GenericQueryCtx<DataModel>,
   messageId: string,
-): Promise<Doc<"supportMessages">> {
+): Promise<string[]> {
   const agent = await requireAgent(ctx);
   const row = await ctx.db
     .query("supportMessages")
     .withIndex("by_message", (q) => q.eq("messageId", messageId))
     .first();
-  const ticket = row ? await ctx.db.get(row.ticketId) : null;
-  if (!row || !ticket) throw new Error("no such message");
-  requireTenant(agent, ticket.tenant);
-  return row;
+  if (row) {
+    const ticket = await ctx.db.get(row.ticketId);
+    if (!ticket) throw new Error("no such message");
+    requireTenant(agent, ticket.tenant);
+    return row.attachments.map((a) => a.id);
+  }
+  // Not filed: only a message in the tenant's held queue, the same check
+  // `review` makes. Spam keeps no body the app can read.
+  const message = await mail.get(ctx, messageId);
+  if (!message) throw new Error("no such message");
+  const scope = requireTenant(agent, message.tenant);
+  const held = await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
+  if (!held.some((r) => r.messageId === messageId)) {
+    throw new Error("no such message");
+  }
+  return message.attachments.map((a) => a.id);
 }
 
 // --- The agent's screens ------------------------------------------------------------
@@ -391,12 +399,12 @@ export const messageBody = query({
   },
 });
 
-/** A short-lived download URL for one attachment. */
+/** A download URL for one attachment, which serves it while it is stored. */
 export const attachmentLink = query({
   args: { messageId: v.string(), attachmentId: v.string() },
   handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
-    const row = await messageOfAgent(ctx, messageId);
-    if (!row.attachments.some((a) => a.id === attachmentId)) {
+    const attachments = await messageOfAgent(ctx, messageId);
+    if (!attachments.includes(attachmentId)) {
       throw new Error("not an attachment of this message");
     }
     return await mail.attachmentUrl(ctx, attachmentId);

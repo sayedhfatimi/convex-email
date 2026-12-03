@@ -131,7 +131,7 @@ export const messageBody = action({
   },
 });
 
-/** A short-lived download URL for one attachment. */
+/** A download URL for one attachment, which serves it while it is stored. */
 export const attachmentLink = query({
   args: { messageId: v.string(), attachmentId: v.string() },
   handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {

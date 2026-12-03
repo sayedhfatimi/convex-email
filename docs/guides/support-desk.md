@@ -12,7 +12,7 @@ Every code block here is copied from [`example/convex/guides/supportDesk.ts`](..
 
 You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [What your app writes](../../README.md#what-your-app-writes), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `UserIdentity`, `GenericDatabaseReader` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the four tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericMutationCtx<DataModel>` is `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `UserIdentity`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the four tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `DataModel` from `./_generated/dataModel` (where `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
 
 ## How it fits together
 
@@ -267,20 +267,35 @@ function requireTenant(
   return scope;
 }
 
-/** A message filed on a ticket of the agent's tenant: the way to its body. */
+/**
+ * A message the agent may read: filed on a ticket of their tenant, or held
+ * in their tenant's queue for review. Returns its attachment ids.
+ */
 async function messageOfAgent(
-  ctx: { auth: Auth; db: GenericDatabaseReader<DataModel> },
+  ctx: GenericQueryCtx<DataModel>,
   messageId: string,
-): Promise<Doc<"supportMessages">> {
+): Promise<string[]> {
   const agent = await requireAgent(ctx);
   const row = await ctx.db
     .query("supportMessages")
     .withIndex("by_message", (q) => q.eq("messageId", messageId))
     .first();
-  const ticket = row ? await ctx.db.get(row.ticketId) : null;
-  if (!row || !ticket) throw new Error("no such message");
-  requireTenant(agent, ticket.tenant);
-  return row;
+  if (row) {
+    const ticket = await ctx.db.get(row.ticketId);
+    if (!ticket) throw new Error("no such message");
+    requireTenant(agent, ticket.tenant);
+    return row.attachments.map((a) => a.id);
+  }
+  // Not filed: only a message in the tenant's held queue, the same check
+  // `review` makes. Spam keeps no body the app can read.
+  const message = await mail.get(ctx, messageId);
+  if (!message) throw new Error("no such message");
+  const scope = requireTenant(agent, message.tenant);
+  const held = await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
+  if (!held.some((r) => r.messageId === messageId)) {
+    throw new Error("no such message");
+  }
+  return message.attachments.map((a) => a.id);
 }
 ```
 
@@ -434,12 +449,12 @@ export const messageBody = query({
   },
 });
 
-/** A short-lived download URL for one attachment. */
+/** A download URL for one attachment, which serves it while it is stored. */
 export const attachmentLink = query({
   args: { messageId: v.string(), attachmentId: v.string() },
   handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
-    const row = await messageOfAgent(ctx, messageId);
-    if (!row.attachments.some((a) => a.id === attachmentId)) {
+    const attachments = await messageOfAgent(ctx, messageId);
+    if (!attachments.includes(attachmentId)) {
       throw new Error("not an attachment of this message");
     }
     return await mail.attachmentUrl(ctx, attachmentId);
@@ -447,11 +462,11 @@ export const attachmentLink = query({
 });
 ```
 
-Both take a component message id and authorise it through your own `supportMessages` row, its ticket and the ticket's tenant (`messageOfAgent`), never through the tenant `get` returns. So an agent reads only mail filed on a ticket of their tenant, not any message of the tenant by guessing an id.
+Both take a component message id and authorise it with `messageOfAgent`: a message filed on a ticket goes through your own `supportMessages` row, its ticket and the ticket's tenant; any other message must be in the tenant's held queue, the same check `review` makes. So an agent reads only mail on a ticket of their tenant or held for their review, not any message of the tenant by guessing an id. Spam-folder rows keep the sender and subject only, so their bodies are not readable from the app.
 
 `messageBody` returns the URLs that `get` gives for the stored text and cleaned HTML, so a query can check the ticket first. Use it for a message stored with `bodyByReference: true`, or to show the HTML. Either URL is `null` when there is no such body, or after `cleanup` removed it. To read the body with `inboundBody` instead, which needs an action, have the action run an internal query that does the same check through `messageOfAgent` before it calls `inboundBody`. The HTML is cleaned with an allow-list, but remote images are kept and flagged (`data-remote-image`): block them by default.
 
-`attachmentUrl` returns a short-lived URL from the deployment's storage origin, served with the sender's content type, and the body URLs are on the same origin. Link to them, or show the HTML in a sandboxed frame; never open them on an origin that holds your session.
+`attachmentUrl` returns a URL that serves the file while it is stored, from the deployment's storage origin with the sender's content type, and the body URLs are the same kind. Treat them as secrets: anyone with one can fetch the file until `cleanup` deletes it, so hand them only to authorised users. Link to them, or show the HTML in a sandboxed frame; never open them on an origin that holds your session.
 
 ## Reviewing held mail and spam
 
@@ -521,7 +536,7 @@ export const spam = query({
 
 The flow for one held message:
 
-1. `heldMail` lists the tenant's unhandled and failed mail. `listUnhandled` returns the oldest first, so only the oldest `QUEUE` held messages are reachable until they are cleared.
+1. `heldMail` lists the tenant's unhandled and failed mail. `listUnhandled` returns the oldest first, so only the oldest `QUEUE` held messages are reachable until they are cleared. An agent can open a held message's body and attachments with `messageBody` and `attachmentLink` to judge it.
 2. `review` records the decision, keyed by the component message id.
 3. `processAgain` calls `retryInbound`, which calls `fileSupportMail` again. It reads the decision, deletes it, and either opens a ticket (or, if one was opened for the thread in the meantime, files the message on it) or files the message as spam. Either way the message is then handled, and the retention `cleanup` can remove it.
 
