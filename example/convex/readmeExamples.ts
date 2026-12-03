@@ -38,9 +38,9 @@ import {
 } from "./_generated/server";
 import { mail } from "./email";
 
-// Not in the README. This app's generated data model predates its schema, so
-// the builders are typed here with the `mailbox` table below, as an app's own
-// `./_generated/server` types them once the table is in its schema.
+// Not in the README. This app's schema (the live-test app's) does not have the
+// `mailbox` table, so the builders here are typed with it locally, as an app's
+// own `./_generated/server` types them once the table is in its schema.
 type DataModel = DataModelFromSchemaDefinition<
   SchemaDefinition<{ mailbox: typeof mailbox }, true>
 >;
@@ -131,7 +131,7 @@ export const messageBody = action({
   },
 });
 
-/** A short-lived download URL for one attachment. */
+/** A download URL for one attachment, which serves it while it is stored. */
 export const attachmentLink = query({
   args: { messageId: v.string(), attachmentId: v.string() },
   handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
