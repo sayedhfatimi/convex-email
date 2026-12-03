@@ -9,7 +9,7 @@ A provider-neutral email component for [Convex](https://convex.dev). One client 
 - Inbound mail (Resend receiving, SES receipt rules, or raw MIME you hold) is parsed, cleaned, threaded and handed to your `onInbound` function.
 - Optional tenants: one deployment can serve several customers, each with their own provider account.
 
-Status: 0.1.0 is not released yet. Resend and SES have been exercised against fakes and recorded payloads; the items still to be confirmed against the live providers are listed under [Not yet verified live](#not-yet-verified-live).
+Status: released (0.1.x) and tested live against Resend and Amazon SES. What was confirmed, and what is still open, is under [Verified live, and what is not yet](#verified-live-and-what-is-not-yet).
 
 The component runs entirely in Convex's default runtime. Components cannot contain `"use node"` files, so HTML cleaning, SNS signature checks and SigV4 signing all use runtime-neutral libraries.
 
