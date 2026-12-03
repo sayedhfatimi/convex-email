@@ -640,6 +640,35 @@ describe("hardening", () => {
 });
 
 describe("error text", () => {
+  test("a permanent failure stores one line with no signed url, still capped", async () => {
+    const { send, get, drain } = await setup([
+      {
+        ok: false,
+        retryable: false,
+        error: `${"z".repeat(3000)} GET https://cdn.example/a?X-Amz-Signature=s3cr3t\n    at handler (src/x.ts:1:1)`,
+      },
+    ]);
+    const r = await send();
+    await drain();
+    const e = (await get(r.messageId)).error ?? "";
+    expect(e).not.toContain("\n");
+    expect(e).not.toContain("s3cr3t");
+    expect(e.length).toBeLessThanOrEqual(1000);
+  });
+
+  test("a permanent failure's signed url becomes [url]", async () => {
+    const { send, get, drain } = await setup([
+      {
+        ok: false,
+        retryable: false,
+        error: "GET https://cdn.example/a?X-Amz-Signature=s3cr3t\n    at x",
+      },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).error).toBe("GET [url]");
+  });
+
   test("a thrown error's stack frames are not stored", async () => {
     const { fake, send, get, drain } = await setup();
     fake.send = async () => {

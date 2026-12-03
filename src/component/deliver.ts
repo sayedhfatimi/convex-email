@@ -16,7 +16,6 @@ import {
   CREDENTIALS_FAILED,
   cleanError,
   fetchCredentials,
-  redact,
   secretStrings,
 } from "./credentials.js";
 import { adoptOrphans } from "./events.js";
@@ -406,14 +405,14 @@ export const run = internalAction({
       // whether the provider got the message, so it counts as ambiguous.
       await ctx.runMutation(internal.deliver.markAmbiguous, { messageId });
       throw new Error(
-        redact(e instanceof Error ? e.message : String(e), secrets),
+        cleanError(e instanceof Error ? e.message : String(e), secrets),
       );
     }
     if (!result.ok && result.ambiguous) {
       await ctx.runMutation(internal.deliver.markAmbiguous, { messageId });
     }
     if (!result.ok) {
-      const error = redact(result.error, secrets);
+      const error = cleanError(result.error, secrets);
       // Throwing hands the job back to the Workpool for another attempt.
       if (result.retryable) throw new Error(error);
       return await fail(error);
