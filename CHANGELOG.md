@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 — 2026-12-03
 
-First release (0.1.0, not yet published).
+First release.
 
 - Security: `Authentication-Results` is parsed by clause (RFC 8601 shape); quoted property values and comments can no longer forge an SPF, DKIM or DMARC verdict.
 - Provider-neutral Convex component with one client class, `Email`, and adapters for Resend and Amazon SES.
