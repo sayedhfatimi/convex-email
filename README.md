@@ -33,7 +33,7 @@ Sending:
 - **An outbox.** `mail.send` returns a message id at once; delivery runs in the background, with retries, on separate transactional and bulk queues.
 - **Suppression.** Hard bounces and complaints suppress the address for later sends.
 - **One-click unsubscribe.** RFC 8058 `List-Unsubscribe` headers with signed links, per category.
-- **Events.** Sent, delivered, bounced, complained and the rest update the message, with an optional `onEvent` hook.
+- **Events.** Sent, delivered, bounced, complained and the rest update the message, with an optional `onEvent` hook. An optional `onUnsubscribe` hook tells your app when a recipient unsubscribes.
 - **Tenants.** One deployment can serve several customers, each with their own provider account.
 - **Test mode**, on by default: only addresses you allowlist are really sent to.
 - **Resend to SES cutover** (and back) by flipping `sendVia`, keeping suppressions, unsubscribes and threads.
@@ -91,6 +91,7 @@ export const mail = new Email(components.email, {
   credentials: internal.email.credentials,
   onInbound: internal.email.route, // optional
   onEvent: internal.email.onEvent, // optional
+  onUnsubscribe: internal.email.onUnsubscribe, // optional
   // Mail only really leaves for the allowlist until EMAIL_LIVE=true.
   testMode: process.env.EMAIL_LIVE !== "true",
   testAllowlist: ["me@example.com"],
@@ -738,7 +739,7 @@ export const resubscribe = internalMutation({
 When a recipient's one-click unsubscribe stores a new opt-out, the component can tell your app, so a preference you keep yourself stays in step. Set `onUnsubscribe` in the `Email` options to an `internalMutation` that takes `vUnsubscribeForApp` (`{ tenant?, address, category, at }`: `address` is normalised as stored, `at` is when the opt-out was stored in epoch milliseconds, and `tenant` is the verified token's tenant, present only when there is one):
 
 ```ts
-/** Your table: add it to `defineSchema` in `convex/schema.ts`. */
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `notificationPreferences`. */
 export const notificationPreferences = defineTable({
   address: v.string(), // lower-case, as the component stores it
   newsletter: v.boolean(),
@@ -754,15 +755,23 @@ export const onUnsubscribe = internalMutation({
       .withIndex("by_address", (q) => q.eq("address", address))
       .unique();
     if (row) await ctx.db.patch(row._id, { newsletter: false });
+    else
+      await ctx.db.insert("notificationPreferences", {
+        address,
+        newsletter: false,
+      });
     return null;
   },
 });
 
-/** Your settings page turns the preference back on, and the component with it. */
+/** Your settings page turns the preference on or off, and the component with it. */
 export const setNewsletter = mutation({
-  args: { address: v.string(), on: v.boolean() },
-  handler: async (ctx, { address, on }): Promise<void> => {
-    await requireAgent(ctx); // and check that `address` is the signed-in user's own
+  args: { on: v.boolean() },
+  handler: async (ctx, { on }): Promise<void> => {
+    // The address comes from the caller's identity, never from an argument.
+    const user = await ctx.auth.getUserIdentity();
+    if (!user?.email) throw new Error("not signed in");
+    const address = user.email.trim().toLowerCase();
     const row = await ctx.db
       .query("notificationPreferences")
       .withIndex("by_address", (q) => q.eq("address", address))
@@ -783,8 +792,9 @@ export const setNewsletter = mutation({
 });
 ```
 
-- **When it is called:** after a POST to `unsubscribeHandler` stores a new opt-out, once for that address and category. It runs later, from a queue, so a slow or failing handler never delays the unsubscribe response and never undoes the stored opt-out.
+- **When it is called:** after a POST to `unsubscribeHandler` stores a new opt-out, once per stored opt-out: after a re-subscribe, a later one-click unsubscribe calls it again. It runs later, from a queue, so a slow or failing handler never delays the unsubscribe response and never undoes the stored opt-out.
 - **When it is not called:** a repeat POST for an address already opted out of that category, a GET (which records nothing), a bad or forged link, and anything you do through `mail.unsubscribes.set`, in either direction, so there is no echo loop.
+- **Tenants:** with tenants, key your own table by (tenant, address) and pass `tenant` to `unsubscribes.set`.
 - **Not replayed:** opt-outs stored before you configured `onUnsubscribe` do not call it. To backfill, walk your addresses with `mail.unsubscribes.list` once.
 - Inbound `mailto:` unsubscribes arrive as ordinary inbound mail for `onInbound`, and suppressions (bounces and complaints) are reported by `onEvent`; neither calls `onUnsubscribe`.
 

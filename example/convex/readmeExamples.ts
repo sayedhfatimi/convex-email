@@ -469,7 +469,7 @@ export const resubscribe = internalMutation({
   },
 });
 
-/** Your table: add it to `defineSchema` in `convex/schema.ts`. */
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `notificationPreferences`. */
 export const notificationPreferences = defineTable({
   address: v.string(), // lower-case, as the component stores it
   newsletter: v.boolean(),
@@ -485,15 +485,23 @@ export const onUnsubscribe = internalMutation({
       .withIndex("by_address", (q) => q.eq("address", address))
       .unique();
     if (row) await ctx.db.patch(row._id, { newsletter: false });
+    else
+      await ctx.db.insert("notificationPreferences", {
+        address,
+        newsletter: false,
+      });
     return null;
   },
 });
 
-/** Your settings page turns the preference back on, and the component with it. */
+/** Your settings page turns the preference on or off, and the component with it. */
 export const setNewsletter = mutation({
-  args: { address: v.string(), on: v.boolean() },
-  handler: async (ctx, { address, on }): Promise<void> => {
-    await requireAgent(ctx); // and check that `address` is the signed-in user's own
+  args: { on: v.boolean() },
+  handler: async (ctx, { on }): Promise<void> => {
+    // The address comes from the caller's identity, never from an argument.
+    const user = await ctx.auth.getUserIdentity();
+    if (!user?.email) throw new Error("not signed in");
+    const address = user.email.trim().toLowerCase();
     const row = await ctx.db
       .query("notificationPreferences")
       .withIndex("by_address", (q) => q.eq("address", address))
