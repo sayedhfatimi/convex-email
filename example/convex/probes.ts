@@ -9,7 +9,8 @@
  * plus the owner's own mailbox for `sendWithAttachment`.
  *
  * Pass `{ "ses": true }` to send from the SES test domain (and to the SES
- * simulator); `sendVia` in `email.ts` decides which provider carries it.
+ * simulator). `EMAIL_SEND_VIA` (`resend` or `ses`, default `resend`) decides
+ * which provider carries it.
  */
 import { v } from "convex/values";
 import { internalMutation, internalQuery } from "./_generated/server";
