@@ -90,9 +90,11 @@ export default defineSchema({
     idempotencyKey: v.optional(v.string()),
     error: v.optional(v.string()),
     /**
-     * Outbound only: an attempt ended with no definite provider answer (a
-     * network error, a timeout), so the provider may have the message.
-     * `retrySend` then needs `force`. Cleared when `retrySend` queues the message again.
+     * Outbound only: set when a send may have reached the provider without a
+     * recorded acceptance (an exception, a provider 5xx, or RECORD_FAILED).
+     * `retrySend` then needs `force`; it is cleared when `retrySend` requeues
+     * the message. It can stay set on a message that later reached `sent`
+     * after an earlier ambiguous attempt, meaning a duplicate may exist.
      */
     deliveryAmbiguous: v.optional(v.literal(true)),
     /** Recipients dropped by suppression or an unsubscribe, normalised. */
