@@ -1,6 +1,6 @@
 import { parseAddressList } from "../../shared/address.js";
 import { toVerdict } from "../../shared/authResults.js";
-import { readCapped } from "../../shared/readCapped.js";
+import { discardBody, readCapped } from "../../shared/readCapped.js";
 import type {
   Addr,
   InboundNotification,
@@ -27,8 +27,16 @@ async function getJson(apiKey: string, path: string): Promise<Json> {
   } catch {
     throw new Error("Resend receiving fetch failed");
   }
-  if (!res.ok) throw new Error(`Resend receiving fetch failed (${res.status})`);
-  const json: unknown = await res.json();
+  if (!res.ok) {
+    await discardBody(res);
+    throw new Error(`Resend receiving fetch failed (${res.status})`);
+  }
+  let json: unknown;
+  try {
+    json = await res.json();
+  } catch {
+    throw new Error("Resend receiving fetch failed");
+  }
   if (!isObject(json)) throw new Error("Resend receiving fetch failed");
   return json;
 }
@@ -76,7 +84,7 @@ function sizeOf(x: unknown): number | undefined {
   const n =
     typeof x === "number"
       ? x
-      : typeof x === "string" && x.trim()
+      : typeof x === "string" && /^\d+$/.test(x.trim())
         ? Number(x)
         : NaN;
   return Number.isFinite(n) && n >= 0 ? n : undefined;
@@ -146,12 +154,19 @@ async function fetchAttachment(
     res.type === "opaqueredirect" ||
     (res.status >= 300 && res.status < 400)
   ) {
+    await discardBody(res);
     throw new Error("Resend attachment download was redirected");
   }
   if (!res.ok) {
+    await discardBody(res);
     throw new Error(`Resend attachment download failed (${res.status})`);
   }
-  const content = await readCapped(res, limit);
+  let content: ArrayBuffer | null;
+  try {
+    content = await readCapped(res, limit);
+  } catch {
+    throw new Error("Resend attachment download failed");
+  }
   if (!content) return null;
   const source = { ...detail, ...meta };
   const contentId = stripAngles(str(source.content_id));

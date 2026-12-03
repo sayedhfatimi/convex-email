@@ -1,5 +1,5 @@
 import { parseMime } from "../../shared/mime.js";
-import { readCapped } from "../../shared/readCapped.js";
+import { discardBody, readCapped } from "../../shared/readCapped.js";
 import type {
   InboundNotification,
   ParsedInbound,
@@ -51,13 +51,19 @@ export async function fetchSesInbound(
     res.type === "opaqueredirect" ||
     (res.status >= 300 && res.status < 400)
   ) {
+    await discardBody(res);
     throw new Error("SES inbound fetch was redirected");
   }
   if (!res.ok) {
-    await res.body?.cancel();
+    await discardBody(res);
     throw new Error(`SES inbound fetch failed (${res.status})`);
   }
-  const bytes = await readCapped(res, SES_MAX_BYTES);
+  let bytes: ArrayBuffer | null;
+  try {
+    bytes = await readCapped(res, SES_MAX_BYTES);
+  } catch {
+    throw new Error("SES inbound fetch failed");
+  }
   if (!bytes) throw new Error("SES inbound message exceeds the size limit");
   return parseMime(bytes);
 }

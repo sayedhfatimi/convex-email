@@ -904,6 +904,35 @@ describe("fetchInbound", () => {
     );
   });
 
+  test("a redirected inbound fetch cancels its body", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    fetchMock.mockResolvedValue(
+      new Response(body, { status: 302, headers: { location: "https://x" } }),
+    );
+    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+      "SES inbound fetch was redirected",
+    );
+    expect(cancelled).toBe(true);
+  });
+
+  test("an inbound body that errors mid-stream throws a fixed message", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.error(new Error("https://s3.example/o?X-Amz-Signature=abc"));
+      },
+    });
+    fetchMock.mockResolvedValue(new Response(body));
+    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+      /^SES inbound fetch failed$/,
+    );
+  });
+
   test("a stream that passes the cap is aborted", async () => {
     let pulls = 0;
     let cancelled = false;
