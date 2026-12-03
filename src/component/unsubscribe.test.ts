@@ -126,6 +126,20 @@ describe("unsubscribe.handle", () => {
     expect(await all("unsubscribes")).toHaveLength(0);
   });
 
+  test("a malformed or forged token writes nothing", async () => {
+    const { handleToken, all } = await setup();
+    expect(await handleToken("POST", "garbage")).toEqual({ ok: false });
+    const forged = await sign("victim@x.io", "news", undefined, "other");
+    expect(await handleToken("POST", forged)).toEqual({ ok: false });
+    expect(await all("config")).toHaveLength(0);
+  });
+
+  test("a valid token stores the config", async () => {
+    const { handleToken, all } = await setup();
+    expect((await handleToken("GET", await sign())).ok).toBe(true);
+    expect(await all("config")).toHaveLength(1);
+  });
+
   test("a malformed token is rejected without calling credentials", async () => {
     const { handleToken, all } = await setup();
     for (const bad of ["", "nodot", "a.b.c", "!!!.???"]) {

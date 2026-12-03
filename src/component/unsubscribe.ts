@@ -81,7 +81,6 @@ export const handle = action({
     category: v.optional(v.string()),
   }),
   handler: async (ctx, { config, method, token }): Promise<Result> => {
-    await ctx.runMutation(internal.config.upsert, { config });
     const claimed = peekUnsubTenant(token);
     if (claimed === null) return FAILED;
     let secret: string;
@@ -101,6 +100,8 @@ export const handle = action({
     }
     const payload = await verifyUnsubToken(secret, token);
     if (!payload) return FAILED;
+    // Stored only once the token verifies, never for a forged request.
+    await ctx.runMutation(internal.config.upsert, { config });
     const address = normalizeAddress(payload.address);
     if (method === "POST") {
       await ctx.runMutation(internal.unsubscribe.record, {

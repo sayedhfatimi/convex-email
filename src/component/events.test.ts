@@ -547,6 +547,13 @@ describe("webhooks.ingest and events.apply", () => {
     expect(rows[0]?.credentialsHandle).toBe(config.credentialsHandle);
   });
 
+  test("a request that fails verification stores no config", async () => {
+    const { ingest, setVerify, all } = await setup();
+    setVerify({ ok: false, status: 401, reason: "x" });
+    expect((await ingest([])).status).toBe(401);
+    expect(await all("config")).toHaveLength(0);
+  });
+
   test("a throwing parseWebhook returns the fixed parse error and stores nothing", async () => {
     const { ingest, fake, all } = await withMessage();
     fake.parseWebhook = () => {
