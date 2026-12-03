@@ -11,7 +11,7 @@ Upgrading from 0.1.1: the schema changes are additive (optional fields and new i
 
 ### Fixed
 
-- A delivery event that arrives before the send is recorded (a fast provider can report one first) is held and applied once the send is recorded, instead of being stored as an orphan and lost.
+- A delivery event that arrives before the send is recorded (a fast provider can report one first) is held and applied once the send is recorded, instead of being stored as an orphan and lost (events stored as orphans by 0.1.1 are not re-applied; only events that arrive early under 0.1.2 are adopted).
 - A provider 5xx now marks the message `deliveryAmbiguous` (the provider may have it) and is still retried.
 - `retrySend` clears `deliveryAmbiguous` when it requeues the message.
 - `retrySend` applies test mode again from the stored config and can now return `test` (the return type widens from `queued | suppressed` to `queued | suppressed | test`); nothing is sent in that case.
@@ -30,6 +30,7 @@ Upgrading from 0.1.1: the schema changes are additive (optional fields and new i
 
 - The README leads with receiving: a "Why convex-email" summary, a link to the live demo (coming soon), and a "Build a mailbox" walkthrough (store inbound mail by thread, list a thread, read the cleaned body, reply in thread, the `handled` flag, and what the app owns).
 - Idempotency-key replays: a second `send` with the same key returns the first message whatever its content; the content is not compared.
+- README samples are no longer open doors: the send and upload samples call `requireAgent`, and the admin ones (suppressions, unsubscribes, unhandled inbound, retries) are `internal*` functions. The `handleWebhook` filter sample keeps outbound delivery events (it matches your domain in `from`, `to` or `received_for`). `tenant` for `handleWebhook` must come from the app; use a purge cut-off of hours or more.
 
 ## 0.1.1 — 2026-12-03
 

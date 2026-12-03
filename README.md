@@ -8,7 +8,7 @@ Live demo: [convex-email.dev](https://convex-email.dev) (coming soon).
 
 Receiving, from Resend receiving, an SES receipt rule, or raw MIME you already hold:
 
-- **Parsed and cleaned.** The MIME is parsed, the HTML cleaned with an allow-list (remote images kept but flagged), and bodies and attachments stored in file storage.
+- **Parsed and cleaned.** The message is parsed (MIME for SES and raw mail, the Receiving API's JSON for Resend), the HTML cleaned with an allow-list (remote images kept but flagged), and bodies and attachments stored in file storage.
 - **Verdicts.** SPF, DKIM and DMARC from the provider, from verdicts you pass with raw MIME, or from an `Authentication-Results` header you trust.
 - **Threading.** A reply joins the thread of the message it answers. When it answers one of yours, `parent` names that message, its tags, and whether the sender was one of its recipients.
 - **De-duplication.** A provider that delivers the same notification twice gets one stored message.
@@ -201,15 +201,33 @@ export default http;
 
 The webhook URLs are on your deployment's HTTP actions domain (`https://<deployment>.convex.site/email/webhook/resend`).
 
-To filter or route requests yourself (for example when the provider account is shared with other apps), call `mail.handleWebhook(ctx, request, provider)` from your own `httpAction`; pass `{ tenant }` as the fourth argument to scope the event to a tenant. Read the body for your own check with `request.clone()`, because a body can be read only once.
+To filter or route requests yourself (for example when the provider account is shared with other apps), call `mail.handleWebhook(ctx, request, provider)` from your own `httpAction`; pass `{ tenant }` as the fourth argument to scope the event to a tenant. `tenant` also selects which webhook secret verifies the request, so it must come from your app (for example from the route), never from the request body or headers. Read the body for your own check with `request.clone()`, because a body can be read only once.
 
 ```ts
+/**
+ * Mount it with `http.route({ path: "/email/webhook/resend", method: "POST", handler: filteredResendWebhook })`.
+ * The body is not verified yet, so use it only to drop requests, never to trust one.
+ */
 export const filteredResendWebhook = httpAction(async (ctx, request) => {
   // Read the body for your own check from a clone: a body can be read once.
-  const event: { type?: string; data?: { to?: string[] } } = await request
-    .clone()
-    .json();
-  const mine = event.data?.to?.some((a) => a.endsWith("@mail.example.com"));
+  const event: {
+    data?: {
+      from?: string;
+      to?: string | string[];
+      received_for?: string | string[];
+    };
+  } = await request.clone().json();
+  const list = (x?: string | string[]) => (Array.isArray(x) ? x : x ? [x] : []);
+  // `Name <a@b>` or `a@b`; the domain must match exactly (not `evil-mail...`).
+  const atMyDomain = (a: string) =>
+    (/<([^<>]*)>\s*$/.exec(a)?.[1] ?? a)
+      .trim()
+      .toLowerCase()
+      .endsWith("@mail.example.com");
+  // Sent, delivered, bounced and complained events name you in `from`; inbound
+  // mail names you in `to` or `received_for`.
+  const { from, to, received_for } = event.data ?? {};
+  const mine = [from, to, received_for].flatMap(list).some(atMyDomain);
   if (!mine) return new Response("ignored", { status: 200 });
   return await mail.handleWebhook(ctx, request, "resend");
 });
@@ -322,7 +340,7 @@ export const attachmentLink = query({
 });
 ```
 
-The row keeps `text` for the thread view. `messageBody` reads the text and cleaned HTML from storage, which is also the only way to get them when together they are over 256 KiB: `onInbound` then gets `bodyByReference: true` and no `text` or `html`. Show the HTML with remote images blocked by default (`hasRemoteImages` tells you there are some), and open stored bodies and attachment URLs away from your app's own origin (see [Inbound mail](#inbound-mail)).
+The row keeps `text` for the thread view. `messageBody` reads the text and cleaned HTML from storage (as `get`'s `htmlUrl` and `textUrl` do), which you need when together they are over 256 KiB: `onInbound` then gets `bodyByReference: true` and no `text` or `html`. Show the HTML with remote images blocked by default (`hasRemoteImages` tells you there are some), and open stored bodies and attachment URLs away from your app's own origin (see [Inbound mail](#inbound-mail)).
 
 Reply in the thread:
 
@@ -367,16 +385,19 @@ When the customer answers your reply, the answer arrives with the same `threadId
 
 What your app owns:
 
-- **Auth.** `get`, `inboundBody`, `attachmentUrl` and `status` take bare ids, and the component has no notion of users. `requireAgent` and `requireTenant` stand in for your own rules: every public function checks both before it returns a row, a body or a link, or sends.
+- **Auth.** `get`, `inboundBody`, `attachmentUrl` and `status` take bare ids, and the component has no notion of users. `requireAgent` and `requireTenant` stand in for your own rules: every public function in this section checks both before it returns a row, a body or a link, or sends. The samples after it that are public (the send and upload ones) call `requireAgent`; the admin ones are `internal*` functions for you to call from your own authorised code.
 - **Tenants.** The component threads within a tenant, but a thread id is a Message-ID, so two tenants can hold the same one: the table's index starts with the tenant, and `requireTenant` checks that the caller belongs to it. A single-tenant app has no tenant, and the check passes when the identity has no `tenant` claim either.
 - **Retention.** `cleanup` deletes stored bodies and attachment files past its cut-off, and with `purge: true` the messages too (see [Housekeeping](#housekeeping)); keep in your table what you need for longer.
 - **Trust.** Threading follows the `In-Reply-To` and `References` headers the sender wrote, so anyone who quotes a Message-ID joins its thread. Check `verdicts`, and `parent.senderWasRecipient` for a reply to your own mail, before you act on who a message claims to be from.
 
 ## Sending
 
+The samples from here on leave out the app's own auth, apart from `requireAgent` where a signed-in user calls them: a public function that sends or reads mail must check its caller first, and the `internal*` ones are for your own authorised functions to call.
+
 `mail.send(ctx, input)` works from a mutation or an action and returns the message id. It validates, writes the message row and the bodies, and queues delivery; it does not wait for the provider.
 
 ```ts
+/** A reply to a stored message, with a tag the app can read back. */
 export const sendTicketReply = mutation({
   args: {
     to: v.string(),
@@ -384,8 +405,12 @@ export const sendTicketReply = mutation({
     replyId: v.string(),
     inReplyTo: v.string(),
   },
-  handler: async (ctx, { to, ticketId, replyId, inReplyTo }): Promise<string> =>
-    await mail.send(ctx, {
+  handler: async (
+    ctx,
+    { to, ticketId, replyId, inReplyTo },
+  ): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.send(ctx, {
       from: "Support <support@example.com>",
       to,
       subject: "Re: your request",
@@ -394,7 +419,8 @@ export const sendTicketReply = mutation({
       tags: { ticket: ticketId },
       // One key per reply: a key per ticket would swallow every later reply.
       idempotencyKey: `ticket-reply-${replyId}`,
-    }),
+    });
+  },
 });
 ```
 
@@ -412,15 +438,18 @@ Fields: `from`, `to`, `cc`, `bcc`, `replyTo` (a string or an array), `subject`, 
 Sending from an action works the same way:
 
 ```ts
+/** `send` works from an action too. */
 export const sendFromAction = action({
   args: { to: v.string() },
-  handler: async (ctx, { to }): Promise<string> =>
-    await mail.send(ctx, {
+  handler: async (ctx, { to }): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.send(ctx, {
       from: "Example <hello@example.com>",
       to,
       subject: "Sent from an action",
       text: "Hello.",
-    }),
+    });
+  },
 });
 ```
 
@@ -429,9 +458,11 @@ export const sendFromAction = action({
 Store the file first, then pass its id. An attachment can be linked to one message only.
 
 ```ts
+/** Store a file, then attach it. An attachment links to one message only. */
 export const sendWithAttachment = mutation({
   args: { to: v.string(), bytes: v.bytes() },
   handler: async (ctx, { to, bytes }): Promise<string> => {
+    await requireAgent(ctx);
     const invoice = await mail.storeAttachment(ctx, {
       bytes,
       filename: "invoice.pdf",
@@ -451,9 +482,13 @@ export const sendWithAttachment = mutation({
 For a large file, have the browser upload to a one-time URL instead of passing bytes through a mutation:
 
 ```ts
+/** For a large file: the browser uploads to this URL, then registers it. */
 export const startUpload = mutation({
   args: {},
-  handler: async (ctx): Promise<string> => await mail.attachmentUploadUrl(ctx),
+  handler: async (ctx): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.attachmentUploadUrl(ctx);
+  },
 });
 
 export const finishUpload = mutation({
@@ -462,8 +497,10 @@ export const finishUpload = mutation({
     filename: v.string(),
     contentType: v.string(),
   },
-  handler: async (ctx, args): Promise<string> =>
-    await mail.registerUpload(ctx, args),
+  handler: async (ctx, args): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.registerUpload(ctx, args);
+  },
 });
 ```
 
@@ -475,10 +512,14 @@ A message's `status` is one of `queued`, `test`, `suppressed`, `sending`, `sent`
 
 Delivery to the provider is retried when the failure is transient (8 attempts, backing off from 5 s and doubling: about ten minutes in all), and recorded as `failed` with an error text when it is not or when the attempts run out. A provider 5xx counts as a possible acceptance: the message is marked `deliveryAmbiguous` (and is still retried). Resend's daily or monthly quota error fails at once, without retries. The error text never contains a credential and is cut to 1000 characters. The transactional queue runs 4 sends at a time, the bulk queue 2.
 
-`mail.retrySend(ctx, messageId)` queues a `failed` message again (status back to `queued`, error cleared, on its own stream's queue). It re-runs the suppression and unsubscribe checks first, so a recipient who bounced, complained or unsubscribed since is dropped into `suppressedRecipients`; if no `To` recipient is left the message becomes `suppressed` and is not queued. Test mode is applied again from the stored config, exactly as on a first send. It returns the resulting status (`queued`, `suppressed`, or `test` when test mode is on and a recipient is not in `testAllowlist`, in which case nothing is sent). A retry that queues clears `deliveryAmbiguous`. It throws for any other status, and for a failure the provider reported after accepting the message (send that one anew). When an attempt ended without an answer from the provider (a network error, a timeout or a provider 5xx), the message is marked `deliveryAmbiguous` (readable from `get`): the provider may already have delivered it. `retrySend` then refuses unless you pass `{ force: true }`. Resend drops a resend of the same message within its idempotency window (the key is the component message id); SES has no idempotency key, so a forced retry on SES can deliver twice.
+`mail.retrySend(ctx, messageId)` queues a `failed` message again (status back to `queued`, error cleared, on its own stream's queue). It re-runs the suppression and unsubscribe checks first, so a recipient who bounced, complained or unsubscribed since is dropped into `suppressedRecipients`; if no `To` recipient is left the message becomes `suppressed` and is not queued. Test mode is applied again from the config stored by the last send or webhook, not the app's current options, so a deploy that turns test mode on reaches retries only once a send or webhook has stored it. It returns the resulting status (`queued`, `suppressed`, or `test` when test mode is on and a recipient is not in `testAllowlist`, in which case nothing is sent). A retry that queues clears `deliveryAmbiguous`. It throws for any other status, and for a failure the provider reported after accepting the message (send that one anew). When an attempt ended without an answer from the provider (a network error, a timeout or a provider 5xx), the message is marked `deliveryAmbiguous` (readable from `get`): the provider may already have delivered it. `retrySend` then refuses unless you pass `{ force: true }`. Resend drops a resend of the same message within its idempotency window (the key is the component message id); SES has no idempotency key, so a forced retry on SES can deliver twice.
 
 ```ts
-export const retryFailedSend = mutation({
+/**
+ * Queue a failed message again; `force` only after checking it never arrived.
+ * Internal: call it from your own authorised admin function.
+ */
+export const retryFailedSend = internalMutation({
   args: { id: v.string(), force: v.optional(v.boolean()) },
   handler: async (ctx, { id, force }): Promise<void> => {
     await mail.retrySend(ctx, id, { force });
@@ -590,7 +631,7 @@ Two consequences to plan for:
 
 ## Delivery events
 
-Each webhook is verified, parsed into normalized events and appended to the message's event log: `sent`, `delivered`, `delivery_delayed`, `bounced` (with `bounceType`: `hard`, `soft` or `undetermined`), `complained`, `failed`, `rejected`. Duplicates (providers redeliver) are ignored. An event for a message this component did not send, for example from another product on a shared Resend account, is stored as an orphan and otherwise ignored. An event that arrives before the send is recorded (a fast provider can report one before the component stores its provider id) is held the same way and applied once the send is recorded, from the tenant's own route or an account-level one. Orphan events stay until `cleanup` runs with `purge: true`, which removes those older than its cut-off.
+Each webhook is verified, parsed into normalized events and appended to the message's event log: `sent`, `delivered`, `delivery_delayed`, `bounced` (with `bounceType`: `hard`, `soft` or `undetermined`), `complained`, `failed`, `rejected`. Duplicates (providers redeliver) are ignored. An event for a message this component did not send, for example from another product on a shared Resend account, is stored as an orphan and otherwise ignored. An event that arrives before the send is recorded (a fast provider can report one before the component stores its provider id) is held the same way and applied once the send is recorded, from the tenant's own route or an account-level one. Orphan events stay until `cleanup` runs with `purge: true`, which removes those older than its cut-off. Use a cut-off of hours or more, not minutes: an early event waits as an orphan until its send is recorded, and a short cut-off could purge it first.
 
 `onEvent` is called through a queue for each event that matched a message (not for orphans; for an early event, once it is applied), so a slow handler never blocks the webhook:
 
@@ -606,13 +647,14 @@ export const onEvent = internalMutation({
 A hard bounce or a complaint adds a suppression for the addresses the message went to. Soft and undetermined bounces do not. A suppressed address is dropped from later sends (listed in the message's `suppressedRecipients`); if every recipient is dropped, or every `to` recipient is (no message goes out without a `To`), the message is `suppressed`. Addresses are lower-cased and trimmed, never plus-stripped.
 
 ```ts
-export const suppressed = query({
+/** Internal: call it from your own authorised admin function. */
+export const suppressed = internalQuery({
   args: { paginationOpts: paginationOptsValidator },
   handler: async (ctx, { paginationOpts }) =>
     await mail.suppressions.list(ctx, { paginationOpts }),
 });
 
-export const unsuppress = mutation({
+export const unsuppress = internalMutation({
   args: { address: v.string() },
   handler: async (ctx, { address }): Promise<void> => {
     await mail.suppressions.remove(ctx, { address });
@@ -627,17 +669,20 @@ export const unsuppress = mutation({
 Send with a `category` and, if you configured `unsubscribe: { url, mailto? }`, the message carries `List-Unsubscribe` (your URL with a signed token `t`, plus a `mailto:` when set) and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. The token is signed with the `unsubscribeSecret` from your credentials callback, which is asked with `{ provider: null, tenant, purpose: "unsubscribe" }` both when signing and when checking a link, so links survive a provider cutover. The token names the tenant, address and category. The URL and `mailto` are those configured when the message was sent. A bulk send with a category and no `unsubscribe` option is rejected; on the transactional stream the header is simply left off.
 
 ```ts
+/** A newsletter: its own lane, with an unsubscribe link for the category. */
 export const sendNewsletter = mutation({
   args: { to: v.string() },
-  handler: async (ctx, { to }): Promise<string> =>
-    await mail.send(ctx, {
+  handler: async (ctx, { to }): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.send(ctx, {
       from: "News <news@example.com>",
       to,
       subject: "This month",
       html: "<p>News.</p>",
       stream: "bulk",
       category: "newsletter",
-    }),
+    });
+  },
 });
 ```
 
@@ -649,13 +694,14 @@ How `unsubscribeHandler` behaves:
 Read and change a person's choices from your own preferences screen:
 
 ```ts
-export const preferences = query({
+/** Internal: your function checks that `address` is the signed-in user's own. */
+export const preferences = internalQuery({
   args: { address: v.string() },
   handler: async (ctx, { address }) =>
     await mail.unsubscribes.list(ctx, { address }),
 });
 
-export const resubscribe = mutation({
+export const resubscribe = internalMutation({
   args: { address: v.string() },
   handler: async (ctx, { address }): Promise<void> => {
     await mail.unsubscribes.set(ctx, {
@@ -716,13 +762,16 @@ export const readBody = internalAction({
     await mail.inboundBody(ctx, id),
 });
 
-/** A support screen: unhandled and failed inbound mail, and a retry. */
-export const unhandled = query({
+/**
+ * A support screen: unhandled and failed inbound mail, and a retry. Internal:
+ * call them from your own functions, after checking who is asking.
+ */
+export const unhandled = internalQuery({
   args: {},
   handler: async (ctx) => await mail.listUnhandled(ctx, { limit: 50 }),
 });
 
-export const retry = action({
+export const retry = internalAction({
   args: { id: v.string() },
   handler: async (ctx, { id }) => await mail.retryInbound(ctx, id),
 });

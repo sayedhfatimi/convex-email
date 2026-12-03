@@ -257,8 +257,12 @@ export const sendTicketReply = mutation({
     replyId: v.string(),
     inReplyTo: v.string(),
   },
-  handler: async (ctx, { to, ticketId, replyId, inReplyTo }): Promise<string> =>
-    await mail.send(ctx, {
+  handler: async (
+    ctx,
+    { to, ticketId, replyId, inReplyTo },
+  ): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.send(ctx, {
       from: "Support <support@example.com>",
       to,
       subject: "Re: your request",
@@ -267,23 +271,29 @@ export const sendTicketReply = mutation({
       tags: { ticket: ticketId },
       // One key per reply: a key per ticket would swallow every later reply.
       idempotencyKey: `ticket-reply-${replyId}`,
-    }),
+    });
+  },
 });
 
 /** `send` works from an action too. */
 export const sendFromAction = action({
   args: { to: v.string() },
-  handler: async (ctx, { to }): Promise<string> =>
-    await mail.send(ctx, {
+  handler: async (ctx, { to }): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.send(ctx, {
       from: "Example <hello@example.com>",
       to,
       subject: "Sent from an action",
       text: "Hello.",
-    }),
+    });
+  },
 });
 
-/** Queue a failed message again; `force` only after checking it never arrived. */
-export const retryFailedSend = mutation({
+/**
+ * Queue a failed message again; `force` only after checking it never arrived.
+ * Internal: call it from your own authorised admin function.
+ */
+export const retryFailedSend = internalMutation({
   args: { id: v.string(), force: v.optional(v.boolean()) },
   handler: async (ctx, { id, force }): Promise<void> => {
     await mail.retrySend(ctx, id, { force });
@@ -293,21 +303,24 @@ export const retryFailedSend = mutation({
 /** A newsletter: its own lane, with an unsubscribe link for the category. */
 export const sendNewsletter = mutation({
   args: { to: v.string() },
-  handler: async (ctx, { to }): Promise<string> =>
-    await mail.send(ctx, {
+  handler: async (ctx, { to }): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.send(ctx, {
       from: "News <news@example.com>",
       to,
       subject: "This month",
       html: "<p>News.</p>",
       stream: "bulk",
       category: "newsletter",
-    }),
+    });
+  },
 });
 
 /** Store a file, then attach it. An attachment links to one message only. */
 export const sendWithAttachment = mutation({
   args: { to: v.string(), bytes: v.bytes() },
   handler: async (ctx, { to, bytes }): Promise<string> => {
+    await requireAgent(ctx);
     const invoice = await mail.storeAttachment(ctx, {
       bytes,
       filename: "invoice.pdf",
@@ -326,7 +339,10 @@ export const sendWithAttachment = mutation({
 /** For a large file: the browser uploads to this URL, then registers it. */
 export const startUpload = mutation({
   args: {},
-  handler: async (ctx): Promise<string> => await mail.attachmentUploadUrl(ctx),
+  handler: async (ctx): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.attachmentUploadUrl(ctx);
+  },
 });
 
 export const finishUpload = mutation({
@@ -335,8 +351,10 @@ export const finishUpload = mutation({
     filename: v.string(),
     contentType: v.string(),
   },
-  handler: async (ctx, args): Promise<string> =>
-    await mail.registerUpload(ctx, args),
+  handler: async (ctx, args): Promise<string> => {
+    await requireAgent(ctx);
+    return await mail.registerUpload(ctx, args);
+  },
 });
 
 // --- Reading: the app authorises, the component serves by bare id ---------
@@ -396,39 +414,44 @@ export const receiveFromRouter = action({
     }),
 });
 
-/** A support screen: unhandled and failed inbound mail, and a retry. */
-export const unhandled = query({
+/**
+ * A support screen: unhandled and failed inbound mail, and a retry. Internal:
+ * call them from your own functions, after checking who is asking.
+ */
+export const unhandled = internalQuery({
   args: {},
   handler: async (ctx) => await mail.listUnhandled(ctx, { limit: 50 }),
 });
 
-export const retry = action({
+export const retry = internalAction({
   args: { id: v.string() },
   handler: async (ctx, { id }) => await mail.retryInbound(ctx, id),
 });
 
 // --- Suppressions and unsubscribes -----------------------------------------
 
-export const suppressed = query({
+/** Internal: call it from your own authorised admin function. */
+export const suppressed = internalQuery({
   args: { paginationOpts: paginationOptsValidator },
   handler: async (ctx, { paginationOpts }) =>
     await mail.suppressions.list(ctx, { paginationOpts }),
 });
 
-export const unsuppress = mutation({
+export const unsuppress = internalMutation({
   args: { address: v.string() },
   handler: async (ctx, { address }): Promise<void> => {
     await mail.suppressions.remove(ctx, { address });
   },
 });
 
-export const preferences = query({
+/** Internal: your function checks that `address` is the signed-in user's own. */
+export const preferences = internalQuery({
   args: { address: v.string() },
   handler: async (ctx, { address }) =>
     await mail.unsubscribes.list(ctx, { address }),
 });
 
-export const resubscribe = mutation({
+export const resubscribe = internalMutation({
   args: { address: v.string() },
   handler: async (ctx, { address }): Promise<void> => {
     await mail.unsubscribes.set(ctx, {
@@ -441,13 +464,30 @@ export const resubscribe = mutation({
 
 // --- Filtering webhooks in your own route -------------------------------------
 
-/** Mount it with `http.route({ path: "/email/webhook/resend", method: "POST", handler: filteredResendWebhook })`. */
+/**
+ * Mount it with `http.route({ path: "/email/webhook/resend", method: "POST", handler: filteredResendWebhook })`.
+ * The body is not verified yet, so use it only to drop requests, never to trust one.
+ */
 export const filteredResendWebhook = httpAction(async (ctx, request) => {
   // Read the body for your own check from a clone: a body can be read once.
-  const event: { type?: string; data?: { to?: string[] } } = await request
-    .clone()
-    .json();
-  const mine = event.data?.to?.some((a) => a.endsWith("@mail.example.com"));
+  const event: {
+    data?: {
+      from?: string;
+      to?: string | string[];
+      received_for?: string | string[];
+    };
+  } = await request.clone().json();
+  const list = (x?: string | string[]) => (Array.isArray(x) ? x : x ? [x] : []);
+  // `Name <a@b>` or `a@b`; the domain must match exactly (not `evil-mail...`).
+  const atMyDomain = (a: string) =>
+    (/<([^<>]*)>\s*$/.exec(a)?.[1] ?? a)
+      .trim()
+      .toLowerCase()
+      .endsWith("@mail.example.com");
+  // Sent, delivered, bounced and complained events name you in `from`; inbound
+  // mail names you in `to` or `received_for`.
+  const { from, to, received_for } = event.data ?? {};
+  const mine = [from, to, received_for].flatMap(list).some(atMyDomain);
   if (!mine) return new Response("ignored", { status: 200 });
   return await mail.handleWebhook(ctx, request, "resend");
 });
