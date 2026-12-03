@@ -4,6 +4,7 @@
 
 First release (0.1.0, not yet published).
 
+- Security: `Authentication-Results` is parsed by clause (RFC 8601 shape); quoted property values and comments can no longer forge an SPF, DKIM or DMARC verdict.
 - Provider-neutral Convex component with one client class, `Email`, and adapters for Resend and Amazon SES.
 - `send` queues a message and returns its id at once; delivery runs on Workpool lanes (`transactional`, `bulk`) with retries. Message bodies and attachments live in component file storage.
 - Credentials come only from the app's `credentials` callback, per use, and are never stored or logged.

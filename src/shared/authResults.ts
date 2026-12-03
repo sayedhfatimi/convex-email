@@ -24,6 +24,14 @@ export function toVerdict(value: unknown): Verdict | undefined {
   return VERDICTS.has(v) ? (v as Verdict) : undefined;
 }
 
+const RESULT = /^(spf|dkim|dmarc)(?:\/\d+)?\s*=\s*([A-Za-z]+)(?![^\s])/i;
+
+/**
+ * Parse an Authentication-Results header (RFC 8601). The header is tokenised
+ * once so quoted strings and comments are opaque: only the first token of each
+ * `;`-separated clause after the authserv-id can be a method result. The first
+ * clause per method wins; unknown result words leave the method unset.
+ */
 export function parseAuthenticationResults(header: string | undefined): {
   spf?: Verdict;
   dkim?: Verdict;
@@ -31,25 +39,56 @@ export function parseAuthenticationResults(header: string | undefined): {
 } {
   const out: { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict } = {};
   if (!header) return out;
-  const text = stripComments(header);
-  for (const method of ["spf", "dkim", "dmarc"] as const) {
-    const match = new RegExp(
-      `(?:^|[\\s;])${method}\\s*=\\s*([a-z]+)`,
-      "i",
-    ).exec(text);
-    const verdict = match?.[1]?.toLowerCase();
-    if (verdict && VERDICTS.has(verdict)) out[method] = verdict as Verdict;
+  for (const clause of splitClauses(header).slice(1)) {
+    const match = RESULT.exec(clause.trim());
+    if (!match) continue;
+    const method = (match[1] as string).toLowerCase() as
+      | "spf"
+      | "dkim"
+      | "dmarc";
+    const verdict = toVerdict(match[2]);
+    if (verdict && out[method] === undefined) out[method] = verdict;
   }
   return out;
 }
 
-/** Remove (possibly nested) parenthesised RFC 5322 comments. */
-function stripComments(s: string): string {
-  let prev: string;
-  let cur = s;
-  do {
-    prev = cur;
-    cur = cur.replace(/\([^()]*\)/g, " ");
-  } while (cur !== prev);
-  return cur;
+/**
+ * Split on `;` outside quotes and comments. Comments become a space; a quoted
+ * string becomes a single opaque placeholder. An unterminated quote or comment
+ * ends the scan there: nothing after the opener is trusted (fail closed).
+ */
+function splitClauses(s: string): string[] {
+  const clauses: string[] = [];
+  let cur = "";
+  let depth = 0;
+  let inQuote = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i] as string;
+    if (c === "\\" && (inQuote || depth > 0)) {
+      i++;
+      continue;
+    }
+    if (inQuote) {
+      if (c === '"') inQuote = false;
+      continue;
+    }
+    if (depth > 0) {
+      if (c === "(") depth++;
+      else if (c === ")") {
+        depth--;
+        if (depth === 0) cur += " ";
+      }
+      continue;
+    }
+    if (c === '"') {
+      inQuote = true;
+      cur += "\u0000";
+    } else if (c === "(") depth = 1;
+    else if (c === ";") {
+      clauses.push(cur);
+      cur = "";
+    } else cur += c;
+  }
+  clauses.push(cur);
+  return clauses;
 }
