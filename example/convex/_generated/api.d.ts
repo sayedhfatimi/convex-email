@@ -9,6 +9,7 @@
  */
 
 import type * as email from "../email.js";
+import type * as guides_replyByEmail from "../guides/replyByEmail.js";
 import type * as guides_supportDesk from "../guides/supportDesk.js";
 import type * as http from "../http.js";
 import type * as probes from "../probes.js";
@@ -22,6 +23,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   email: typeof email;
+  "guides/replyByEmail": typeof guides_replyByEmail;
   "guides/supportDesk": typeof guides_supportDesk;
   http: typeof http;
   probes: typeof probes;
