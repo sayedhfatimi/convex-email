@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `cleanup({ olderThanMs, purge: true })` also deletes rows: outbound messages in a final status not updated since the cut-off (with their events and attachments), handled inbound rows (with the message each stored and its raw MIME) and orphan events. It never touches `queued` or `sending` messages, inbound mail that is received, fetched, unhandled or failed, suppressions or unsubscribes. Costs: a reply to a purged message no longer threads, a purged inbound row no longer de-duplicates a redelivery, and an `idempotencyKey` of a purged message can be used again. Without `purge`, `cleanup` is unchanged.
+- `Email.handleWebhook(ctx, request, provider, { tenant? })`: handle one provider webhook from your own `httpAction`, to filter or route requests first (for example on a shared provider account). `webhookHandler` now calls it.
+
+### Fixed
+
+- A delivery event that arrives before the send is recorded (a fast provider can report one first) is held and applied once the send is recorded, instead of being stored as an orphan and lost.
+- A provider 5xx now marks the message `deliveryAmbiguous` (the provider may have it) and is still retried.
+- `retrySend` clears `deliveryAmbiguous` when it requeues the message.
+- `retrySend` applies test mode again from the stored config and can now return `test` (the return type widens from `queued | suppressed` to `queued | suppressed | test`); nothing is sent in that case.
+- A provider acceptance that `run` could not record is recorded by its completion step; a result with no recordable provider id ends the message `failed` and `deliveryAmbiguous` (`RECORD_FAILED`) instead of leaving it `sending`.
+- A provider acceptance recorded after the message was marked `failed` without a provider id turns it `sent` and clears `deliveryAmbiguous`.
+- Resend's daily or monthly quota error fails the message at once instead of being retried.
+- Addresses containing `"` or `;` are rejected in `from`, `to`, `cc`, `bcc` and `replyTo`, before anything is stored.
+- The runtime config is stored only after the webhook is verified.
+- Resend inbound sizes given as strings accept digits only.
+
+### Security
+
+- Stored and thrown provider error text drops stack frames, signed URLs and encoded (for example base64) echoes of secrets.
+- Inbound download errors use fixed text, and response bodies that are not read are cancelled.
+
+### Documentation
+
+- Idempotency-key replays: a second `send` with the same key returns the first message whatever its content; the content is not compared.
+
 ## 0.1.1 — 2026-12-03
 
 - Docs: SES set-up explains the sandbox rule that the sender's IAM policy must also cover each verified recipient's identity (otherwise `AccessDeniedException`). The SES `Message-ID` paragraph describes the shipped behaviour: the send-time `<id@<region>.amazonses.com>` is kept, and SES's bare event id never replaces it. "Not yet verified live" is replaced by what the 2026-12-03 live tests confirmed and what is still open.

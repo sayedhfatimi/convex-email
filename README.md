@@ -227,7 +227,7 @@ Fields: `from`, `to`, `cc`, `bcc`, `replyTo` (a string or an array), `subject`, 
 
 - `inReplyTo` is a component message id or an RFC `Message-ID`. The component sets `In-Reply-To` and `References` and puts the message in the parent's thread.
 - `stream` is `"transactional"` (default) or `"bulk"`. Each has its own queue, so a newsletter cannot delay a sign-in email. A bulk send can use a second SES configuration set (`configurationSets.bulk`).
-- `idempotencyKey` is per tenant: a second `send` with the same key returns the first message's id instead of sending again, until `cleanup` with `purge: true` deletes the first message.
+- `idempotencyKey` is per tenant: a second `send` with the same key returns the first message's id instead of sending again, until `cleanup` with `purge: true` deletes the first message. The replay returns the first message whatever the second call's content: the content is not compared, so use a new key for a different message.
 - `tags` come back on `onEvent` and, for replies, on `parent.tags` in `onInbound`. Keys match `^[A-Za-z][A-Za-z0-9_-]{0,63}$`, values match `^[A-Za-z0-9_-]{1,256}$`, at most 50 tags, and the `cx_` prefix is reserved.
 - `headers` are extra headers. You cannot set structural or threading headers (`From`, `To`, `Cc`, `Bcc`, `Sender`, `Reply-To`, `Subject`, `Date`, `Return-Path`, `MIME-Version`, `Message-ID`, `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, anything `Content-*`), and each name may appear once (case-insensitive). At most 50 headers, each value up to 998 characters with no control characters. SESv2 accepts at most 15 custom headers: more than that is a permanent error from SES.
 - At most 100 recipients across `to`, `cc` and `bcc`. Addresses are lower-cased and de-duplicated. An address may not contain `"` or `;` (a send that names one throws `is not a valid address`). Recipients are sent as bare addresses (display names are not kept) in 0.1.0; the `from` display name is kept (on SES a non-ASCII one is RFC 2047 encoded).
@@ -311,7 +311,7 @@ export const retryFailedSend = mutation({
 });
 ```
 
-Delivery is at-least-once in one narrow window: if the process dies between the provider accepting a message and the component recording it, the retry sends again. Resend drops the duplicate through the `Idempotency-Key` header (the component message id); SES has no idempotency key, so on SES that window can produce a duplicate. If recording the provider's acceptance keeps failing, the message ends `failed` and `deliveryAmbiguous` (error text: "the provider may have accepted this message, but its result could not be recorded"), never stuck in `sending`; a later successful record still upgrades it to `sent`.
+Delivery is at-least-once in one narrow window: if the process dies between the provider accepting a message and the component recording it, the retry sends again. Resend drops the duplicate through the `Idempotency-Key` header (the component message id); SES has no idempotency key, so on SES that window can produce a duplicate. If the job cannot record the provider's acceptance, Workpool's completion step records it. A result with no recordable provider id ends the message `failed` and `deliveryAmbiguous` (error text: "the provider may have accepted this message, but its result could not be recorded"). Only a deterministic bug in the completion step itself, failing both inline and on Workpool's retry, could leave a message in `sending`.
 
 ## Credentials and the security model
 

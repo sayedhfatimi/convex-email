@@ -81,7 +81,10 @@ function noControl(label: string, value: string, allowTab = false) {
   }
 }
 
-/** One `@` with a non-empty local part and domain, no control or whitespace. */
+/**
+ * One `@` with a non-empty local part and domain; no control character,
+ * whitespace, `<`, `>`, `,`, `"` or `;`.
+ */
 function validAddress(a: string): boolean {
   if (hasControl(a) || /[\s<>,";]/.test(a)) return false;
   const at = a.indexOf("@");
