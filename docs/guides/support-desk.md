@@ -1,0 +1,479 @@
+# Build a support desk
+
+Mail to `support@example.com` becomes a ticket. Follow-ups join it, agents answer from your app, and the customer's answer comes back into the same ticket.
+
+This guide goes further than the README's [Build a mailbox](../../README.md#build-a-mailbox): a ticket per thread, with its own status and assignee, replies in the thread, large bodies and attachments, and spam and forged mail handled before anything acts on a message.
+
+The live demo at [convex-email.dev](https://convex-email.dev) shows the same idea: incoming mail as tickets, grouped by thread.
+
+Every code block here is copied from [`example/convex/guides/supportDesk.ts`](../../example/convex/guides/supportDesk.ts), which `bun run check` type-checks against the component's real API.
+
+## Before you start
+
+You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [What your app writes](../../README.md#what-your-app-writes), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
+
+In the samples, `mail` is the `Email` client from your `convex/email.ts`. In your app, put them in `convex/supportDesk.ts`, add the four tables to `defineSchema` under their names, and use the builders from `./_generated/server`.
+
+## How it fits together
+
+- The component receives each message, parses and cleans it, resolves its thread, and calls your `onInbound` mutation with a `threadId`.
+- Your `onInbound` mutation finds the ticket for that `threadId` (within the tenant) or opens one, and files the message on it.
+- An agent answers with `mail.send({ inReplyTo })`, which puts the reply in the same thread.
+- When the customer answers, the answer arrives with the same `threadId`, and with a `parent` naming your reply, so it lands on the same ticket.
+
+Two kinds of state stay apart. A ticket's `open`, `pending` or `closed` status, and its assignee, are fields in your table. The component's `handled` and `unhandled` only say whether your `onInbound` mutation has processed a message: a handled message can belong to an open ticket, and closing a ticket changes nothing in the component.
+
+## The tables
+
+Four tables of your own: tickets, the messages on them, a spam folder, and a person's decisions on held mail.
+
+```ts
+const vTicketStatus = v.union(
+  v.literal("open"), // waiting for an agent
+  v.literal("pending"), // waiting for the customer
+  v.literal("closed"),
+);
+
+/** One ticket per thread. Add it to `defineSchema` as `supportTickets`. */
+export const supportTickets = defineTable({
+  tenant: v.optional(v.string()),
+  threadId: v.string(),
+  customer: v.string(), // the address that opened the ticket, lower-cased
+  subject: v.string(),
+  status: vTicketStatus,
+  assignee: v.optional(v.string()), // the agent's identity `subject`
+  latestFromCustomer: v.string(), // the message an agent's reply answers
+  lastMessageAt: v.number(),
+})
+  .index("by_thread", ["tenant", "threadId"])
+  .index("by_status", ["tenant", "status", "lastMessageAt"]);
+
+/** Every message on a ticket, both ways. */
+export const supportMessages = defineTable({
+  ticketId: v.id("supportTickets"),
+  messageId: v.string(), // the component's message id
+  direction: v.union(v.literal("inbound"), v.literal("outbound")),
+  from: v.string(),
+  agent: v.optional(v.string()), // who sent an outbound reply
+  verified: v.boolean(), // passed the trust rule (inbound) or sent by us
+  text: v.optional(v.string()), // absent when the body came by reference
+  bodyByReference: v.boolean(),
+  attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
+  at: v.number(),
+}).index("by_ticket", ["ticketId", "at"]);
+
+/** Mail set aside as spam: enough to find a false positive. */
+export const supportSpam = defineTable({
+  tenant: v.optional(v.string()),
+  messageId: v.string(),
+  from: v.string(),
+  subject: v.string(),
+  reason: v.string(),
+  at: v.number(),
+}).index("by_tenant", ["tenant", "at"]);
+
+const vOutcome = v.union(v.literal("ticket"), v.literal("spam"));
+
+/** A person's decision on a held message, read when it is processed again. */
+export const supportReviews = defineTable({
+  messageId: v.string(),
+  outcome: vOutcome,
+}).index("by_message", ["messageId"]);
+```
+
+A ticket is keyed by `tenant` and `threadId`: the component threads within a tenant, and a thread id is a Message-ID, so two tenants can hold the same one.
+
+`latestFromCustomer` is the component message id of the customer's latest verified message. Replies answer it, so a reply never goes to someone who only joined the thread.
+
+## Filing incoming mail
+
+Set this mutation as `onInbound` in your `Email` options (`onInbound: internal.supportDesk.fileSupportMail` when the file is `convex/supportDesk.ts`).
+
+```ts
+/** Set as `onInbound` in the `Email` options. */
+export const fileSupportMail = internalMutation({
+  args: vInboundForApp,
+  handler: async (ctx, m): Promise<{ handled: boolean; note?: string }> => {
+    const review = await ctx.db
+      .query("supportReviews")
+      .withIndex("by_message", (q) => q.eq("messageId", m.messageId))
+      .unique();
+    if (review) await ctx.db.delete(review._id);
+
+    // Forged, or a person called it spam: keep a note and let it go. Handled,
+    // so the retention purge deletes the component's copy.
+    if (m.verdicts.dmarc === "fail" || review?.outcome === "spam") {
+      await ctx.db.insert("supportSpam", {
+        tenant: m.tenant,
+        messageId: m.messageId,
+        from: m.from.address,
+        subject: m.subject,
+        reason: review ? "marked as spam" : "DMARC failed",
+        at: Date.now(),
+      });
+      return { handled: true, note: "spam" };
+    }
+
+    const ticket = await ctx.db
+      .query("supportTickets")
+      .withIndex("by_thread", (q) =>
+        q.eq("tenant", m.tenant).eq("threadId", m.threadId),
+      )
+      .unique();
+    const sender = m.from.address.toLowerCase();
+
+    if (ticket === null) {
+      // A new ticket needs a DMARC pass, or a person who looked at it.
+      if (m.verdicts.dmarc !== "pass" && review?.outcome !== "ticket") {
+        // Not handled: it waits in `listUnhandled` for a person, and the
+        // component keeps it until someone acts.
+        return { handled: false, note: "new sender without a DMARC pass" };
+      }
+      const ticketId = await ctx.db.insert("supportTickets", {
+        tenant: m.tenant,
+        threadId: m.threadId,
+        customer: sender,
+        subject: m.subject,
+        status: "open",
+        latestFromCustomer: m.messageId,
+        lastMessageAt: Date.now(),
+      });
+      await fileMessage(ctx, ticketId, m, true);
+      return { handled: true };
+    }
+
+    // A follow-up. Anyone who quotes the thread's Message-ID joins it, so it
+    // changes the ticket only when DMARC passed and it comes from the
+    // customer: a recipient of the mail it answers, or the address that
+    // opened the ticket when it answers no mail of ours.
+    const fromCustomer = m.parent
+      ? m.parent.senderWasRecipient
+      : sender === ticket.customer;
+    const verified = m.verdicts.dmarc === "pass" && fromCustomer;
+    await fileMessage(ctx, ticket._id, m, verified);
+    if (!verified) {
+      return { handled: true, note: "filed unverified; ticket unchanged" };
+    }
+    await ctx.db.patch(ticket._id, {
+      status: "open", // reopens a pending or closed ticket
+      latestFromCustomer: m.messageId,
+      lastMessageAt: Date.now(),
+    });
+    return { handled: true };
+  },
+});
+
+async function fileMessage(
+  ctx: GenericMutationCtx<DataModel>,
+  ticketId: GenericId<"supportTickets">,
+  m: InboundForApp,
+  verified: boolean,
+): Promise<void> {
+  await ctx.db.insert("supportMessages", {
+    ticketId,
+    messageId: m.messageId,
+    direction: "inbound",
+    from: m.from.address,
+    verified,
+    // Absent when the body is over 256 KiB: read it with `messageBody`.
+    text: m.text,
+    bodyByReference: m.bodyByReference,
+    attachments: m.attachments.map(({ id, filename }) => ({ id, filename })),
+    at: Date.now(),
+  });
+}
+```
+
+What it does with each message:
+
+- **DMARC failed:** forged. It goes in the spam folder and is handled.
+- **New thread, DMARC passed:** it opens a ticket.
+- **New thread, no DMARC pass** (any other verdict, such as `none` or `temperror`, or no verdict at all): it is held for a person, unhandled.
+- **Follow-up on an existing ticket:** it is filed on the ticket. It reopens the ticket only when it is verified; otherwise it is filed as unverified and the ticket is left as it was.
+
+`text` is stored with the message so your ticket view can show it without an action. A message whose text and HTML together are over 256 KiB arrives with `bodyByReference: true` and no `text`; read it with `messageBody` below. HTML-only mail has `text` derived from its HTML (`textFromHtml`).
+
+## Who may open or change a ticket
+
+Threading follows the `In-Reply-To` and `References` headers the sender wrote, so anyone who quotes a thread's Message-ID joins it. The trust rule decides what a message is allowed to do:
+
+- **A new ticket** needs `verdicts.dmarc === "pass"`: the sender's domain vouches for the `From` address. A customer's first email answers none of your mail, so it has no `parent`, and DMARC is the only check there is.
+- **A reply to your mail** (it has a `parent`) changes a ticket only with a DMARC pass and `parent.senderWasRecipient`: the sender was one of the recipients of the mail it answers. Without that check, anyone who saw your reply's Message-ID could reopen the ticket.
+- **A follow-up that answers none of your mail** (the customer writing again in their own thread) changes a ticket only with a DMARC pass and the same address that opened the ticket.
+
+An unverified message is still filed, with `verified: false`, so an agent can read it. Show it marked as unverified, and never take an address, a ticket id or an instruction from it.
+
+A domain without a DMARC record never gets a pass. Mail from it is held before it opens a ticket, and its later replies are filed unverified and do not reopen the ticket: show unverified messages on pending tickets too, or an agent can miss an answer, and reopen the ticket by hand with `setStatus`.
+
+`parent.tags` are the tags you set when you sent the original. This guide finds tickets by `threadId` and does not need them; if you read them, read them only when `senderWasRecipient` is true.
+
+## Spam and held mail: handled or unhandled
+
+Returning `handled: false`, or throwing, keeps the component's copy `unhandled`. It shows in `listUnhandled` for a person to look at, `retryInbound` runs it through `onInbound` again, and `cleanup` never purges it: its body, attachments and row stay until someone acts.
+
+So use `handled: false` only for mail a person must look at. Here that is a new sender without a DMARC pass, which may well be a real customer.
+
+For mail you just want gone, store it in your own table as spam and return `handled: true`, as `fileSupportMail` does for a DMARC fail. The component's copy is then handled, and the retention `cleanup` deletes its body and attachments, and with `purge: true` the message itself (see [Housekeeping](../../README.md#housekeeping)). Your spam row keeps the sender and subject, so a false positive can still be found.
+
+The README's own [`fileInbound` sample](../../README.md#build-a-mailbox) returns `handled: false` on a DMARC fail. That keeps every forged message until a person deals with it; this guide drops forged mail instead. Choose the README's way if a person must see every forged message, for example because forwarding and mailing lists can break DMARC for real customers.
+
+## Auth and tenants
+
+The component's `get`, `inboundBody`, `attachmentUrl` and `listUnhandled` take bare ids or a tenant you pass, and the component has no notion of users. Your public functions decide who may see what. These two helpers stand in for your own rules:
+
+```ts
+/** Your app's rule for who may work tickets: here, anyone signed in. */
+async function requireAgent(ctx: { auth: Auth }): Promise<UserIdentity> {
+  const agent = await ctx.auth.getUserIdentity();
+  if (!agent) throw new Error("not signed in");
+  return agent;
+}
+
+/** Your app's rule for tenants: here, a `tenant` claim on the identity. */
+function requireTenant(agent: UserIdentity, tenant: string | undefined): void {
+  if (agent.tenant !== tenant) throw new Error("not your tenant");
+}
+```
+
+Every public query, mutation and action below calls `requireAgent`, then `requireTenant`: against the ticket's own tenant when it loads a ticket, against the component message's tenant when it reads a body or an attachment, and against the tenant argument when it lists. A single-tenant app has no tenant, and the check passes when the identity has no `tenant` claim either.
+
+The tenant here is the one the component stored. With per-tenant webhook routes, or SES, that is the route's tenant. On one shared Resend account mounted with one account-level route, inbound mail arrives with no tenant (see [Tenants](../../README.md#tenants)); an app that serves several customers from such an account works out the tenant from the recipient address in its own code instead.
+
+## The agent's screens
+
+A list of tickets by status, one ticket with its messages, and the two fields the app owns, assignee and status:
+
+```ts
+/** The newest tickets in one status. */
+export const tickets = query({
+  args: { tenant: v.optional(v.string()), status: vTicketStatus },
+  handler: async (ctx, { tenant, status }) => {
+    requireTenant(await requireAgent(ctx), tenant);
+    return await ctx.db
+      .query("supportTickets")
+      .withIndex("by_status", (q) =>
+        q.eq("tenant", tenant).eq("status", status),
+      )
+      .order("desc")
+      .take(50);
+  },
+});
+
+/** One ticket and its messages, oldest first. */
+export const ticket = query({
+  args: { ticketId: v.id("supportTickets") },
+  handler: async (ctx, { ticketId }) => {
+    const agent = await requireAgent(ctx);
+    const ticket = await ctx.db.get(ticketId);
+    if (!ticket) throw new Error("no such ticket");
+    requireTenant(agent, ticket.tenant);
+    const messages = await ctx.db
+      .query("supportMessages")
+      .withIndex("by_ticket", (q) => q.eq("ticketId", ticketId))
+      .take(200);
+    return { ticket, messages };
+  },
+});
+
+/** Take a ticket, or give it back with `take: false`. */
+export const assign = mutation({
+  args: { ticketId: v.id("supportTickets"), take: v.boolean() },
+  handler: async (ctx, { ticketId, take }): Promise<void> => {
+    const agent = await requireAgent(ctx);
+    const ticket = await ctx.db.get(ticketId);
+    if (!ticket) throw new Error("no such ticket");
+    requireTenant(agent, ticket.tenant);
+    await ctx.db.patch(ticketId, {
+      assignee: take ? agent.subject : undefined,
+    });
+  },
+});
+
+/** Close a ticket, or reopen it by hand. */
+export const setStatus = mutation({
+  args: { ticketId: v.id("supportTickets"), status: vTicketStatus },
+  handler: async (ctx, { ticketId, status }): Promise<void> => {
+    const agent = await requireAgent(ctx);
+    const ticket = await ctx.db.get(ticketId);
+    if (!ticket) throw new Error("no such ticket");
+    requireTenant(agent, ticket.tenant);
+    await ctx.db.patch(ticketId, { status });
+  },
+});
+```
+
+`assign` takes the ticket for the signed-in agent. To assign a ticket to someone else, check in your own users table that they are an agent of the same tenant first.
+
+## Replying in the thread
+
+```ts
+/** Answer the customer in the ticket's thread. */
+export const reply = mutation({
+  args: { ticketId: v.id("supportTickets"), text: v.string() },
+  handler: async (ctx, { ticketId, text }): Promise<string> => {
+    const agent = await requireAgent(ctx);
+    const ticket = await ctx.db.get(ticketId);
+    if (!ticket) throw new Error("no such ticket");
+    requireTenant(agent, ticket.tenant);
+    // Answer the customer's latest verified message, never an unverified
+    // one: its sender could be anyone who quoted the thread's Message-ID.
+    const original = await mail.get(ctx, ticket.latestFromCustomer);
+    if (!original) throw new Error("the customer's message is gone");
+    const subject = /^re:/i.test(original.subject)
+      ? original.subject
+      : `Re: ${original.subject}`;
+    const id = await mail.send(ctx, {
+      from: "Support <support@example.com>",
+      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      subject,
+      text,
+      // Sets In-Reply-To and References, and joins the ticket's thread.
+      inReplyTo: original.id,
+      tenant: ticket.tenant,
+    });
+    await ctx.db.insert("supportMessages", {
+      ticketId,
+      messageId: id,
+      direction: "outbound",
+      from: "support@example.com",
+      agent: agent.subject,
+      verified: true,
+      text,
+      bodyByReference: false,
+      attachments: [],
+      at: Date.now(),
+    });
+    await ctx.db.patch(ticketId, {
+      status: "pending",
+      lastMessageAt: Date.now(),
+    });
+    return id;
+  },
+});
+```
+
+`inReplyTo` takes the component message id of the customer's message. The component sets `In-Reply-To` and `References` from it and puts the reply in the same thread. Without it, the reply would start a new thread, and the customer's answer would open a new ticket.
+
+The reply goes to the customer message's `Reply-To` when it has one, otherwise to its `From`. When the customer answers, the answer carries the same `threadId`, and its `parent` is your reply, with `senderWasRecipient: true` because they were its recipient. `fileSupportMail` files it on the ticket and sets it back to `open`.
+
+The reply only queues the message: `send` returns its id at once, and delivery happens in the background. While the component is in test mode, only allowlisted addresses really receive it.
+
+## Large bodies and attachments
+
+```ts
+/** The full body, text and cleaned HTML, read from storage. */
+export const messageBody = action({
+  args: { messageId: v.string() },
+  handler: async (
+    ctx,
+    { messageId },
+  ): Promise<{ text?: string; html?: string }> => {
+    const agent = await requireAgent(ctx);
+    const message = await mail.get(ctx, messageId);
+    if (!message) throw new Error("no such message");
+    requireTenant(agent, message.tenant);
+    return await mail.inboundBody(ctx, messageId);
+  },
+});
+
+/** A short-lived download URL for one attachment. */
+export const attachmentLink = query({
+  args: { messageId: v.string(), attachmentId: v.string() },
+  handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
+    const agent = await requireAgent(ctx);
+    const message = await mail.get(ctx, messageId);
+    if (!message) throw new Error("no such message");
+    requireTenant(agent, message.tenant);
+    if (!message.attachments.some((a) => a.id === attachmentId)) {
+      throw new Error("not an attachment of this message");
+    }
+    return await mail.attachmentUrl(ctx, attachmentId);
+  },
+});
+```
+
+`inboundBody` reads from file storage, so it needs an action. Use it for a message stored with `bodyByReference: true`, or to show the HTML. The HTML is cleaned with an allow-list, but remote images are kept and flagged (`data-remote-image`): block them by default.
+
+`attachmentUrl` returns a short-lived URL from the deployment's storage origin, served with the sender's content type. Link to it; never open it on an origin that holds your session.
+
+## Reviewing held mail and spam
+
+A review screen for held mail: an agent decides whether a held message opens a ticket or is spam, then runs it through `onInbound` again.
+
+```ts
+/** How much of the held queue the review screen shows and acts on. */
+const QUEUE = 50;
+
+/** Mail held for a person: unhandled (no DMARC pass) or failed. */
+export const heldMail = query({
+  args: { tenant: v.optional(v.string()) },
+  handler: async (ctx, { tenant }) => {
+    requireTenant(await requireAgent(ctx), tenant);
+    return await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+  },
+});
+
+/** A person's decision on a held message: open a ticket, or spam. */
+export const review = mutation({
+  args: {
+    tenant: v.optional(v.string()),
+    inboundId: v.string(),
+    outcome: vOutcome,
+  },
+  handler: async (ctx, { tenant, inboundId, outcome }): Promise<void> => {
+    requireTenant(await requireAgent(ctx), tenant);
+    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    const row = held.find((r) => r.id === inboundId);
+    if (!row?.messageId) throw new Error("not a held message of this tenant");
+    const messageId = row.messageId;
+    const existing = await ctx.db
+      .query("supportReviews")
+      .withIndex("by_message", (q) => q.eq("messageId", messageId))
+      .unique();
+    if (existing) await ctx.db.patch(existing._id, { outcome });
+    else await ctx.db.insert("supportReviews", { messageId, outcome });
+  },
+});
+
+/** Run a held message through `onInbound` again, after `review`. */
+export const processAgain = action({
+  args: { tenant: v.optional(v.string()), inboundId: v.string() },
+  handler: async (ctx, { tenant, inboundId }) => {
+    requireTenant(await requireAgent(ctx), tenant);
+    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    if (!held.some((r) => r.id === inboundId)) {
+      throw new Error("not a held message of this tenant");
+    }
+    return await mail.retryInbound(ctx, inboundId);
+  },
+});
+
+/** The spam folder, newest first. */
+export const spam = query({
+  args: { tenant: v.optional(v.string()) },
+  handler: async (ctx, { tenant }) => {
+    requireTenant(await requireAgent(ctx), tenant);
+    return await ctx.db
+      .query("supportSpam")
+      .withIndex("by_tenant", (q) => q.eq("tenant", tenant))
+      .order("desc")
+      .take(50);
+  },
+});
+```
+
+The flow for one held message:
+
+1. `heldMail` lists the tenant's unhandled and failed mail.
+2. `review` records the decision, keyed by the component message id.
+3. `processAgain` calls `retryInbound`, which calls `fileSupportMail` again. It reads the decision, deletes it, and either opens a ticket (or, if one was opened for the thread in the meantime, files the message on it) or files the message as spam. Either way the message is now handled, and the retention `cleanup` can remove it.
+
+`review` and `processAgain` only act on a row they find in the tenant's own queue, so an agent can't act on another tenant's mail by guessing an id. A `failed` row (the provider fetch gave up) has no message yet, so it can't be reviewed: `processAgain` fetches it again.
+
+## Retention
+
+`cleanup` deletes the component's stored bodies and attachment files after its cut-off, and with `purge: true` handled messages too (see [Housekeeping](../../README.md#housekeeping)). Your tickets and the text you stored stay, because they are in your tables.
+
+- A message over 256 KiB has no text in your table, so its body is gone once `cleanup` reaches it. Store what you need to keep.
+- `reply` answers `latestFromCustomer` through `mail.get`. After `purge` deletes that message, `reply` throws "the customer's message is gone". Keep the purge cut-off longer than a ticket stays open.
+- A customer's answer to a purged message of yours gets no `parent` and may not join its thread (see Housekeeping), so it can open a new ticket instead of reopening the old one.

@@ -1,0 +1,408 @@
+/**
+ * Every code sample in `docs/guides/support-desk.md` is copied from this file,
+ * so the guide is type-checked against the real API by `bun run check`.
+ * Nothing here is called by the example app itself.
+ */
+import {
+  type Auth,
+  type DataModelFromSchemaDefinition,
+  defineTable,
+  type GenericMutationCtx,
+  internalMutationGeneric,
+  type MutationBuilder,
+  mutationGeneric,
+  type QueryBuilder,
+  queryGeneric,
+  type SchemaDefinition,
+  type UserIdentity,
+} from "convex/server";
+import { type GenericId, v } from "convex/values";
+import {
+  type InboundForApp,
+  vInboundForApp,
+} from "../../../src/client/index.js";
+import { action } from "../_generated/server";
+import { mail } from "../email";
+
+// Not in the guide. This app's generated data model does not have the tables
+// below, so the builders are typed here with them, as an app's own
+// `./_generated/server` types them once the tables are in its schema.
+type DataModel = DataModelFromSchemaDefinition<
+  SchemaDefinition<
+    {
+      supportTickets: typeof supportTickets;
+      supportMessages: typeof supportMessages;
+      supportSpam: typeof supportSpam;
+      supportReviews: typeof supportReviews;
+    },
+    true
+  >
+>;
+const query = queryGeneric as QueryBuilder<DataModel, "public">;
+const mutation = mutationGeneric as MutationBuilder<DataModel, "public">;
+const internalMutation = internalMutationGeneric as MutationBuilder<
+  DataModel,
+  "internal"
+>;
+
+// --- Tables -------------------------------------------------------------------
+
+const vTicketStatus = v.union(
+  v.literal("open"), // waiting for an agent
+  v.literal("pending"), // waiting for the customer
+  v.literal("closed"),
+);
+
+/** One ticket per thread. Add it to `defineSchema` as `supportTickets`. */
+export const supportTickets = defineTable({
+  tenant: v.optional(v.string()),
+  threadId: v.string(),
+  customer: v.string(), // the address that opened the ticket, lower-cased
+  subject: v.string(),
+  status: vTicketStatus,
+  assignee: v.optional(v.string()), // the agent's identity `subject`
+  latestFromCustomer: v.string(), // the message an agent's reply answers
+  lastMessageAt: v.number(),
+})
+  .index("by_thread", ["tenant", "threadId"])
+  .index("by_status", ["tenant", "status", "lastMessageAt"]);
+
+/** Every message on a ticket, both ways. */
+export const supportMessages = defineTable({
+  ticketId: v.id("supportTickets"),
+  messageId: v.string(), // the component's message id
+  direction: v.union(v.literal("inbound"), v.literal("outbound")),
+  from: v.string(),
+  agent: v.optional(v.string()), // who sent an outbound reply
+  verified: v.boolean(), // passed the trust rule (inbound) or sent by us
+  text: v.optional(v.string()), // absent when the body came by reference
+  bodyByReference: v.boolean(),
+  attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
+  at: v.number(),
+}).index("by_ticket", ["ticketId", "at"]);
+
+/** Mail set aside as spam: enough to find a false positive. */
+export const supportSpam = defineTable({
+  tenant: v.optional(v.string()),
+  messageId: v.string(),
+  from: v.string(),
+  subject: v.string(),
+  reason: v.string(),
+  at: v.number(),
+}).index("by_tenant", ["tenant", "at"]);
+
+const vOutcome = v.union(v.literal("ticket"), v.literal("spam"));
+
+/** A person's decision on a held message, read when it is processed again. */
+export const supportReviews = defineTable({
+  messageId: v.string(),
+  outcome: vOutcome,
+}).index("by_message", ["messageId"]);
+
+// --- Inbound: a ticket per thread -----------------------------------------------
+
+/** Set as `onInbound` in the `Email` options. */
+export const fileSupportMail = internalMutation({
+  args: vInboundForApp,
+  handler: async (ctx, m): Promise<{ handled: boolean; note?: string }> => {
+    const review = await ctx.db
+      .query("supportReviews")
+      .withIndex("by_message", (q) => q.eq("messageId", m.messageId))
+      .unique();
+    if (review) await ctx.db.delete(review._id);
+
+    // Forged, or a person called it spam: keep a note and let it go. Handled,
+    // so the retention purge deletes the component's copy.
+    if (m.verdicts.dmarc === "fail" || review?.outcome === "spam") {
+      await ctx.db.insert("supportSpam", {
+        tenant: m.tenant,
+        messageId: m.messageId,
+        from: m.from.address,
+        subject: m.subject,
+        reason: review ? "marked as spam" : "DMARC failed",
+        at: Date.now(),
+      });
+      return { handled: true, note: "spam" };
+    }
+
+    const ticket = await ctx.db
+      .query("supportTickets")
+      .withIndex("by_thread", (q) =>
+        q.eq("tenant", m.tenant).eq("threadId", m.threadId),
+      )
+      .unique();
+    const sender = m.from.address.toLowerCase();
+
+    if (ticket === null) {
+      // A new ticket needs a DMARC pass, or a person who looked at it.
+      if (m.verdicts.dmarc !== "pass" && review?.outcome !== "ticket") {
+        // Not handled: it waits in `listUnhandled` for a person, and the
+        // component keeps it until someone acts.
+        return { handled: false, note: "new sender without a DMARC pass" };
+      }
+      const ticketId = await ctx.db.insert("supportTickets", {
+        tenant: m.tenant,
+        threadId: m.threadId,
+        customer: sender,
+        subject: m.subject,
+        status: "open",
+        latestFromCustomer: m.messageId,
+        lastMessageAt: Date.now(),
+      });
+      await fileMessage(ctx, ticketId, m, true);
+      return { handled: true };
+    }
+
+    // A follow-up. Anyone who quotes the thread's Message-ID joins it, so it
+    // changes the ticket only when DMARC passed and it comes from the
+    // customer: a recipient of the mail it answers, or the address that
+    // opened the ticket when it answers no mail of ours.
+    const fromCustomer = m.parent
+      ? m.parent.senderWasRecipient
+      : sender === ticket.customer;
+    const verified = m.verdicts.dmarc === "pass" && fromCustomer;
+    await fileMessage(ctx, ticket._id, m, verified);
+    if (!verified) {
+      return { handled: true, note: "filed unverified; ticket unchanged" };
+    }
+    await ctx.db.patch(ticket._id, {
+      status: "open", // reopens a pending or closed ticket
+      latestFromCustomer: m.messageId,
+      lastMessageAt: Date.now(),
+    });
+    return { handled: true };
+  },
+});
+
+async function fileMessage(
+  ctx: GenericMutationCtx<DataModel>,
+  ticketId: GenericId<"supportTickets">,
+  m: InboundForApp,
+  verified: boolean,
+): Promise<void> {
+  await ctx.db.insert("supportMessages", {
+    ticketId,
+    messageId: m.messageId,
+    direction: "inbound",
+    from: m.from.address,
+    verified,
+    // Absent when the body is over 256 KiB: read it with `messageBody`.
+    text: m.text,
+    bodyByReference: m.bodyByReference,
+    attachments: m.attachments.map(({ id, filename }) => ({ id, filename })),
+    at: Date.now(),
+  });
+}
+
+// --- Auth: the app's own rules ----------------------------------------------------
+
+/** Your app's rule for who may work tickets: here, anyone signed in. */
+async function requireAgent(ctx: { auth: Auth }): Promise<UserIdentity> {
+  const agent = await ctx.auth.getUserIdentity();
+  if (!agent) throw new Error("not signed in");
+  return agent;
+}
+
+/** Your app's rule for tenants: here, a `tenant` claim on the identity. */
+function requireTenant(agent: UserIdentity, tenant: string | undefined): void {
+  if (agent.tenant !== tenant) throw new Error("not your tenant");
+}
+
+// --- The agent's screens ------------------------------------------------------------
+
+/** The newest tickets in one status. */
+export const tickets = query({
+  args: { tenant: v.optional(v.string()), status: vTicketStatus },
+  handler: async (ctx, { tenant, status }) => {
+    requireTenant(await requireAgent(ctx), tenant);
+    return await ctx.db
+      .query("supportTickets")
+      .withIndex("by_status", (q) =>
+        q.eq("tenant", tenant).eq("status", status),
+      )
+      .order("desc")
+      .take(50);
+  },
+});
+
+/** One ticket and its messages, oldest first. */
+export const ticket = query({
+  args: { ticketId: v.id("supportTickets") },
+  handler: async (ctx, { ticketId }) => {
+    const agent = await requireAgent(ctx);
+    const ticket = await ctx.db.get(ticketId);
+    if (!ticket) throw new Error("no such ticket");
+    requireTenant(agent, ticket.tenant);
+    const messages = await ctx.db
+      .query("supportMessages")
+      .withIndex("by_ticket", (q) => q.eq("ticketId", ticketId))
+      .take(200);
+    return { ticket, messages };
+  },
+});
+
+/** Take a ticket, or give it back with `take: false`. */
+export const assign = mutation({
+  args: { ticketId: v.id("supportTickets"), take: v.boolean() },
+  handler: async (ctx, { ticketId, take }): Promise<void> => {
+    const agent = await requireAgent(ctx);
+    const ticket = await ctx.db.get(ticketId);
+    if (!ticket) throw new Error("no such ticket");
+    requireTenant(agent, ticket.tenant);
+    await ctx.db.patch(ticketId, {
+      assignee: take ? agent.subject : undefined,
+    });
+  },
+});
+
+/** Close a ticket, or reopen it by hand. */
+export const setStatus = mutation({
+  args: { ticketId: v.id("supportTickets"), status: vTicketStatus },
+  handler: async (ctx, { ticketId, status }): Promise<void> => {
+    const agent = await requireAgent(ctx);
+    const ticket = await ctx.db.get(ticketId);
+    if (!ticket) throw new Error("no such ticket");
+    requireTenant(agent, ticket.tenant);
+    await ctx.db.patch(ticketId, { status });
+  },
+});
+
+// --- Replying ------------------------------------------------------------------------
+
+/** Answer the customer in the ticket's thread. */
+export const reply = mutation({
+  args: { ticketId: v.id("supportTickets"), text: v.string() },
+  handler: async (ctx, { ticketId, text }): Promise<string> => {
+    const agent = await requireAgent(ctx);
+    const ticket = await ctx.db.get(ticketId);
+    if (!ticket) throw new Error("no such ticket");
+    requireTenant(agent, ticket.tenant);
+    // Answer the customer's latest verified message, never an unverified
+    // one: its sender could be anyone who quoted the thread's Message-ID.
+    const original = await mail.get(ctx, ticket.latestFromCustomer);
+    if (!original) throw new Error("the customer's message is gone");
+    const subject = /^re:/i.test(original.subject)
+      ? original.subject
+      : `Re: ${original.subject}`;
+    const id = await mail.send(ctx, {
+      from: "Support <support@example.com>",
+      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      subject,
+      text,
+      // Sets In-Reply-To and References, and joins the ticket's thread.
+      inReplyTo: original.id,
+      tenant: ticket.tenant,
+    });
+    await ctx.db.insert("supportMessages", {
+      ticketId,
+      messageId: id,
+      direction: "outbound",
+      from: "support@example.com",
+      agent: agent.subject,
+      verified: true,
+      text,
+      bodyByReference: false,
+      attachments: [],
+      at: Date.now(),
+    });
+    await ctx.db.patch(ticketId, {
+      status: "pending",
+      lastMessageAt: Date.now(),
+    });
+    return id;
+  },
+});
+
+// --- Bodies and attachments -----------------------------------------------------
+
+/** The full body, text and cleaned HTML, read from storage. */
+export const messageBody = action({
+  args: { messageId: v.string() },
+  handler: async (
+    ctx,
+    { messageId },
+  ): Promise<{ text?: string; html?: string }> => {
+    const agent = await requireAgent(ctx);
+    const message = await mail.get(ctx, messageId);
+    if (!message) throw new Error("no such message");
+    requireTenant(agent, message.tenant);
+    return await mail.inboundBody(ctx, messageId);
+  },
+});
+
+/** A short-lived download URL for one attachment. */
+export const attachmentLink = query({
+  args: { messageId: v.string(), attachmentId: v.string() },
+  handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
+    const agent = await requireAgent(ctx);
+    const message = await mail.get(ctx, messageId);
+    if (!message) throw new Error("no such message");
+    requireTenant(agent, message.tenant);
+    if (!message.attachments.some((a) => a.id === attachmentId)) {
+      throw new Error("not an attachment of this message");
+    }
+    return await mail.attachmentUrl(ctx, attachmentId);
+  },
+});
+
+// --- Held mail and spam ----------------------------------------------------------
+
+/** How much of the held queue the review screen shows and acts on. */
+const QUEUE = 50;
+
+/** Mail held for a person: unhandled (no DMARC pass) or failed. */
+export const heldMail = query({
+  args: { tenant: v.optional(v.string()) },
+  handler: async (ctx, { tenant }) => {
+    requireTenant(await requireAgent(ctx), tenant);
+    return await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+  },
+});
+
+/** A person's decision on a held message: open a ticket, or spam. */
+export const review = mutation({
+  args: {
+    tenant: v.optional(v.string()),
+    inboundId: v.string(),
+    outcome: vOutcome,
+  },
+  handler: async (ctx, { tenant, inboundId, outcome }): Promise<void> => {
+    requireTenant(await requireAgent(ctx), tenant);
+    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    const row = held.find((r) => r.id === inboundId);
+    if (!row?.messageId) throw new Error("not a held message of this tenant");
+    const messageId = row.messageId;
+    const existing = await ctx.db
+      .query("supportReviews")
+      .withIndex("by_message", (q) => q.eq("messageId", messageId))
+      .unique();
+    if (existing) await ctx.db.patch(existing._id, { outcome });
+    else await ctx.db.insert("supportReviews", { messageId, outcome });
+  },
+});
+
+/** Run a held message through `onInbound` again, after `review`. */
+export const processAgain = action({
+  args: { tenant: v.optional(v.string()), inboundId: v.string() },
+  handler: async (ctx, { tenant, inboundId }) => {
+    requireTenant(await requireAgent(ctx), tenant);
+    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    if (!held.some((r) => r.id === inboundId)) {
+      throw new Error("not a held message of this tenant");
+    }
+    return await mail.retryInbound(ctx, inboundId);
+  },
+});
+
+/** The spam folder, newest first. */
+export const spam = query({
+  args: { tenant: v.optional(v.string()) },
+  handler: async (ctx, { tenant }) => {
+    requireTenant(await requireAgent(ctx), tenant);
+    return await ctx.db
+      .query("supportSpam")
+      .withIndex("by_tenant", (q) => q.eq("tenant", tenant))
+      .order("desc")
+      .take(50);
+  },
+});
