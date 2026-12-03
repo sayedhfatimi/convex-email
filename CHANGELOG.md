@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 — 2026-12-03
 
 Upgrading from 0.1.1: the schema changes are additive (optional fields and new indexes), so no data migration is needed.
 
