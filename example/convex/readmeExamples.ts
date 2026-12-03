@@ -403,15 +403,14 @@ export const readBody = internalAction({
 });
 
 /** Hand in a raw RFC 822 message the app already holds. */
-export const receiveFromRouter = action({
+export const receiveFromRouter = internalAction({
   args: { mime: v.bytes() },
   handler: async (ctx, { mime }): Promise<string> =>
-    await mail.receiveRaw(ctx, {
-      mime,
-      source: "console-router",
-      // Omit `verdicts` to fall back to a trusted Authentication-Results header.
-      verdicts: { spf: "pass", dkim: "pass", dmarc: "pass" },
-    }),
+    // Call this from your own authenticated route or function, the one that
+    // actually receives the raw message. `verdicts` is omitted on purpose: the
+    // component then reads a trusted Authentication-Results header, or records
+    // no verdict. Pass `verdicts` only if your own router computed them.
+    await mail.receiveRaw(ctx, { mime, source: "console-router" }),
 });
 
 /**
@@ -470,24 +469,31 @@ export const resubscribe = internalMutation({
  */
 export const filteredResendWebhook = httpAction(async (ctx, request) => {
   // Read the body for your own check from a clone: a body can be read once.
-  const event: {
-    data?: {
-      from?: string;
-      to?: string | string[];
-      received_for?: string | string[];
-    };
-  } = await request.clone().json();
-  const list = (x?: string | string[]) => (Array.isArray(x) ? x : x ? [x] : []);
-  // `Name <a@b>` or `a@b`; the domain must match exactly (not `evil-mail...`).
-  const atMyDomain = (a: string) =>
-    (/<([^<>]*)>\s*$/.exec(a)?.[1] ?? a)
-      .trim()
-      .toLowerCase()
-      .endsWith("@mail.example.com");
+  // A body that is not JSON, or is `null`, is dropped rather than a 500.
+  const event: unknown = await request
+    .clone()
+    .json()
+    .catch(() => null);
+  const data = (event as { data?: Record<string, unknown> } | null)?.data;
+  // Your sending domains and your `ownDomains` (receiving domains).
+  const myDomains = ["example.com"];
+  const list = (x: unknown): unknown[] => (Array.isArray(x) ? x : [x]);
+  // `Name <a@b>` or `a@b`; the domain must match exactly (not `evil-example.com`).
+  const atMyDomain = (a: unknown) => {
+    if (typeof a !== "string") return false;
+    const addr = (/<([^<>]*)>\s*$/.exec(a)?.[1] ?? a).trim().toLowerCase();
+    return myDomains.some((d) => addr.endsWith(`@${d}`));
+  };
   // Sent, delivered, bounced and complained events name you in `from`; inbound
-  // mail names you in `to` or `received_for`.
-  const { from, to, received_for } = event.data ?? {};
-  const mine = [from, to, received_for].flatMap(list).some(atMyDomain);
+  // mail names you in `to`, `cc` or `bcc` (the adapter accepts all three).
+  const fields = [
+    data?.from,
+    data?.to,
+    data?.cc,
+    data?.bcc,
+    data?.received_for,
+  ];
+  const mine = fields.flatMap(list).some(atMyDomain);
   if (!mine) return new Response("ignored", { status: 200 });
   return await mail.handleWebhook(ctx, request, "resend");
 });

@@ -93,7 +93,8 @@ export default defineSchema({
      * Outbound only: set when a send may have reached the provider without a
      * recorded acceptance (an exception, a provider 5xx, or RECORD_FAILED).
      * `retrySend` then needs `force`; it is cleared when `retrySend` requeues
-     * the message. It can stay set on a message that later reached `sent`
+     * the message, and when a late recorded acceptance upgrades a `failed`
+     * message that had no `providerId` (`recordSent`). It can stay set on a message that later reached `sent`
      * after an earlier ambiguous attempt, meaning a duplicate may exist.
      */
     deliveryAmbiguous: v.optional(v.literal(true)),

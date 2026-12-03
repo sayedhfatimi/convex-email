@@ -30,7 +30,7 @@ Upgrading from 0.1.1: the schema changes are additive (optional fields and new i
 
 - The README leads with receiving: a "Why convex-email" summary, a link to the live demo (coming soon), and a "Build a mailbox" walkthrough (store inbound mail by thread, list a thread, read the cleaned body, reply in thread, the `handled` flag, and what the app owns).
 - Idempotency-key replays: a second `send` with the same key returns the first message whatever its content; the content is not compared.
-- README samples are no longer open doors: the send and upload samples call `requireAgent`, and the admin ones (suppressions, unsubscribes, unhandled inbound, retries) are `internal*` functions. The `handleWebhook` filter sample keeps outbound delivery events (it matches your domain in `from`, `to` or `received_for`). `tenant` for `handleWebhook` must come from the app; use a purge cut-off of hours or more.
+- README samples are no longer open doors: the send and upload samples call `requireAgent`, and the admin ones (suppressions, unsubscribes, unhandled inbound, retries) and the raw-message hand-in (`receiveFromRouter`, which no longer hard-codes SPF/DKIM/DMARC verdicts) are `internal*` functions. The `handleWebhook` filter sample keeps outbound delivery events (it matches your domain in `from`, `to`, `cc` or `bcc`, and drops junk bodies instead of failing). `tenant` for `handleWebhook` must come from the app; use a purge cut-off of hours or more.
 
 ## 0.1.1 — 2026-12-03
 

@@ -210,24 +210,31 @@ To filter or route requests yourself (for example when the provider account is s
  */
 export const filteredResendWebhook = httpAction(async (ctx, request) => {
   // Read the body for your own check from a clone: a body can be read once.
-  const event: {
-    data?: {
-      from?: string;
-      to?: string | string[];
-      received_for?: string | string[];
-    };
-  } = await request.clone().json();
-  const list = (x?: string | string[]) => (Array.isArray(x) ? x : x ? [x] : []);
-  // `Name <a@b>` or `a@b`; the domain must match exactly (not `evil-mail...`).
-  const atMyDomain = (a: string) =>
-    (/<([^<>]*)>\s*$/.exec(a)?.[1] ?? a)
-      .trim()
-      .toLowerCase()
-      .endsWith("@mail.example.com");
+  // A body that is not JSON, or is `null`, is dropped rather than a 500.
+  const event: unknown = await request
+    .clone()
+    .json()
+    .catch(() => null);
+  const data = (event as { data?: Record<string, unknown> } | null)?.data;
+  // Your sending domains and your `ownDomains` (receiving domains).
+  const myDomains = ["example.com"];
+  const list = (x: unknown): unknown[] => (Array.isArray(x) ? x : [x]);
+  // `Name <a@b>` or `a@b`; the domain must match exactly (not `evil-example.com`).
+  const atMyDomain = (a: unknown) => {
+    if (typeof a !== "string") return false;
+    const addr = (/<([^<>]*)>\s*$/.exec(a)?.[1] ?? a).trim().toLowerCase();
+    return myDomains.some((d) => addr.endsWith(`@${d}`));
+  };
   // Sent, delivered, bounced and complained events name you in `from`; inbound
-  // mail names you in `to` or `received_for`.
-  const { from, to, received_for } = event.data ?? {};
-  const mine = [from, to, received_for].flatMap(list).some(atMyDomain);
+  // mail names you in `to`, `cc` or `bcc` (the adapter accepts all three).
+  const fields = [
+    data?.from,
+    data?.to,
+    data?.cc,
+    data?.bcc,
+    data?.received_for,
+  ];
+  const mine = fields.flatMap(list).some(atMyDomain);
   if (!mine) return new Response("ignored", { status: 200 });
   return await mail.handleWebhook(ctx, request, "resend");
 });
@@ -385,7 +392,7 @@ When the customer answers your reply, the answer arrives with the same `threadId
 
 What your app owns:
 
-- **Auth.** `get`, `inboundBody`, `attachmentUrl` and `status` take bare ids, and the component has no notion of users. `requireAgent` and `requireTenant` stand in for your own rules: every public function in this section checks both before it returns a row, a body or a link, or sends. The samples after it that are public (the send and upload ones) call `requireAgent`; the admin ones are `internal*` functions for you to call from your own authorised code.
+- **Auth.** `get`, `inboundBody`, `attachmentUrl` and `status` take bare ids, and the component has no notion of users. `requireAgent` and `requireTenant` stand in for your own rules: every public function in this section checks both before it returns a row, a body or a link, or sends. The samples after it that are public (the send and upload ones) call `requireAgent`; the admin ones, and `receiveFromRouter`, are `internal*` functions for you to call from your own authorised code.
 - **Tenants.** The component threads within a tenant, but a thread id is a Message-ID, so two tenants can hold the same one: the table's index starts with the tenant, and `requireTenant` checks that the caller belongs to it. A single-tenant app has no tenant, and the check passes when the identity has no `tenant` claim either.
 - **Retention.** `cleanup` deletes stored bodies and attachment files past its cut-off, and with `purge: true` the messages too (see [Housekeeping](#housekeeping)); keep in your table what you need for longer.
 - **Trust.** Threading follows the `In-Reply-To` and `References` headers the sender wrote, so anyone who quotes a Message-ID joins its thread. Check `verdicts`, and `parent.senderWasRecipient` for a reply to your own mail, before you act on who a message claims to be from.
@@ -782,19 +789,18 @@ export const retry = internalAction({
 If you already hold the raw message (for example your own mail router), hand it in; it runs the same pipeline:
 
 ```ts
-export const receiveFromRouter = action({
+export const receiveFromRouter = internalAction({
   args: { mime: v.bytes() },
   handler: async (ctx, { mime }): Promise<string> =>
-    await mail.receiveRaw(ctx, {
-      mime,
-      source: "console-router",
-      // Omit `verdicts` to fall back to a trusted Authentication-Results header.
-      verdicts: { spf: "pass", dkim: "pass", dmarc: "pass" },
-    }),
+    // Call this from your own authenticated route or function, the one that
+    // actually receives the raw message. `verdicts` is omitted on purpose: the
+    // component then reads a trusted Authentication-Results header, or records
+    // no verdict. Pass `verdicts` only if your own router computed them.
+    await mail.receiveRaw(ctx, { mime, source: "console-router" }),
 });
 ```
 
-Verdicts you pass are recorded with `source` as their origin, never as the provider's, and are authoritative: no header is read, even when you pass `{}`. The `keepRawMime` option applies to `receiveRaw` only: the raw bytes are stored for it and deleted after parsing unless `keepRawMime` is `true`. Provider-delivered mail is never kept raw by the component.
+Without `verdicts`, the component reads a trusted Authentication-Results header (see `trustedAuthServIds`) and otherwise records none. Verdicts you pass are recorded with `source` as their origin, never as the provider's, and are authoritative: no header is read, even when you pass `{}`. The `keepRawMime` option applies to `receiveRaw` only: the raw bytes are stored for it and deleted after parsing unless `keepRawMime` is `true`. Provider-delivered mail is never kept raw by the component.
 
 ## Resend set-up
 
