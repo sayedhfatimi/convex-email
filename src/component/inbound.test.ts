@@ -1,0 +1,1382 @@
+/// <reference types="vite/client" />
+import { readFileSync } from "node:fs";
+import { createFunctionHandle, makeFunctionReference } from "convex/server";
+import { convexTest } from "convex-test";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import appSchema from "../../test/app/schema.js";
+import { receivedInbound, resetScript, script } from "../../test/app/script.js";
+import receivingEmail from "../../test/fixtures/resend/receiving-email.json";
+import { createFakeAdapter } from "../adapters/fake.js";
+import {
+  resetAdaptersForTesting,
+  setAdapterForTesting,
+} from "../adapters/registry.js";
+import { resendAdapter } from "../adapters/resend/index.js";
+import type {
+  InboundForApp,
+  InboundNotification,
+  ParsedInbound,
+  ResendCredentials,
+  RuntimeConfig,
+} from "../shared/types.js";
+import { register } from "../test.js";
+import type { Doc, Id } from "./_generated/dataModel.js";
+
+const appModules = import.meta.glob("../../test/app/**/*.*s");
+
+const RESEND = {
+  provider: "resend",
+  apiKey: "re_secret_key",
+  webhookSecret: "whsec_secret",
+};
+
+const fixture = (name: string): ArrayBuffer => {
+  const buf = readFileSync(
+    new URL(`../../test/fixtures/${name}`, import.meta.url),
+  );
+  return buf.buffer.slice(
+    buf.byteOffset,
+    buf.byteOffset + buf.byteLength,
+  ) as ArrayBuffer;
+};
+
+const note = (
+  providerId = "in1",
+  over: Partial<InboundNotification> = {},
+): InboundNotification => ({
+  providerId,
+  recipients: ["support@example.com"],
+  location: { kind: "resend", emailId: `em-${providerId}` },
+  ...over,
+});
+
+const mail = (over: Partial<ParsedInbound> = {}): ParsedInbound => ({
+  messageId: "<m1@example.com>",
+  references: [],
+  from: { address: "bob@example.com", name: "Bob" },
+  to: [{ address: "support@example.com" }],
+  cc: [],
+  replyTo: [],
+  subject: "Hello",
+  text: "hi",
+  headers: [],
+  attachments: [],
+  ...over,
+});
+
+type Db = {
+  query: (table: string) => { collect: () => Promise<unknown[]> };
+  get: (id: string) => Promise<unknown>;
+  system: {
+    query: (table: "_storage") => { collect: () => Promise<unknown[]> };
+  };
+};
+
+async function setup(
+  opts: {
+    onInbound?: boolean;
+    keepRawMime?: boolean;
+    defaultTenant?: string;
+    trustedAuthServIds?: string[];
+  } = {},
+) {
+  vi.useFakeTimers();
+  resetScript();
+  script.respond = () => RESEND;
+  let parsed: InboundNotification[] = [];
+  let inbound: ParsedInbound = mail();
+  const fake = createFakeAdapter();
+  fake.parseWebhook = () => ({ events: [], inbound: parsed, ignored: 0 });
+  const fetches: InboundNotification[] = [];
+  fake.fetchInbound = async (_creds, n) => {
+    fetches.push(n);
+    return inbound;
+  };
+  setAdapterForTesting("resend", fake);
+
+  const t = convexTest(appSchema, appModules);
+  const email = register(t);
+  const handle = await t.run(
+    async () =>
+      await createFunctionHandle(
+        makeFunctionReference<"action">("credentials:get"),
+      ),
+  );
+  const onInboundHandle = opts.onInbound
+    ? await t.run(
+        async () =>
+          await createFunctionHandle(
+            makeFunctionReference<"mutation">("recorder:inbound"),
+          ),
+      )
+    : undefined;
+  const config: RuntimeConfig = {
+    providers: ["resend"],
+    sendVia: "resend",
+    credentialsHandle: handle,
+    onInboundHandle,
+    defaultTenant: opts.defaultTenant,
+    trustedAuthServIds: opts.trustedAuthServIds,
+    testMode: false,
+    testAllowlist: [],
+    adapterOptions: {},
+    keepRawMime: opts.keepRawMime ?? false,
+  };
+  const inComponent = async <R>(fn: (ctx: { db: Db; storage: unknown }) => R) =>
+    await (
+      t as unknown as {
+        runInComponent: (path: string, f: typeof fn) => Promise<Awaited<R>>;
+      }
+    ).runInComponent("email", fn);
+  const all = async <T>(table: string) =>
+    (await inComponent((ctx) => ctx.db.query(table).collect())) as T[];
+  const drain = () => t.finishAllScheduledFunctions(vi.runAllTimers);
+  const notifyIn = async (
+    tenant: string | undefined,
+    ...notifications: InboundNotification[]
+  ): Promise<void> => {
+    parsed = notifications;
+    await t.action(makeFunctionReference<"action">("webhook:hit"), {
+      config,
+      provider: "resend",
+      request: { headers: {}, body: "{}", tenant },
+    });
+    await drain();
+  };
+  const notify = (...notifications: InboundNotification[]) =>
+    notifyIn(undefined, ...notifications);
+  const sendMessage = async (message: Record<string, unknown> = {}) => {
+    const r = await t.run(async (ctx) =>
+      ctx.runMutation(email.send.enqueue, {
+        config,
+        message: {
+          from: "Example <support@example.com>",
+          to: "bob@example.com",
+          subject: "s",
+          text: "t",
+          ...message,
+        },
+      } as never),
+    );
+    await drain();
+    return r.messageId as unknown as Id<"messages">;
+  };
+  const rows = async () => await all<Doc<"inbound">>("inbound");
+  const messages = async () => await all<Doc<"messages">>("messages");
+  const text = async (id: Id<"_storage"> | undefined) =>
+    id === undefined
+      ? undefined
+      : await inComponent(async (ctx) => {
+          const blob = await (
+            ctx.storage as { get: (id: string) => Promise<Blob | null> }
+          ).get(id);
+          return blob?.text();
+        });
+  return {
+    t,
+    email,
+    fake,
+    config,
+    fetches,
+    notify,
+    notifyIn,
+    drain,
+    sendMessage,
+    rows,
+    messages,
+    text,
+    inComponent,
+    setMail: (m: ParsedInbound) => {
+      inbound = m;
+    },
+    setFetch: (f: typeof fake.fetchInbound) => {
+      fake.fetchInbound = f;
+    },
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  resetAdaptersForTesting();
+  resetScript();
+});
+
+const last = () => receivedInbound[receivedInbound.length - 1] as InboundForApp;
+
+describe("inbound pipeline", () => {
+  test("inbound reaches onInbound with cleaned html and verdicts", async () => {
+    const s = await setup({
+      onInbound: true,
+      trustedAuthServIds: ["mx.example"],
+    });
+    s.setMail(
+      mail({
+        html: '<p>hi</p><script>alert(1)</script><img src="https://x.io/y.png">',
+        headers: [
+          {
+            name: "Authentication-Results",
+            value: "mx.example; spf=pass; dkim=pass; dmarc=fail",
+          },
+          // A forged header deeper in the message must not win.
+          { name: "Authentication-Results", value: "evil; spf=fail" },
+          { name: "X-Other", value: "1" },
+        ],
+      }),
+    );
+    await s.notify(note());
+
+    expect(receivedInbound).toHaveLength(1);
+    const m = last();
+    expect(m.provider).toBe("resend");
+    expect(m.html).not.toContain("script");
+    expect(m.html).toContain("<p>hi</p>");
+    expect(m.hasRemoteImages).toBe(true);
+    expect(m.bodyByReference).toBe(false);
+    expect(m.text).toBe("hi");
+    expect(m.verdicts).toEqual({ spf: "pass", dkim: "pass", dmarc: "fail" });
+    expect(m.from).toEqual({ address: "bob@example.com", name: "Bob" });
+    expect(m.to).toEqual([{ address: "support@example.com" }]);
+    expect(m.headers.map((h) => h.name)).toContain("X-Other");
+
+    const [row] = await s.rows();
+    expect(row).toMatchObject({ state: "handled", provider: "resend" });
+    const [msg] = await s.messages();
+    expect(msg).toMatchObject({
+      direction: "inbound",
+      status: "received",
+      rfcMessageId: "<m1@example.com>",
+      verdictsSource: "authentication-results",
+    });
+    expect(row?.messageId).toBe(msg?._id);
+    expect(m.messageId).toBe(msg?._id);
+    // Credentials for the fetch came from the app, for the row's tenant.
+    expect(script.calls).toContainEqual({
+      provider: "resend",
+      tenant: null,
+      purpose: "fetchInbound",
+    });
+  });
+
+  test("notification verdicts win over the headers", async () => {
+    const s = await setup({ onInbound: true, trustedAuthServIds: ["mx"] });
+    s.setMail(
+      mail({
+        headers: [{ name: "Authentication-Results", value: "mx; spf=fail" }],
+      }),
+    );
+    await s.notify(note("in1", { verdicts: { spf: "pass", dkim: "none" } }));
+    expect(last().verdicts).toEqual({ spf: "pass", dkim: "none" });
+    expect((await s.messages())[0]?.verdictsSource).toBe("provider");
+  });
+
+  test("verdicts the fetch returns beat a trusted header", async () => {
+    const s = await setup({ onInbound: true, trustedAuthServIds: ["mx"] });
+    s.setMail(
+      mail({
+        verdicts: { spf: "pass", dmarc: "pass" },
+        headers: [{ name: "Authentication-Results", value: "mx; spf=fail" }],
+      }),
+    );
+    await s.notify(note());
+    expect(last().verdicts).toEqual({ spf: "pass", dmarc: "pass" });
+    expect((await s.messages())[0]?.verdictsSource).toBe("provider");
+  });
+
+  test("notification verdicts still beat verdicts from the fetch", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ verdicts: { spf: "pass", dkim: "pass" } }));
+    await s.notify(note("in1", { verdicts: { spf: "fail" } }));
+    expect(last().verdicts).toEqual({ spf: "fail" });
+  });
+
+  test("only the topmost Authentication-Results header is considered", async () => {
+    const s = await setup({
+      onInbound: true,
+      trustedAuthServIds: [" mx.good ", ""],
+    });
+    s.setMail(
+      mail({
+        headers: [
+          { name: "Authentication-Results", value: "evil.example; spf=pass" },
+          { name: "Authentication-Results", value: "mx.good; dkim=pass" },
+        ],
+      }),
+    );
+    await s.notify(note());
+    // The forged topmost header is untrusted: nothing below it is used.
+    expect(last().verdicts).toEqual({});
+    expect((await s.messages())[0]?.verdictsSource).toBeUndefined();
+  });
+
+  test("a trusted topmost header (entries trimmed) gives verdicts", async () => {
+    const s = await setup({
+      onInbound: true,
+      trustedAuthServIds: [" mx.good ", ""],
+    });
+    s.setMail(
+      mail({
+        headers: [
+          { name: "Authentication-Results", value: "mx.good; dkim=pass" },
+        ],
+      }),
+    );
+    await s.notify(note());
+    expect(last().verdicts).toEqual({ dkim: "pass" });
+    expect((await s.messages())[0]?.verdictsSource).toBe(
+      "authentication-results",
+    );
+  });
+
+  test("no trusted authserv-id configured means no header verdicts", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(
+      mail({
+        headers: [{ name: "Authentication-Results", value: "mx; spf=pass" }],
+      }),
+    );
+    await s.notify(note());
+    expect(last().verdicts).toEqual({});
+    expect((await s.messages())[0]?.verdictsSource).toBeUndefined();
+  });
+
+  test("an explicit empty provider verdicts object is authoritative", async () => {
+    const s = await setup({ onInbound: true, trustedAuthServIds: ["mx"] });
+    s.setMail(
+      mail({
+        headers: [{ name: "Authentication-Results", value: "mx; spf=pass" }],
+      }),
+    );
+    await s.notify(note("in1", { verdicts: {} }));
+    expect(last().verdicts).toEqual({});
+    expect((await s.messages())[0]?.verdictsSource).toBe("provider");
+  });
+
+  test("an empty or unparseable From is still stored and handed over", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ from: { address: "" }, messageId: undefined }));
+    await s.notify(note());
+    expect(receivedInbound).toHaveLength(1);
+    expect(last().from).toEqual({ address: "" });
+    const [row] = await s.rows();
+    const [msg] = await s.messages();
+    // No Message-ID: a placeholder keyed by the inbound row.
+    expect(msg?.rfcMessageId).toBe(
+      `<inbound-${row?._id}@convex-email.invalid>`,
+    );
+  });
+
+  test("duplicate inbound notification processes once", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note());
+    await s.notify(note());
+    expect(s.fetches).toHaveLength(1);
+    expect(receivedInbound).toHaveLength(1);
+    expect(await s.rows()).toHaveLength(1);
+    expect(await s.messages()).toHaveLength(1);
+  });
+
+  test("same Message-ID from a second notification is not stored twice", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note("in1"));
+    await s.notify(note("in2"));
+    expect(receivedInbound).toHaveLength(1);
+    const messages = await s.messages();
+    expect(messages).toHaveLength(1);
+    const rows = await s.rows();
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.state)).toEqual(["handled", "handled"]);
+    expect(rows[1]?.messageId).toBe(messages[0]?._id);
+    // The message records the row that created it, never the duplicate.
+    expect(messages[0]?.inboundId).toBe(rows[0]?._id);
+  });
+
+  test("a copy of our own outbound mail looping back is not a duplicate", async () => {
+    const s = await setup({ onInbound: true });
+    const outId = await s.sendMessage();
+    const [out] = await s.messages();
+    expect(out?._id).toBe(outId);
+    s.setMail(mail({ messageId: out?.rfcMessageId }));
+    await s.notify(note());
+    expect(receivedInbound).toHaveLength(1);
+    const messages = await s.messages();
+    expect(messages.map((m) => m.direction).sort()).toEqual([
+      "inbound",
+      "outbound",
+    ]);
+  });
+
+  test("the same Message-ID in another tenant is its own message", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note("in1"));
+    // A second tenant's route for the same mail.
+    s.fake.parseWebhook = () => ({
+      events: [],
+      inbound: [note("in1")],
+      ignored: 0,
+    });
+    await s.t.action(makeFunctionReference<"action">("webhook:hit"), {
+      config: s.config,
+      provider: "resend",
+      request: { headers: {}, body: "{}", tenant: "t2" },
+    });
+    await s.drain();
+    expect(receivedInbound).toHaveLength(2);
+    const tenants = (await s.messages()).map((m) => m.tenant);
+    expect(tenants).toHaveLength(2);
+    expect(tenants).toContain("t2");
+    expect(tenants).toContain(undefined);
+  });
+
+  test("reply to our message threads to it and carries its tags", async () => {
+    const s = await setup({ onInbound: true });
+    const outId = await s.sendMessage({ tags: { ticketId: "t9" } });
+    const [out] = await s.messages();
+    s.setMail(
+      mail({
+        messageId: "<r1@example.com>",
+        inReplyTo: out?.rfcMessageId,
+        references: [out?.rfcMessageId as string],
+      }),
+    );
+    await s.notify(note());
+    const m = last();
+    expect(m.threadId).toBe(out?.threadId);
+    expect(m.parent).toEqual({
+      messageId: outId,
+      tags: { ticketId: "t9" },
+      senderWasRecipient: true,
+    });
+  });
+
+  test("a reply to an inbound message joins its thread without a parent", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ messageId: "<a@x>" }));
+    await s.notify(note("in1"));
+    const first = last();
+    s.setMail(
+      mail({
+        messageId: "<b@x>",
+        inReplyTo: "<a@x>",
+        references: ["<a@x>"],
+      }),
+    );
+    await s.notify(note("in2"));
+    expect(last().threadId).toBe(first.threadId);
+    expect(last().parent).toBeUndefined();
+  });
+
+  test("an unknown parent starts a thread from the References root", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(
+      mail({
+        messageId: "<c@x>",
+        inReplyTo: "<mid@x>",
+        references: ["<root@x>", "<mid@x>"],
+      }),
+    );
+    await s.notify(note());
+    expect(last().threadId).toBe("<root@x>");
+  });
+
+  test("the app's note is kept on the row, after any note of ours", async () => {
+    const s = await setup({ onInbound: true });
+    script.onInbound = () => ({ handled: false, note: "looks like spam" });
+    await s.notify(note());
+    const [row] = await s.rows();
+    expect(row).toMatchObject({
+      state: "unhandled",
+      appNote: "looks like spam",
+    });
+    const listed = await s.t.query(s.email.inbound.listUnhandled, {
+      limit: 10,
+    });
+    expect(listed[0]?.appNote).toBe("looks like spam");
+
+    // A handled message keeps its note too, joined to the component's own.
+    script.onInbound = () => ({ handled: true, note: "x".repeat(2000) });
+    s.setMail(mail({ subject: "different content" }));
+    await s.notify(note("in2"));
+    const second = (await s.rows())[1];
+    expect(second?.state).toBe("handled");
+    expect(second?.appNote?.startsWith("Message-ID reused")).toBe(true);
+    expect(second?.appNote?.length).toBeLessThanOrEqual(500);
+  });
+
+  test("unhandled is kept: { handled: false }", async () => {
+    const s = await setup({ onInbound: true });
+    script.onInbound = () => ({ handled: false });
+    await s.notify(note());
+    const [row] = await s.rows();
+    expect(row?.state).toBe("unhandled");
+    const listed = await s.t.query(s.email.inbound.listUnhandled, {
+      limit: 10,
+    });
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({
+      id: row?._id,
+      state: "unhandled",
+      subject: "Hello",
+    });
+  });
+
+  test("unhandled is kept: a throwing handler, then retry calls it again", async () => {
+    const s = await setup({ onInbound: true });
+    script.onInbound = () => {
+      throw new Error(`handler broke ${"x".repeat(800)}`);
+    };
+    await s.notify(note());
+    const [row] = await s.rows();
+    expect(row?.state).toBe("unhandled");
+    expect(row?.appNote).toContain("handler broke");
+    expect((row?.appNote ?? "").length).toBeLessThanOrEqual(500);
+    expect(receivedInbound).toHaveLength(1);
+
+    script.onInbound = () => ({ handled: true });
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    await s.drain();
+    expect(receivedInbound).toHaveLength(2);
+    // The message was not fetched or stored again.
+    expect(s.fetches).toHaveLength(1);
+    expect(await s.messages()).toHaveLength(1);
+    expect((await s.rows())[0]).toMatchObject({ state: "handled" });
+    expect(
+      await s.t.query(s.email.inbound.listUnhandled, { limit: 10 }),
+    ).toHaveLength(0);
+  });
+
+  test("no handler configured keeps the message unhandled", async () => {
+    const s = await setup();
+    await s.notify(note());
+    const [row] = await s.rows();
+    expect(row?.state).toBe("unhandled");
+    expect(row?.messageId).toBeDefined();
+    expect(row?.appNote).toContain("no onInbound handler");
+  });
+
+  test("fetch failure is recorded, without credentials, and retried", async () => {
+    const s = await setup({ onInbound: true });
+    let fetchCalls = 0;
+    s.setFetch(async () => {
+      fetchCalls += 1;
+      throw new Error("provider said no to re_secret_key");
+    });
+    await s.notify(note());
+    const [row] = await s.rows();
+    expect(row?.state).toBe("failed");
+    expect(row?.failure).toContain("provider said no");
+    expect(row?.failure).not.toContain("re_secret_key");
+    expect(row?.messageId).toBeUndefined();
+    // Initial attempt plus three scheduled ones.
+    expect(row?.attempts).toBe(3);
+    expect(fetchCalls).toBe(4);
+    const listed = await s.t.query(s.email.inbound.listUnhandled, {
+      limit: 10,
+    });
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({ state: "failed" });
+    expect(receivedInbound).toHaveLength(0);
+
+    s.setFetch(async () => mail());
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    await s.drain();
+    expect((await s.rows())[0]).toMatchObject({ state: "handled" });
+    expect((await s.rows())[0]?.failure).toBeUndefined();
+    expect(receivedInbound).toHaveLength(1);
+  });
+
+  test("a credentials failure leaves only our own text", async () => {
+    const s = await setup({ onInbound: true });
+    script.respond = (call) => {
+      if (call.purpose === "fetchInbound") {
+        throw new Error("vault said re_secret_key");
+      }
+      return RESEND;
+    };
+    await s.notify(note());
+    const [row] = await s.rows();
+    expect(row?.state).toBe("failed");
+    expect(row?.failure).toBe("credentials callback failed");
+  });
+
+  test("large inbound body is passed by reference", async () => {
+    const s = await setup({ onInbound: true });
+    const html = `<p>${"a".repeat(2 * 1024 * 1024)}</p>`;
+    s.setMail(mail({ html }));
+    await s.notify(note());
+    const m = last();
+    expect(m.bodyByReference).toBe(true);
+    expect(m.text).toBeUndefined();
+    expect(m.html).toBeUndefined();
+    const [msg] = await s.messages();
+    expect(await s.text(msg?.htmlStorageId)).toBe(html);
+    expect(await s.text(msg?.textStorageId)).toBe("hi");
+
+    // A retry of a large message is by reference as well.
+    script.onInbound = () => ({ handled: false });
+    const [row] = await s.rows();
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    await s.drain();
+    expect(receivedInbound).toHaveLength(1);
+  });
+
+  test("small bodies stay inline on retry", async () => {
+    const s = await setup({ onInbound: true });
+    script.onInbound = () => ({ handled: false });
+    await s.notify(note());
+    const [row] = await s.rows();
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    await s.drain();
+    expect(receivedInbound).toHaveLength(2);
+    expect(last().text).toBe("hi");
+    expect(last().bodyByReference).toBe(false);
+  });
+
+  test("attachments go to storage with their metadata", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(
+      mail({
+        attachments: [
+          {
+            filename: "a.txt",
+            contentType: "text/plain",
+            size: 5,
+            contentId: "cid1",
+            disposition: "inline",
+            content: new TextEncoder().encode("hello").buffer as ArrayBuffer,
+          },
+        ],
+      }),
+    );
+    await s.notify(note());
+    const [att] = await s.inComponent((ctx) =>
+      ctx.db.query("attachments").collect(),
+    );
+    const a = att as Doc<"attachments">;
+    expect(a).toMatchObject({
+      filename: "a.txt",
+      contentType: "text/plain",
+      size: 5,
+      contentId: "cid1",
+      disposition: "inline",
+    });
+    expect(await s.text(a.storageId)).toBe("hello");
+    expect(last().attachments).toEqual([
+      { id: a._id, filename: "a.txt", contentType: "text/plain", size: 5 },
+    ]);
+  });
+});
+
+describe("hardening", () => {
+  test("hostile sender-controlled fields are bounded, stored and delivered", async () => {
+    const s = await setup({ onInbound: true });
+    const many = <T>(n: number, f: (i: number) => T) =>
+      Array.from({ length: n }, (_, i) => f(i));
+    s.setMail(
+      mail({
+        messageId: `<${"m".repeat(2048)}@x>`,
+        inReplyTo: `<${"r".repeat(600)}@x>`,
+        references: many(10_000, (i) => `<ref${i}@x>`),
+        subject: "s".repeat(5000),
+        to: many(900, (i) => ({ address: `u${i}@x.io` })),
+        headers: many(300, (i) => ({
+          name: `X-H${i}`,
+          value: "v".repeat(1000),
+        })),
+      }),
+    );
+    await s.notify(note());
+    const [row] = await s.rows();
+    expect(row?.state).toBe("handled");
+    const m = last();
+    expect(m.subject).toHaveLength(2000);
+    expect(m.to).toHaveLength(500);
+    expect(m.headers.length).toBeLessThanOrEqual(200);
+    expect(
+      m.headers.reduce((n, h) => n + h.name.length + h.value.length, 0),
+    ).toBeLessThanOrEqual(64 * 1024);
+    const [msg] = await s.messages();
+    expect(msg?.references).toHaveLength(50);
+    expect(msg?.references[49]).toBe("<ref9999@x>");
+    expect(msg?.inReplyTo).toBeUndefined();
+    expect(msg?.rfcMessageId).toBe(
+      `<inbound-${row?._id}@convex-email.invalid>`,
+    );
+    expect(msg?.truncated).toBe(true);
+    expect(last().truncated).toBe(true);
+  });
+
+  test("hostile address lists are bounded in total size", async () => {
+    const s = await setup({ onInbound: true });
+    const many = (tag: string) =>
+      Array.from({ length: 500 }, (_, i) => ({
+        address: `${tag}${i}${"a".repeat(500)}@x.io`,
+        name: "n".repeat(400),
+      }));
+    s.setMail(mail({ to: many("t"), cc: many("c"), replyTo: many("r") }));
+    await s.notify(note());
+    expect((await s.rows())[0]?.state).toBe("handled");
+    const m = last();
+    const total = [m.from, ...m.to, ...m.cc].reduce(
+      (n, a) => n + a.address.length + (a.name?.length ?? 0),
+      0,
+    );
+    expect(total).toBeLessThanOrEqual(128 * 1024);
+    expect(m.to[0]?.address).toHaveLength(320);
+    expect(m.to[0]?.name).toHaveLength(256);
+    expect((await s.messages())[0]?.truncated).toBe(true);
+  });
+
+  test("hostile attachments are capped in number and filename length", async () => {
+    const s = await setup({ onInbound: true });
+    const att = (i: number) => ({
+      filename: i === 0 ? "f".repeat(100_000) : `a${i}.txt`,
+      contentType: "text/plain",
+      size: 1,
+      disposition: "attachment" as const,
+      content: new Uint8Array([i % 255]).buffer as ArrayBuffer,
+    });
+    s.setMail(
+      mail({ attachments: Array.from({ length: 300 }, (_, i) => att(i)) }),
+    );
+    await s.notify(note());
+    expect((await s.rows())[0]?.state).toBe("handled");
+    expect(last().attachments).toHaveLength(100);
+    expect(last().attachments[0]?.filename).toHaveLength(255);
+    const stored = await s.inComponent((ctx) =>
+      ctx.db.query("attachments").collect(),
+    );
+    expect(stored).toHaveLength(100);
+    expect((await s.messages())[0]?.truncated).toBe(true);
+  });
+
+  test("an adapter-reported truncation is stored on the message", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ truncated: true }));
+    await s.notify(note());
+    expect((await s.rows())[0]?.state).toBe("handled");
+    expect((await s.messages())[0]?.truncated).toBe(true);
+  });
+
+  test("attachment bytes are part of the duplicate check", async () => {
+    const s = await setup({ onInbound: true });
+    const withBytes = (b: number) =>
+      mail({
+        attachments: [
+          {
+            filename: "a.bin",
+            contentType: "application/octet-stream",
+            size: 1,
+            disposition: "attachment",
+            content: new Uint8Array([b]).buffer as ArrayBuffer,
+          },
+        ],
+      });
+    s.setMail(withBytes(1));
+    await s.notify(note("in1"));
+    s.setMail(withBytes(2));
+    await s.notify(note("in2"));
+    expect(receivedInbound).toHaveLength(2);
+  });
+
+  test("the reused Message-ID marker survives a handler error and retry", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note("in1"));
+    s.setMail(mail({ text: "different" }));
+    script.onInbound = () => {
+      throw new Error("handler broke");
+    };
+    await s.notify(note("in2"));
+    const rows = await s.rows();
+    expect(rows[1]?.appNote).toBe("handler broke");
+    script.onInbound = () => ({ handled: false });
+    await s.t.action(s.email.inbound.retry, { id: rows[1]?._id as string });
+    await s.drain();
+    const reloaded = (await s.messages()).filter((m) => m.messageIdReused);
+    expect(reloaded).toHaveLength(1);
+    expect((await s.rows())[1]?.appNote).toBe(
+      "Message-ID reused by a different message",
+    );
+  });
+
+  test("a missing notification fails at once, without retries", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note());
+    // A fresh row with no notification.
+    const id = await s.inComponent(async (ctx) =>
+      (
+        ctx.db as unknown as {
+          insert: (t: string, d: object) => Promise<string>;
+        }
+      ).insert("inbound", {
+        provider: "resend",
+        providerId: "x",
+        state: "failed",
+      }),
+    );
+    await s.t.action(s.email.inbound.retry, { id });
+    await s.drain();
+    expect(s.fetches).toHaveLength(1);
+    const row = (await s.rows()).find((r) => r._id === id);
+    expect(row).toMatchObject({
+      state: "failed",
+      failure: "inbound notification is missing",
+      attempts: 0,
+    });
+  });
+
+  test("every cap holds in UTF-8 bytes with 3-byte characters at once", async () => {
+    const s = await setup({ onInbound: true });
+    const cjk = (n: number) => "漢".repeat(n);
+    const many = <T>(n: number, f: (i: number) => T) =>
+      Array.from({ length: n }, (_, i) => f(i));
+    const addrs = (tag: string) =>
+      many(500, (i) => ({
+        address: `"${cjk(150)}${tag}${i}"@x.io`,
+        name: cjk(300),
+      }));
+    s.setMail(
+      mail({
+        messageId: `<${cjk(100)}@x>`,
+        references: many(10_000, (i) => `<${cjk(100)}${i}@x>`),
+        subject: cjk(5000),
+        from: { address: `"${cjk(200)}"@x.io`, name: cjk(400) },
+        to: addrs("t"),
+        cc: addrs("c"),
+        replyTo: addrs("r"),
+        headers: many(300, (i) => ({ name: `X-H${i}`, value: cjk(4000) })),
+        text: "a".repeat(100 * 1024),
+        html: `<p>${"b".repeat(100 * 1024)}</p>`,
+        attachments: many(150, (i) => ({
+          filename: `${cjk(300)}${i}`,
+          contentType: `text/${cjk(300)}`,
+          size: 1,
+          contentId: cjk(300),
+          disposition: "attachment" as const,
+          content: new Uint8Array([i % 255]).buffer as ArrayBuffer,
+        })),
+      }),
+    );
+    await s.notify(note());
+    expect((await s.rows())[0]?.state).toBe("handled");
+    const size = (x: unknown) =>
+      new TextEncoder().encode(JSON.stringify(x)).byteLength;
+    const [msg] = await s.messages();
+    expect(size(msg)).toBeLessThan(900 * 1024);
+    expect(size(last())).toBeLessThan(900 * 1024);
+    expect(msg?.truncated).toBe(true);
+    expect(last().bodyByReference).toBe(false);
+    expect(last().attachments).toHaveLength(100);
+    const enc = new TextEncoder();
+    const addrBytes = [last().from, ...last().to, ...last().cc].reduce(
+      (n, a) =>
+        n +
+        enc.encode(a.address).byteLength +
+        enc.encode(a.name ?? "").byteLength,
+      0,
+    );
+    expect(addrBytes).toBeLessThanOrEqual(64 * 1024);
+  });
+
+  test("a cut never splits a surrogate pair", async () => {
+    const s = await setup({ onInbound: true });
+    // 4-byte characters: a 2000-byte cap cannot end mid-pair.
+    s.setMail(mail({ subject: "😀".repeat(1000) }));
+    await s.notify(note());
+    const subject = last().subject;
+    expect(subject).toBe("😀".repeat(500));
+    expect(() => encodeURIComponent(subject)).not.toThrow();
+  });
+
+  test("values within bounds are not marked truncated", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note());
+    expect((await s.messages())[0]?.truncated).toBeUndefined();
+    expect(last().truncated).toBeUndefined();
+  });
+
+  test("parent says whether the sender was a recipient of our message", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ to: "bob@example.com" });
+    const [out] = await s.messages();
+    const reply = (from: string, id: string) =>
+      mail({
+        messageId: id,
+        from: { address: from },
+        inReplyTo: out?.rfcMessageId,
+        references: [out?.rfcMessageId as string],
+      });
+    s.setMail(reply("BOB@example.com", "<r1@x>"));
+    await s.notify(note("in1"));
+    expect(last().parent?.senderWasRecipient).toBe(true);
+    s.setMail(reply("mallory@evil.io", "<r2@x>"));
+    await s.notify(note("in2"));
+    expect(last().parent?.senderWasRecipient).toBe(false);
+  });
+
+  test("another tenant's reply to our Message-ID gets neither thread nor tags", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ tenant: "A", tags: { ticketId: "secret" } });
+    const [out] = await s.messages();
+    s.setMail(
+      mail({
+        messageId: "<b1@x>",
+        inReplyTo: out?.rfcMessageId,
+        references: [out?.rfcMessageId as string],
+      }),
+    );
+    await s.notifyIn("B", note());
+    expect(last().parent).toBeUndefined();
+    // The thread id is only a string the sender cited; A's thread gains nothing.
+    const inA = (await s.messages()).filter(
+      (m) => m.tenant === "A" && m.threadId === out?.threadId,
+    );
+    expect(inA).toHaveLength(1);
+  });
+
+  test("the app sees the parsed address and name, never a re-parsed string", async () => {
+    const s = await setup({ onInbound: true });
+    const name = 'Eve "the" <evil@x.io>, Mallory';
+    s.setMail(
+      mail({
+        from: { address: "bob@example.com", name },
+        to: [{ address: "a@x.io", name: "A, B <c@x.io>" }],
+        cc: [{ address: "d@x.io", name: '"q"' }],
+      }),
+    );
+    await s.notify(note());
+    expect(last().from).toEqual({ address: "bob@example.com", name });
+    expect(last().to).toEqual([{ address: "a@x.io", name: "A, B <c@x.io>" }]);
+    expect(last().cc).toEqual([{ address: "d@x.io", name: '"q"' }]);
+  });
+
+  test("a reused Message-ID from a different sender is its own message", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note("in1"));
+    s.setMail(mail({ from: { address: "mallory@evil.io" } }));
+    await s.notify(note("in2"));
+    expect(receivedInbound).toHaveLength(2);
+    expect(await s.messages()).toHaveLength(2);
+    const rows = await s.rows();
+    expect(rows[1]?.appNote).toBe("Message-ID reused by a different message");
+  });
+
+  test("a reused Message-ID with different content is its own message", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note("in1"));
+    s.setMail(mail({ text: "something else" }));
+    await s.notify(note("in2"));
+    expect(receivedInbound).toHaveLength(2);
+    expect((await s.rows())[1]?.appNote).toBe(
+      "Message-ID reused by a different message",
+    );
+    // The same sender and content is still a duplicate.
+    await s.notify(note("in3"));
+    expect(receivedInbound).toHaveLength(2);
+  });
+
+  test("a failing fetch is retried on a schedule before it counts as failed", async () => {
+    const s = await setup({ onInbound: true });
+    let calls = 0;
+    s.setFetch(async () => {
+      calls += 1;
+      if (calls <= 2) throw new Error("temporary");
+      return mail();
+    });
+    await s.notify(note());
+    expect(calls).toBe(3);
+    expect((await s.rows())[0]).toMatchObject({
+      state: "handled",
+      attempts: 2,
+    });
+    expect(receivedInbound).toHaveLength(1);
+  });
+
+  test("retry on a row it cannot act on says so", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note());
+    const [row] = await s.rows();
+    const r = await s.t.action(s.email.inbound.retry, {
+      id: row?._id as string,
+    });
+    expect(r).toEqual({ acted: false, state: "handled" });
+  });
+});
+
+describe("receiveRaw", () => {
+  test("receiveRaw runs the same pipeline", async () => {
+    const s = await setup({ onInbound: true });
+    const id = await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: fixture("multipart-attachment.eml"),
+      source: "mailbox-router",
+      verdicts: { spf: "pass", dkim: "pass" },
+    });
+    await s.drain();
+    expect(receivedInbound).toHaveLength(1);
+    const m = last();
+    expect(m.provider).toBe("raw");
+    expect(m.attachments).toHaveLength(1);
+    expect(m.attachments[0]).toMatchObject({
+      filename: "report.pdf",
+      contentType: "application/pdf",
+    });
+    expect(m.verdicts).toEqual({ spf: "pass", dkim: "pass" });
+    expect(m.text?.trim()).toBe("See attached.");
+    const [row] = await s.rows();
+    expect(row?._id).toBe(id);
+    expect(row).toMatchObject({
+      provider: "raw",
+      source: "mailbox-router",
+      state: "handled",
+    });
+    const [msg] = await s.messages();
+    expect(msg).toMatchObject({
+      provider: "raw",
+      verdictsSource: "mailbox-router",
+      rfcMessageId: "<att-1@example.com>",
+    });
+    // No provider was called.
+    expect(s.fetches).toHaveLength(0);
+    expect(script.calls).toHaveLength(0);
+  });
+
+  test("receiveRaw threads a reply to our message", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ tags: { ticketId: "t9" } });
+    const [out] = await s.messages();
+    const eml = new TextEncoder().encode(
+      [
+        "From: Bob <bob@example.com>",
+        "To: support@example.com",
+        "Subject: Re: s",
+        "Message-ID: <raw-reply@example.com>",
+        `In-Reply-To: ${out?.rfcMessageId}`,
+        "",
+        "thanks",
+      ].join("\r\n"),
+    );
+    await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: eml.buffer as ArrayBuffer,
+      source: "router",
+    });
+    await s.drain();
+    expect(last().parent?.tags).toEqual({ ticketId: "t9" });
+    expect(last().threadId).toBe(out?.threadId);
+  });
+
+  test("receiveRaw uses the default tenant and de-duplicates by Message-ID", async () => {
+    const s = await setup({ onInbound: true, defaultTenant: "t1" });
+    const args = {
+      config: s.config,
+      mime: fixture("multipart-attachment.eml"),
+      source: "router",
+    };
+    await s.t.action(s.email.inbound.receiveRaw, args);
+    await s.t.action(s.email.inbound.receiveRaw, args);
+    await s.drain();
+    expect(receivedInbound).toHaveLength(1);
+    expect((await s.messages()).map((m) => m.tenant)).toEqual(["t1"]);
+    expect((await s.rows()).map((r) => r.tenant)).toEqual(["t1", "t1"]);
+  });
+
+  test("an explicit tenant wins and scopes the list", async () => {
+    const s = await setup();
+    await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: fixture("simple.eml"),
+      tenant: "acme",
+      source: "router",
+    });
+    await s.drain();
+    expect(
+      await s.t.query(s.email.inbound.listUnhandled, { limit: 10 }),
+    ).toHaveLength(0);
+    expect(
+      await s.t.query(s.email.inbound.listUnhandled, {
+        tenant: "acme",
+        limit: 10,
+      }),
+    ).toHaveLength(1);
+  });
+
+  test("raw MIME kept only when configured", async () => {
+    const dropped = await setup({ onInbound: true });
+    await dropped.t.action(dropped.email.inbound.receiveRaw, {
+      config: dropped.config,
+      mime: fixture("simple.eml"),
+      source: "router",
+    });
+    await dropped.drain();
+    const [row] = await dropped.rows();
+    expect(row?.state).toBe("handled");
+    expect(row?.rawStorageId).toBeUndefined();
+    // The bytes are gone from storage, not just unlinked: only the text blob is left.
+    expect(
+      await dropped.inComponent((ctx) =>
+        ctx.db.system.query("_storage").collect(),
+      ),
+    ).toHaveLength(1);
+    resetAdaptersForTesting();
+    vi.useRealTimers();
+
+    const kept = await setup({ onInbound: true, keepRawMime: true });
+    await kept.t.action(kept.email.inbound.receiveRaw, {
+      config: kept.config,
+      mime: fixture("simple.eml"),
+      source: "router",
+    });
+    await kept.drain();
+    const [keptRow] = await kept.rows();
+    expect(keptRow?.rawStorageId).toBeDefined();
+    expect(
+      (await kept.text(keptRow?.rawStorageId))?.includes("Simple probe"),
+    ).toBe(true);
+    expect(
+      await kept.inComponent((ctx) =>
+        ctx.db.system.query("_storage").collect(),
+      ),
+    ).toHaveLength(2);
+  });
+});
+
+describe("Message-ID form", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  test("a reply fetched through the real Resend adapter threads to our message", async () => {
+    const s = await setup({ onInbound: true });
+    s.fake.send = async () => ({
+      ok: true,
+      providerId: "p1",
+      rfcMessageId: "<sent-1@mail.example.com>",
+    });
+    const outId = await s.sendMessage({
+      to: "sender@example.org",
+      tags: { ticketId: "t1" },
+    });
+    const [out] = await s.messages();
+    expect(out?.rfcMessageId).toBe("<sent-1@mail.example.com>");
+
+    const reply = {
+      ...receivingEmail,
+      attachments: [],
+      headers: {
+        ...receivingEmail.headers,
+        "in-reply-to": "<sent-1@mail.example.com>",
+        references: "<sent-1@mail.example.com>",
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url !== "https://api.resend.com/emails/receiving/em-in1") {
+          throw new Error(`unexpected fetch ${url}`);
+        }
+        return new Response(JSON.stringify(reply), { status: 200 });
+      }),
+    );
+    // The creds are whatever the app's callback returned: Resend's here.
+    s.setFetch((creds, n) =>
+      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n),
+    );
+    await s.notify(note());
+
+    const m = last();
+    expect(m.parent).toEqual({
+      messageId: outId,
+      tags: { ticketId: "t1" },
+      senderWasRecipient: true,
+    });
+    expect(m.threadId).toBe(out?.threadId);
+    const stored = (await s.messages()).find((x) => x.direction === "inbound");
+    expect(stored).toMatchObject({
+      rfcMessageId: "<abc123example@example.org>",
+      inReplyTo: "<sent-1@mail.example.com>",
+      references: ["<sent-1@mail.example.com>"],
+    });
+  });
+
+  test("Resend's authentication block reaches the app as provider verdicts", async () => {
+    // No trustedAuthServIds: the header is never consulted for Resend.
+    const s = await setup({ onInbound: true });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url !== "https://api.resend.com/emails/receiving/em-in1") {
+          throw new Error(`unexpected fetch ${url}`);
+        }
+        return new Response(
+          JSON.stringify({ ...receivingEmail, attachments: [] }),
+          { status: 200 },
+        );
+      }),
+    );
+    s.setFetch((creds, n) =>
+      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n),
+    );
+    await s.notify(note());
+    expect(last().verdicts).toEqual({
+      spf: "pass",
+      dkim: "pass",
+      dmarc: "pass",
+    });
+    expect((await s.messages())[0]?.verdictsSource).toBe("provider");
+    expect(last().from).toEqual({
+      address: "sender@example.org",
+      name: "Example Sender",
+    });
+  });
+
+  test("bare ids from any adapter are stored in <…> form and still thread", async () => {
+    const s = await setup({ onInbound: true });
+    const outId = await s.sendMessage();
+    const [out] = await s.messages();
+    const bare = (out?.rfcMessageId ?? "").slice(1, -1);
+    s.setMail(
+      mail({
+        messageId: " bare@example.com ",
+        inReplyTo: bare,
+        references: ["root@example.com", `<${bare}>`],
+      }),
+    );
+    await s.notify(note());
+    expect(last().parent?.messageId).toBe(outId);
+    expect(last().threadId).toBe(out?.threadId);
+    const stored = (await s.messages()).find((x) => x.direction === "inbound");
+    expect(stored).toMatchObject({
+      rfcMessageId: "<bare@example.com>",
+      inReplyTo: out?.rfcMessageId,
+      references: ["<root@example.com>", out?.rfcMessageId],
+    });
+  });
+
+  test("an id that is only angle brackets counts as missing", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ messageId: "<>", inReplyTo: "<>", references: ["<>"] }));
+    await s.notify(note());
+    const [msg] = await s.messages();
+    expect(msg?.rfcMessageId).toMatch(/^<inbound-.+@convex-email\.invalid>$/);
+    expect(msg?.inReplyTo).toBeUndefined();
+    expect(msg?.references).toEqual([]);
+  });
+});
+
+describe("account-level routes", () => {
+  test("a reply with no route tenant adopts its parent's tenant", async () => {
+    const s = await setup({ onInbound: true });
+    const outId = await s.sendMessage({
+      tenant: "A",
+      tags: { ticketId: "t1" },
+    });
+    const [out] = await s.messages();
+    s.setMail(
+      mail({
+        messageId: "<r1@example.com>",
+        inReplyTo: out?.rfcMessageId,
+        references: [out?.rfcMessageId as string],
+      }),
+    );
+    await s.notifyIn(undefined, note());
+    const m = last();
+    expect(m.tenant).toBe("A");
+    expect(m.tenantAdopted).toBe(true);
+    expect(m.parent?.messageId).toBe(outId);
+    expect(m.threadId).toBe(out?.threadId);
+    const [row] = await s.rows();
+    expect(row?.tenant).toBe("A");
+    const stored = (await s.messages()).find((x) => x.direction === "inbound");
+    expect(stored?.tenant).toBe("A");
+    // A second copy of the same reply is still recognised as a duplicate.
+    await s.notifyIn(undefined, note("in2"));
+    expect(receivedInbound).toHaveLength(1);
+  });
+
+  test("a stranger quoting our Message-ID gets neither tenant nor parent", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ tenant: "A", tags: { ticketId: "secret" } });
+    const [out] = await s.messages();
+    s.setMail(
+      mail({
+        messageId: "<r1@example.com>",
+        from: { address: "mallory@evil.io" },
+        inReplyTo: out?.rfcMessageId,
+        references: [out?.rfcMessageId as string],
+      }),
+    );
+    await s.notifyIn(undefined, note());
+    const m = last();
+    expect(m.tenant).toBeUndefined();
+    expect(m.tenantAdopted).toBeUndefined();
+    expect(m.parent).toBeUndefined();
+    const [row] = await s.rows();
+    expect(row?.tenant).toBeUndefined();
+  });
+
+  test("a route tenant is not marked adopted", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ tenant: "A" });
+    const [out] = await s.messages();
+    s.setMail(mail({ inReplyTo: out?.rfcMessageId }));
+    await s.notifyIn("A", note());
+    expect(last().parent).toBeDefined();
+    expect(last().tenantAdopted).toBeUndefined();
+  });
+
+  test("an ambiguous Message-ID across tenants is adopted by none", async () => {
+    const s = await setup({ onInbound: true });
+    s.fake.send = async () => ({
+      ok: true,
+      providerId: "p1",
+      rfcMessageId: "<same@mail.example.com>",
+    });
+    await s.sendMessage({ tenant: "A" });
+    await s.sendMessage({ tenant: "B" });
+    s.setMail(
+      mail({
+        messageId: "<r1@example.com>",
+        inReplyTo: "<same@mail.example.com>",
+      }),
+    );
+    await s.notifyIn(undefined, note());
+    expect(last().tenant).toBeUndefined();
+    expect(last().parent).toBeUndefined();
+  });
+
+  test("a route tenant is never replaced by the parent's", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ tenant: "A" });
+    const [out] = await s.messages();
+    s.setMail(mail({ inReplyTo: out?.rfcMessageId }));
+    await s.notifyIn("B", note());
+    expect(last().tenant).toBe("B");
+    expect(last().parent).toBeUndefined();
+  });
+});
+
+describe("hostile Message-IDs", () => {
+  test("a 100 KB run of > is dropped in linear time", async () => {
+    const s = await setup({ onInbound: true });
+    const hostile = `${">".repeat(100_000)}x`;
+    const refs = Array.from({ length: 5000 }, (_, i) => `<r${i}@x>`);
+    s.setMail(
+      mail({
+        messageId: hostile,
+        inReplyTo: hostile,
+        references: [...refs, hostile, "<last@x>"],
+      }),
+    );
+    // Wall-clock time: fake timers move Date and hrtime while draining.
+    const start = vi.getRealSystemTime();
+    await s.notify(note());
+    expect(vi.getRealSystemTime() - start).toBeLessThan(2000);
+    const [msg] = await s.messages();
+    expect(msg?.rfcMessageId).toMatch(/@convex-email\.invalid>$/);
+    expect(msg?.inReplyTo).toBeUndefined();
+    expect(msg?.truncated).toBe(true);
+    // Only the last 50 references are looked at; the hostile one is dropped.
+    expect(msg?.references).toHaveLength(49);
+    expect(msg?.references.at(-1)).toBe("<last@x>");
+  });
+});

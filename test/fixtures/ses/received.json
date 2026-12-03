@@ -1,0 +1,21 @@
+{
+  "notificationType": "Received",
+  "mail": {
+    "timestamp": "2026-12-03T12:00:00.000Z",
+    "source": "grace@example.net",
+    "messageId": "o3vrnil0e2ic28trm7dfhrc2v0clambda4nbp0g1",
+    "destination": ["support@example.com"],
+    "commonHeaders": {"from": ["Grace <grace@example.net>"], "to": ["support@example.com"], "subject": "Question"}
+  },
+  "receipt": {
+    "timestamp": "2026-12-03T12:00:00.000Z",
+    "processingTimeMillis": 574,
+    "recipients": ["support@example.com"],
+    "spamVerdict": {"status": "PASS"},
+    "virusVerdict": {"status": "PASS"},
+    "spfVerdict": {"status": "PASS"},
+    "dkimVerdict": {"status": "FAIL"},
+    "dmarcVerdict": {"status": "GRAY"},
+    "action": {"type": "S3", "topicArn": "arn:aws:sns:us-east-1:123456789012:inbound", "bucketName": "my-inbound-bucket", "objectKeyPrefix": "mail", "objectKey": "mail/o3vrnil0e2ic28trm7dfhrc2v0clambda4nbp0g1"}
+  }
+}

@@ -1,0 +1,38 @@
+/**
+ * What the test app's `credentials` callback does on its next calls. Module
+ * state, set by a test; the callback and the test share one module instance.
+ */
+export type CredentialsCall = {
+  provider: string | null;
+  tenant: string | null;
+  purpose: string;
+};
+
+export const script: {
+  calls: CredentialsCall[];
+  respond: (call: CredentialsCall) => unknown;
+  /** What the app's `onInbound` handler returns (or throws) for a message. */
+  onInbound: (message: unknown) => unknown;
+} = {
+  calls: [],
+  onInbound: () => ({ handled: true }),
+  respond: () => {
+    throw new Error("credentials script not set");
+  },
+};
+
+export function resetScript() {
+  received.length = 0;
+  receivedInbound.length = 0;
+  script.onInbound = () => ({ handled: true });
+  script.calls = [];
+  script.respond = () => {
+    throw new Error("credentials script not set");
+  };
+}
+
+/** Delivery events the test app's `onEvent` handler has received. */
+export const received: unknown[] = [];
+
+/** Inbound messages the test app's `onInbound` handler has received. */
+export const receivedInbound: unknown[] = [];

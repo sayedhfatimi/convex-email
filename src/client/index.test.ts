@@ -1,0 +1,256 @@
+/// <reference types="vite/client" />
+import { makeFunctionReference } from "convex/server";
+import { convexTest } from "convex-test";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import appSchema from "../../test/app/schema.js";
+import { resetScript, script } from "../../test/app/script.js";
+import { createFakeAdapter } from "../adapters/fake.js";
+import {
+  resetAdaptersForTesting,
+  setAdapterForTesting,
+} from "../adapters/registry.js";
+import { signUnsubToken } from "../shared/unsubToken.js";
+import { register } from "../test.js";
+import { Email, type EmailOptions } from "./index.js";
+
+const appModules = import.meta.glob("../../test/app/**/*.*s");
+
+const credentials = makeFunctionReference<"action", Record<string, never>>(
+  "credentials:get",
+) as unknown as EmailOptions["credentials"];
+
+afterEach(() => {
+  vi.useRealTimers();
+  resetAdaptersForTesting();
+  resetScript();
+});
+
+describe("Email", () => {
+  test("constructor rejects sendVia outside providers", () => {
+    const t = convexTest(appSchema, appModules);
+    const component = register(t);
+    expect(
+      () =>
+        new Email(component, {
+          providers: ["resend"],
+          sendVia: "ses",
+          credentials,
+        }),
+    ).toThrow(/sendVia "ses"/);
+  });
+
+  test("constructor rejects Resend inbound without ownDomains", () => {
+    const t = convexTest(appSchema, appModules);
+    const component = register(t);
+    const onInbound = makeFunctionReference<"mutation">(
+      "inbound:route",
+    ) as unknown as EmailOptions["onInbound"];
+    const base = {
+      providers: ["resend" as const],
+      sendVia: "resend" as const,
+      credentials,
+      onInbound,
+    };
+    expect(() => new Email(component, base)).toThrow(/ownDomains/);
+    expect(
+      () => new Email(component, { ...base, resend: { ownDomains: [] } }),
+    ).toThrow(/ownDomains/);
+    expect(
+      () =>
+        new Email(component, {
+          ...base,
+          resend: { ownDomains: ["example.com"] },
+        }),
+    ).not.toThrow();
+    // No inbound handler, or no Resend: nothing to filter.
+    expect(
+      () => new Email(component, { ...base, onInbound: undefined }),
+    ).not.toThrow();
+    expect(
+      () =>
+        new Email(component, {
+          ...base,
+          providers: ["ses"],
+          sendVia: "ses",
+        }),
+    ).not.toThrow();
+  });
+
+  test("testMode defaults to true: a send with no options is `test`", async () => {
+    vi.useFakeTimers();
+    resetScript();
+    script.respond = () => ({
+      provider: "resend",
+      apiKey: "k",
+      webhookSecret: "w",
+    });
+    const fake = createFakeAdapter();
+    setAdapterForTesting("resend", fake);
+    const t = convexTest(appSchema, appModules);
+    const component = register(t);
+    const mail = new Email(component, {
+      providers: ["resend"],
+      sendVia: "resend",
+      credentials,
+    });
+    const id = await t.run(async (ctx) =>
+      mail.send(ctx, {
+        from: "Me <me@example.com>",
+        to: "someone@example.org",
+        subject: "hi",
+        text: "hello",
+      }),
+    );
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await t.run(async (ctx) => mail.status(ctx, id))).toBe("test");
+    expect(fake.sent).toHaveLength(0);
+  });
+
+  test("testMode: false sends for real", async () => {
+    vi.useFakeTimers();
+    resetScript();
+    script.respond = () => ({
+      provider: "resend",
+      apiKey: "k",
+      webhookSecret: "w",
+    });
+    const fake = createFakeAdapter();
+    setAdapterForTesting("resend", fake);
+    const t = convexTest(appSchema, appModules);
+    const mail = new Email(register(t), {
+      providers: ["resend"],
+      sendVia: "resend",
+      credentials,
+      testMode: false,
+    });
+    const id = await t.run(async (ctx) =>
+      mail.send(ctx, {
+        from: "Me <me@example.com>",
+        to: "someone@example.org",
+        subject: "hi",
+        text: "hello",
+      }),
+    );
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await t.run(async (ctx) => mail.status(ctx, id))).toBe("sent");
+    expect(fake.sent).toHaveLength(1);
+  });
+
+  test("resend.ownDomains are trimmed, lower-cased and lose a leading @", async () => {
+    vi.useFakeTimers();
+    resetScript();
+    setAdapterForTesting("resend", createFakeAdapter());
+    const t = convexTest(appSchema, appModules);
+    const mail = new Email(register(t), {
+      providers: ["resend"],
+      sendVia: "resend",
+      credentials,
+      resend: { ownDomains: [" @Mail.Example.COM ", "Other.io", "  "] },
+    });
+    await t.run(async (ctx) =>
+      mail.send(ctx, {
+        from: "me@mail.example.com",
+        to: "someone@example.org",
+        subject: "hi",
+        text: "hello",
+      }),
+    );
+    const config = (await (
+      t as unknown as {
+        runInComponent: (
+          path: string,
+          fn: (ctx: {
+            db: { query: (t: "config") => { first: () => Promise<unknown> } };
+          }) => Promise<unknown>,
+        ) => Promise<unknown>;
+      }
+    ).runInComponent("email", (ctx) => ctx.db.query("config").first())) as {
+      adapterOptions: { resend?: { ownDomains: string[] } };
+    };
+    expect(config.adapterOptions.resend?.ownDomains).toEqual([
+      "mail.example.com",
+      "other.io",
+    ]);
+    // Entries that normalise to nothing do not satisfy the inbound check.
+    const onInbound = makeFunctionReference<"mutation">(
+      "inbound:route",
+    ) as unknown as EmailOptions["onInbound"];
+    expect(
+      () =>
+        new Email(register(convexTest(appSchema, appModules)), {
+          providers: ["resend"],
+          sendVia: "resend",
+          credentials,
+          onInbound,
+          resend: { ownDomains: [" ", "@"] },
+        }),
+    ).toThrow(/ownDomains/);
+  });
+
+  test("tenantPathPrefix must start and end with a slash", () => {
+    const t = convexTest(appSchema, appModules);
+    const mail = new Email(register(t), {
+      providers: ["resend"],
+      sendVia: "resend",
+      credentials,
+    });
+    expect(() =>
+      mail.webhookHandler("ses", { tenantPathPrefix: "/email/webhook/ses" }),
+    ).toThrow(/start and end with/);
+  });
+});
+
+describe("unsubscribe confirm page (no redirectTo)", () => {
+  const SECRET = "page-secret";
+  async function app() {
+    vi.useFakeTimers();
+    resetScript();
+    script.respond = () => ({ unsubscribeSecret: SECRET });
+    const t = convexTest(appSchema, appModules);
+    const component = register(t);
+    return { t, component };
+  }
+  const unsubs = (t: Awaited<ReturnType<typeof app>>, address: string) =>
+    t.t.run(async (ctx) =>
+      ctx.runQuery(t.component.unsubscribe.list, { address }),
+    );
+
+  test("GET renders one confirm form posting the token back; POSTing it records", async () => {
+    const a = await app();
+    const token = await signUnsubToken(SECRET, {
+      address: "page@example.org",
+      category: "news",
+    });
+    const res = await a.t.fetch(`/unsub?t=${token}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const html = await res.text();
+    expect(html).toContain('<form method="post" action="/unsub">');
+    expect(html.match(/<form/g)).toHaveLength(1);
+    expect(html.match(/<button/g)).toHaveLength(1);
+    // Nothing from the request but the token; nothing about the address.
+    expect(html).not.toContain("page@example.org");
+    expect(html).not.toContain("news");
+    expect(await unsubs(a, "page@example.org")).toHaveLength(0);
+
+    const posted = /name="t" value="([^"]*)"/.exec(html)?.[1] ?? "";
+    expect(posted).toBe(token);
+    const post = await a.t.fetch("/unsub", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ t: posted }).toString(),
+    });
+    expect(post.status).toBe(200);
+    expect(await unsubs(a, "page@example.org")).toHaveLength(1);
+  });
+
+  test("an invalid link is a 400 that echoes nothing", async () => {
+    const a = await app();
+    const bad = '"><script>alert(1)</script>';
+    const res = await a.t.fetch(`/unsub?t=${encodeURIComponent(bad)}`);
+    expect(res.status).toBe(400);
+    const text = await res.text();
+    expect(text).not.toContain("script");
+    expect(text).not.toContain("<");
+  });
+});

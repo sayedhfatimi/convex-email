@@ -1,0 +1,17 @@
+{
+  "created_at": "2026-12-03T11:24:26.932Z",
+  "data": {
+    "created_at": "2026-12-03T11:24:24.993Z",
+    "email_id": "01a23ba6-01b3-73ff-9f2c-15581723dd08",
+    "from": "Probe <probe@resend-test.convex-email.dev>",
+    "message_id": "<010201a23ba60320-a704bc76-b199-435d-a21f-018cfe433dd0-000000@eu-west-1.amazonses.com>",
+    "subject": "convex-email probe: complaint",
+    "tags": {
+      "probe": "complaint"
+    },
+    "to": [
+      "complained@resend.dev"
+    ]
+  },
+  "type": "email.delivered"
+}

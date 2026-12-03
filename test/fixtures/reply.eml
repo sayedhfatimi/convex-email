@@ -1,0 +1,11 @@
+From: Bob <bob@example.com>
+To: alice@example.com
+Subject: Re: Hello
+Message-ID: <r2@example.com>
+In-Reply-To: <a1@example.com>
+References: <root@example.com> <a1@example.com>
+Date: Thu, 03 Dec 2026 07:00:00 +0000
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Thanks!

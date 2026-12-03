@@ -1,0 +1,245 @@
+import { parseAddressList } from "../../shared/address.js";
+import { toVerdict } from "../../shared/authResults.js";
+import { readCapped } from "../../shared/readCapped.js";
+import type {
+  Addr,
+  InboundNotification,
+  ParsedAttachment,
+  ParsedInbound,
+} from "../../shared/types.js";
+import { RESEND_API, RESEND_MAX_BYTES } from "./send.js";
+
+const MAX_ATTACHMENTS = 100;
+
+type Json = Record<string, unknown>;
+
+const isObject = (x: unknown): x is Json =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
+const str = (x: unknown): string => (typeof x === "string" ? x : "");
+
+async function getJson(apiKey: string, path: string): Promise<Json> {
+  let res: Response;
+  try {
+    res = await fetch(`${RESEND_API}${path}`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch {
+    throw new Error("Resend receiving fetch failed");
+  }
+  if (!res.ok) throw new Error(`Resend receiving fetch failed (${res.status})`);
+  const json: unknown = await res.json();
+  if (!isObject(json)) throw new Error("Resend receiving fetch failed");
+  return json;
+}
+
+/** Resend returns headers as an object or as `{ name, value }[]`. */
+function normalizeHeaders(raw: unknown): { name: string; value: string }[] {
+  const out: { name: string; value: string }[] = [];
+  if (Array.isArray(raw)) {
+    for (const h of raw) {
+      if (isObject(h) && typeof h.name === "string") {
+        out.push({ name: h.name, value: str(h.value) });
+      }
+    }
+  } else if (isObject(raw)) {
+    for (const [name, value] of Object.entries(raw)) {
+      for (const v of Array.isArray(value) ? value : [value]) {
+        if (typeof v === "string") out.push({ name, value: v });
+      }
+    }
+  }
+  return out;
+}
+
+function headerValue(
+  headers: { name: string; value: string }[],
+  name: string,
+): string | undefined {
+  const lower = name.toLowerCase();
+  return headers.find((h) => h.name.toLowerCase() === lower)?.value;
+}
+
+function addrs(raw: unknown): Addr[] {
+  const list = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : [];
+  return parseAddressList(
+    list.filter((x): x is string => typeof x === "string"),
+  );
+}
+
+function stripAngles(id: string): string {
+  return id.trim().replace(/^<|>$/g, "");
+}
+
+/** A byte count as a number or a numeric string; anything else is unknown. */
+function sizeOf(x: unknown): number | undefined {
+  const n =
+    typeof x === "number"
+      ? x
+      : typeof x === "string" && x.trim()
+        ? Number(x)
+        : NaN;
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+/** The header's display name, only when it names the same address as `from`. */
+function displayName(
+  headerFrom: string | undefined,
+  from: Addr,
+): string | undefined {
+  if (!headerFrom) return undefined;
+  const [h] = parseAddressList([headerFrom]);
+  if (!h?.name || h.address.toLowerCase() !== from.address.toLowerCase()) {
+    return undefined;
+  }
+  return h.name;
+}
+
+/** Resend JSON-quotes the Date header; strip one pair of quotes. */
+function headerDate(raw: string | undefined): number {
+  let v = (raw ?? "").trim();
+  if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+    v = v.slice(1, -1).trim();
+  }
+  return v ? Date.parse(v) : Number.NaN;
+}
+
+/** Null when the attachment was skipped for size. */
+async function fetchAttachment(
+  apiKey: string,
+  emailId: string,
+  meta: Json,
+  limit: number,
+): Promise<ParsedAttachment | null> {
+  const id = str(meta.id);
+  if (!id) return null;
+  const listed = sizeOf(meta.size);
+  if (listed !== undefined && listed > limit) return null;
+  const detail = await getJson(
+    apiKey,
+    `/emails/receiving/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(id)}`,
+  );
+  const declared = sizeOf(detail.size);
+  if (declared !== undefined && declared > limit) return null;
+  const url = str(detail.download_url);
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(url);
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || parsed.protocol !== "https:") {
+    throw new Error("Resend attachment download url is not https");
+  }
+  let res: Response;
+  try {
+    // No Authorization header: the download url is a pre-signed link. A
+    // redirect could leave https, so none is followed.
+    res = await fetch(parsed.toString(), {
+      redirect: "manual",
+      signal: AbortSignal.timeout(60_000),
+    });
+  } catch {
+    throw new Error("Resend attachment download failed");
+  }
+  if (
+    res.type === "opaqueredirect" ||
+    (res.status >= 300 && res.status < 400)
+  ) {
+    throw new Error("Resend attachment download was redirected");
+  }
+  if (!res.ok) {
+    throw new Error(`Resend attachment download failed (${res.status})`);
+  }
+  const content = await readCapped(res, limit);
+  if (!content) return null;
+  const source = { ...detail, ...meta };
+  const contentId = stripAngles(str(source.content_id));
+  const disposition =
+    str(source.content_disposition).toLowerCase() === "inline" ||
+    (!source.content_disposition && contentId)
+      ? "inline"
+      : "attachment";
+  return {
+    filename: str(source.filename) || "attachment",
+    contentType: str(source.content_type) || "application/octet-stream",
+    size: content.byteLength,
+    ...(contentId ? { contentId } : {}),
+    disposition,
+    content,
+  };
+}
+
+export async function fetchResendInbound(
+  creds: { apiKey: string },
+  n: InboundNotification,
+): Promise<ParsedInbound> {
+  if (n.location.kind !== "resend") {
+    throw new Error("not a Resend inbound notification");
+  }
+  const emailId = n.location.emailId;
+  const full = await getJson(
+    creds.apiKey,
+    `/emails/receiving/${encodeURIComponent(emailId)}`,
+  );
+
+  const headers = normalizeHeaders(full.headers);
+  // Message-IDs keep their angle brackets, as stored for every other source
+  // (the pipeline normalises them again, so a bare id still matches).
+  const messageId = (
+    str(full.message_id) ||
+    headerValue(headers, "Message-ID") ||
+    ""
+  ).trim();
+  const inReplyTo = (headerValue(headers, "In-Reply-To") ?? "").trim();
+  const references = (headerValue(headers, "References") ?? "")
+    .split(/\s+/)
+    .filter(Boolean);
+  const bare =
+    addrs(full.from)[0] ?? (n.from ? { address: n.from } : undefined);
+  const name = bare && displayName(headerValue(headers, "From"), bare);
+  const from = bare && (name ? { ...bare, name } : bare);
+  let date = headerDate(headerValue(headers, "Date"));
+  if (Number.isNaN(date)) date = Date.parse(str(full.created_at));
+
+  const auth = isObject(full.authentication) ? full.authentication : {};
+  const verdicts: NonNullable<ParsedInbound["verdicts"]> = {};
+  for (const k of ["spf", "dkim", "dmarc"] as const) {
+    const v = toVerdict(auth[k]);
+    if (v) verdicts[k] = v;
+  }
+
+  const attachments: ParsedAttachment[] = [];
+  const listed = Array.isArray(full.attachments) ? full.attachments : [];
+  let truncated = listed.length > MAX_ATTACHMENTS;
+  let total = 0;
+  for (const meta of listed.slice(0, MAX_ATTACHMENTS)) {
+    if (!isObject(meta)) continue;
+    const limit = RESEND_MAX_BYTES - total;
+    const a = await fetchAttachment(creds.apiKey, emailId, meta, limit);
+    if (!a) {
+      truncated = true;
+      continue;
+    }
+    total += a.size;
+    attachments.push(a);
+  }
+
+  return {
+    ...(messageId ? { messageId } : {}),
+    ...(inReplyTo ? { inReplyTo } : {}),
+    references,
+    from: from ?? { address: "" },
+    to: addrs(full.to),
+    cc: addrs(full.cc),
+    replyTo: addrs(full.reply_to),
+    subject: str(full.subject),
+    ...(str(full.text) ? { text: str(full.text) } : {}),
+    ...(str(full.html) ? { html: str(full.html) } : {}),
+    headers,
+    ...(Number.isNaN(date) ? {} : { date }),
+    attachments,
+    ...(truncated ? { truncated: true } : {}),
+    ...(Object.keys(verdicts).length > 0 ? { verdicts } : {}),
+  };
+}

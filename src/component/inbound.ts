@@ -1,0 +1,1079 @@
+import { vOnCompleteArgs, Workpool } from "@convex-dev/workpool";
+import type { FunctionReference } from "convex/server";
+import { v } from "convex/values";
+import { getAdapter } from "../adapters/index.js";
+import { normalizeAddress } from "../shared/address.js";
+import type { Verdict } from "../shared/authResults.js";
+import { parseAuthenticationResults } from "../shared/authResults.js";
+import { parseMime } from "../shared/mime.js";
+import { sanitizeInboundHtml } from "../shared/sanitize.js";
+import type {
+  Addr,
+  InboundForApp,
+  ParsedInbound,
+  ProviderName,
+} from "../shared/types.js";
+import {
+  vAddr,
+  vDisposition,
+  vInboundNotification,
+  vRuntimeConfig,
+  vVerdicts,
+} from "../shared/validators.js";
+import { components, internal } from "./_generated/api.js";
+import type { Doc, Id } from "./_generated/dataModel.js";
+import {
+  type ActionCtx,
+  action,
+  internalAction,
+  internalMutation,
+  internalQuery,
+  type MutationCtx,
+  query,
+} from "./_generated/server.js";
+import { getConfig } from "./config.js";
+import { fetchCredentials, redact, secretStrings } from "./credentials.js";
+import { vInboundProvider, vInboundState } from "./schema.js";
+
+/** Its own lane: a slow or failing app handler never delays a send. */
+const callbacks = new Workpool(components.callbacks, { maxParallelism: 5 });
+
+/** Text and HTML together over this go by reference, not inline. */
+const BODY_INLINE_LIMIT = 256 * 1024;
+/** A pathological header must not push the message row past 1 MiB. */
+const MAX_HEADER_VALUE = 8 * 1024;
+const MAX_HEADERS = 200;
+const MAX_HEADER_BYTES = 64 * 1024;
+const MAX_SUBJECT = 2000;
+const MAX_ADDRS = 500;
+const MAX_ADDRESS = 320;
+const MAX_NAME = 256;
+/** Addresses are stored twice (bare columns and `addrs`), so half of 128 KiB. */
+const MAX_ADDR_BYTES = 64 * 1024;
+const MAX_ATTACHMENTS = 100;
+const MAX_FILENAME = 255;
+/** Rows read when looking for earlier mail with the same Message-ID. */
+const MAX_SAME_ID = 50;
+const MAX_REFERENCES = 50;
+const MAX_ID = 512;
+/** Waits before the scheduled fetch re-attempts: 30 s, 2 min, 10 min. */
+const FETCH_RETRY_MS = [30_000, 120_000, 600_000];
+const REUSED_NOTE = "Message-ID reused by a different message";
+const MAX_NOTE = 500;
+const MAX_FAILURE = 1000;
+const MAX_THREAD_CANDIDATES = 21;
+
+const bytes = (s: string | undefined) =>
+  s === undefined ? 0 : new TextEncoder().encode(s).byteLength;
+
+const truncate = (s: string, max: number) =>
+  s.length > max ? `${s.slice(0, max - 1)}…` : s;
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * Cut to at most `max` UTF-8 bytes (Convex limits documents in bytes, and a
+ * CJK character is three), never in the middle of a character or surrogate pair.
+ */
+function cutBytes(s: string, max: number): string {
+  if (bytes(s) <= max) return s;
+  let used = 0;
+  let end = 0;
+  for (const ch of s) {
+    const n = bytes(ch);
+    if (used + n > max) break;
+    used += n;
+    end += ch.length;
+  }
+  return s.slice(0, end);
+}
+
+/** Sender-controlled input cut to what a message row can always hold. */
+function bound(parsed: ParsedInbound) {
+  let truncated = false;
+  const cut = (s: string, max: number) => {
+    const out = cutBytes(s, max);
+    if (out.length !== s.length) truncated = true;
+    return out;
+  };
+  // One budget for every address list together (from, to, cc, replyTo).
+  let addrBudget = MAX_ADDR_BYTES;
+  const list = (xs: Addr[]) => {
+    if (xs.length > MAX_ADDRS) truncated = true;
+    const out: Addr[] = [];
+    for (const a of xs.slice(0, MAX_ADDRS)) {
+      const address = cut(a.address, MAX_ADDRESS);
+      const name = a.name === undefined ? undefined : cut(a.name, MAX_NAME);
+      const size = bytes(address) + bytes(name);
+      if (size > addrBudget) {
+        truncated = true;
+        break;
+      }
+      addrBudget -= size;
+      out.push(name === undefined ? { address } : { address, name });
+    }
+    return out;
+  };
+  // Every msg-id is kept in `<…>` form, whatever the adapter (or raw MIME)
+  // handed over, so a bare id from one source still matches another's. The
+  // size cap comes first and the brackets go by index scans: no regex ever
+  // runs over a sender-controlled id.
+  const id = (s: string | undefined) => {
+    if (s === undefined) return undefined;
+    if (bytes(s) > MAX_ID + 2) {
+      truncated = true;
+      return undefined;
+    }
+    const t = s.trim();
+    let start = 0;
+    let end = t.length;
+    while (start < end && t[start] === "<") start++;
+    while (end > start && t[end - 1] === ">") end--;
+    const inner = t.slice(start, end).trim();
+    if (!inner) return undefined;
+    const out = `<${inner}>`;
+    if (bytes(out) > MAX_ID) {
+      truncated = true;
+      return undefined;
+    }
+    return out;
+  };
+  const headers: { name: string; value: string }[] = [];
+  let headerBytes = 0;
+  for (const h of parsed.headers) {
+    const value = cut(h.value, MAX_HEADER_VALUE);
+    const size = bytes(h.name) + bytes(value);
+    if (
+      headers.length >= MAX_HEADERS ||
+      bytes(h.name) > MAX_ID ||
+      headerBytes + size > MAX_HEADER_BYTES
+    ) {
+      truncated = true;
+      break;
+    }
+    headers.push({ name: h.name, value });
+    headerBytes += size;
+  }
+  // Only the last (nearest) references are kept; the rest are never read.
+  if (parsed.references.length > MAX_REFERENCES) truncated = true;
+  const refs = parsed.references.slice(-MAX_REFERENCES).flatMap((r) => {
+    const x = id(r);
+    return x === undefined ? [] : [x];
+  });
+  if (parsed.attachments.length > MAX_ATTACHMENTS) truncated = true;
+  if (parsed.truncated) truncated = true;
+  const attachments = parsed.attachments.slice(0, MAX_ATTACHMENTS).map((a) => ({
+    ...a,
+    filename: cut(a.filename, MAX_FILENAME),
+    contentType: cut(a.contentType, MAX_FILENAME),
+    contentId:
+      a.contentId === undefined ? undefined : cut(a.contentId, MAX_FILENAME),
+  }));
+  const from = list([parsed.from])[0] ?? { address: "" };
+  const to = list(parsed.to);
+  const cc = list(parsed.cc);
+  const replyTo = list(parsed.replyTo);
+  const subject = cut(parsed.subject, MAX_SUBJECT);
+  const rfcMessageId = id(parsed.messageId);
+  const inReplyTo = id(parsed.inReplyTo);
+  // `truncated` is read last: every cut above has been counted by now.
+  return {
+    attachments,
+    truncated,
+    rfcMessageId,
+    inReplyTo,
+    references: refs,
+    from,
+    to,
+    cc,
+    replyTo,
+    subject,
+    headers,
+  };
+}
+
+/**
+ * Only the topmost Authentication-Results header counts, and only when the
+ * host that added it is trusted: a forged one deeper down is never read.
+ */
+function trustedAuthResults(
+  headers: { name: string; value: string }[],
+  trusted: string[] | undefined,
+): string | undefined {
+  const ids = new Set(
+    (trusted ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
+  );
+  if (ids.size === 0) return undefined;
+  const top = headers.find(
+    (h) => h.name.toLowerCase() === "authentication-results",
+  );
+  if (!top) return undefined;
+  const id = top.value.trim().split(/[\s;]/)[0]?.toLowerCase() ?? "";
+  return ids.has(id) ? top.value : undefined;
+}
+
+const hex = (buf: ArrayBuffer) =>
+  Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join(
+    "",
+  );
+
+/** SHA-256 over subject, bodies and each attachment's name, size and bytes. */
+async function contentHash(p: ParsedInbound): Promise<string> {
+  const parts = await Promise.all(
+    p.attachments.map(
+      async (a) =>
+        [
+          a.filename,
+          a.content.byteLength,
+          hex(await crypto.subtle.digest("SHA-256", a.content)),
+        ] as const,
+    ),
+  );
+  const data = new TextEncoder().encode(
+    JSON.stringify([p.subject, p.text ?? null, p.html ?? null, parts]),
+  );
+  return hex(await crypto.subtle.digest("SHA-256", data));
+}
+
+function enqueueProcess(
+  ctx: MutationCtx,
+  inboundId: Id<"inbound">,
+  runAfter?: number,
+): Promise<unknown> {
+  return callbacks.enqueueAction(
+    ctx,
+    internal.inbound.process,
+    { inboundId },
+    {
+      onComplete: internal.inbound.processed,
+      context: { inboundId },
+      ...(runAfter === undefined ? {} : { runAfter }),
+    },
+  );
+}
+
+/**
+ * Record an inbound notification and queue its processing. A second
+ * notification for the same `(tenant, provider, providerId)` is a no-op.
+ */
+export const accept = internalMutation({
+  args: {
+    provider: vInboundProvider,
+    tenant: v.optional(v.string()),
+    notification: vInboundNotification,
+  },
+  returns: v.object({ created: v.boolean() }),
+  handler: async (ctx, { provider, tenant, notification }) => {
+    const seen = await ctx.db
+      .query("inbound")
+      .withIndex("by_tenant_provider_providerId", (q) =>
+        q
+          .eq("tenant", tenant)
+          .eq("provider", provider)
+          .eq("providerId", notification.providerId),
+      )
+      .first();
+    if (seen) return { created: false };
+    const inboundId = await ctx.db.insert("inbound", {
+      provider,
+      providerId: notification.providerId,
+      tenant,
+      notification,
+      state: "received",
+    });
+    await enqueueProcess(ctx, inboundId);
+    return { created: true };
+  },
+});
+
+export const acceptRaw = internalMutation({
+  args: {
+    tenant: v.optional(v.string()),
+    source: v.string(),
+    rawStorageId: v.id("_storage"),
+    verdicts: v.optional(vVerdicts),
+  },
+  returns: v.id("inbound"),
+  handler: async (ctx, { tenant, source, rawStorageId, verdicts }) => {
+    const inboundId = await ctx.db.insert("inbound", {
+      provider: "raw",
+      tenant,
+      source,
+      rawStorageId,
+      verdicts,
+      state: "received",
+    });
+    await enqueueProcess(ctx, inboundId);
+    return inboundId;
+  },
+});
+
+/**
+ * Hand in a raw RFC 822 message the app already holds. Runs the same pipeline
+ * as a provider notification; the bytes are stored first because processing
+ * reads them back, and deleted afterwards unless `keepRawMime`.
+ */
+export const receiveRaw = action({
+  args: {
+    config: vRuntimeConfig,
+    mime: v.bytes(),
+    tenant: v.optional(v.string()),
+    source: v.string(),
+    verdicts: v.optional(vVerdicts),
+  },
+  returns: v.id("inbound"),
+  handler: async (
+    ctx,
+    { config, mime, tenant, source, verdicts },
+  ): Promise<Id<"inbound">> => {
+    await ctx.runMutation(internal.config.upsert, { config });
+    const rawStorageId = await ctx.storage.store(
+      new Blob([mime], { type: "message/rfc822" }),
+    );
+    return await ctx.runMutation(internal.inbound.acceptRaw, {
+      tenant: tenant ?? config.defaultTenant,
+      source,
+      rawStorageId,
+      verdicts,
+    });
+  },
+});
+
+export const load = internalQuery({
+  args: { inboundId: v.id("inbound") },
+  handler: async (ctx, { inboundId }) => {
+    const row = await ctx.db.get(inboundId);
+    if (!row) return null;
+    return { row, config: await getConfig(ctx) };
+  },
+});
+
+async function obtain(
+  ctx: ActionCtx,
+  row: Doc<"inbound">,
+  config: Doc<"config">,
+  secrets: string[],
+): Promise<ParsedInbound> {
+  if (row.provider === "raw") {
+    if (!row.rawStorageId) throw new Error("raw message is missing");
+    const blob = await ctx.storage.get(row.rawStorageId);
+    if (!blob) throw new Error("raw message is missing from storage");
+    return await parseMime(await blob.arrayBuffer());
+  }
+  const provider: ProviderName = row.provider;
+  if (!row.notification) throw new Error("inbound notification is missing");
+  const creds = await fetchCredentials(ctx, config, {
+    provider,
+    tenant: row.tenant,
+    purpose: "fetchInbound",
+  });
+  if ((creds as { provider?: unknown } | null)?.provider !== provider) {
+    throw new Error(`credentials provider mismatch: expected ${provider}`);
+  }
+  secrets.push(...secretStrings(creds));
+  return await getAdapter(provider).fetchInbound(creds, row.notification);
+}
+
+type Stored = {
+  storageId: Id<"_storage">;
+  filename: string;
+  contentType: string;
+  size: number;
+  contentId?: string;
+  disposition: "attachment" | "inline";
+};
+
+/**
+ * Fetch (or read) and parse the message, clean and store its parts, then hand
+ * it to `commit`. Any failure is recorded on the row, never thrown away.
+ */
+export const process = internalAction({
+  args: { inboundId: v.id("inbound") },
+  handler: async (ctx, { inboundId }): Promise<null> => {
+    const loaded = await ctx.runQuery(internal.inbound.load, { inboundId });
+    if (loaded?.row.state !== "received") return null;
+    const { row, config } = loaded;
+    const secrets: string[] = [];
+    const storedIds: Id<"_storage">[] = [];
+    let fetching = false;
+    try {
+      if (!config) throw new Error("inbound config missing");
+      if (row.provider !== "raw" && !row.notification) {
+        throw new Error("inbound notification is missing");
+      }
+      fetching = row.provider !== "raw";
+      const parsed = await obtain(ctx, row, config, secrets);
+      fetching = false;
+
+      // Notification (or caller) verdicts win, then verdicts the provider
+      // returned with the fetch; else a trusted host's header.
+      let verdicts: { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict } = {};
+      let verdictsSource: string | undefined;
+      // Explicit verdicts, even `{}`, are authoritative: no header is read.
+      const given =
+        row.provider === "raw" ? row.verdicts : row.notification?.verdicts;
+      if (given !== undefined) {
+        verdicts = given;
+        verdictsSource = row.provider === "raw" ? row.source : "provider";
+      } else if (parsed.verdicts !== undefined) {
+        verdicts = parsed.verdicts;
+        verdictsSource = "provider";
+      } else {
+        const header = trustedAuthResults(
+          parsed.headers,
+          config.trustedAuthServIds,
+        );
+        const fromHeader = parseAuthenticationResults(header);
+        if (fromHeader.spf || fromHeader.dkim || fromHeader.dmarc) {
+          verdicts = fromHeader;
+          verdictsSource = "authentication-results";
+        }
+      }
+      const hash = await contentHash(parsed);
+      const b = bound(parsed);
+
+      let html: string | undefined;
+      let hasRemoteImages = false;
+      if (parsed.html !== undefined) {
+        const clean = sanitizeInboundHtml(parsed.html);
+        html = clean.html;
+        hasRemoteImages = clean.hasRemoteImages;
+      }
+      const text = parsed.text;
+
+      const store = async (data: BlobPart, type: string) => {
+        const id = await ctx.storage.store(new Blob([data], { type }));
+        storedIds.push(id);
+        return id;
+      };
+      const textStorageId =
+        text === undefined ? undefined : await store(text, "text/plain");
+      const htmlStorageId =
+        html === undefined ? undefined : await store(html, "text/html");
+      const attachments: Stored[] = [];
+      for (const a of b.attachments) {
+        attachments.push({
+          storageId: await store(a.content, a.contentType),
+          filename: a.filename,
+          contentType: a.contentType,
+          size: a.content.byteLength,
+          contentId: a.contentId,
+          disposition: a.disposition,
+        });
+      }
+
+      const bodyByReference = bytes(text) + bytes(html) > BODY_INLINE_LIMIT;
+      await ctx.runMutation(internal.inbound.commit, {
+        inboundId,
+        rfcMessageId: b.rfcMessageId,
+        inReplyTo: b.inReplyTo,
+        references: b.references,
+        from: b.from,
+        to: b.to,
+        cc: b.cc,
+        replyTo: b.replyTo,
+        subject: b.subject,
+        headers: b.headers,
+        contentHash: hash,
+        truncated: b.truncated,
+        textStorageId,
+        htmlStorageId,
+        hasRemoteImages,
+        verdicts,
+        verdictsSource,
+        attachments,
+        inline: bodyByReference ? undefined : { text, html },
+      });
+    } catch (e) {
+      for (const id of storedIds) {
+        try {
+          await ctx.storage.delete(id);
+        } catch {
+          // Already gone.
+        }
+      }
+      const failure = truncate(redact(errorText(e), secrets), MAX_FAILURE);
+      // A provider fetch may fail for a moment only: try again on a schedule.
+      await ctx.runMutation(
+        fetching ? internal.inbound.fetchFailed : internal.inbound.fail,
+        { inboundId, failure },
+      );
+    }
+    return null;
+  },
+});
+
+export const fetchFailed = internalMutation({
+  args: { inboundId: v.id("inbound"), failure: v.string() },
+  handler: async (ctx, { inboundId, failure }): Promise<null> => {
+    const row = await ctx.db.get(inboundId);
+    if (row?.state !== "received") return null;
+    const attempts = row.attempts ?? 0;
+    const wait = FETCH_RETRY_MS[attempts];
+    if (wait === undefined) {
+      await ctx.db.patch(inboundId, { state: "failed", failure });
+      return null;
+    }
+    await ctx.db.patch(inboundId, { attempts: attempts + 1 });
+    // Through the pool, so its onComplete covers a run that dies outside try.
+    await enqueueProcess(ctx, inboundId, wait);
+    return null;
+  },
+});
+
+export const fail = internalMutation({
+  args: { inboundId: v.id("inbound"), failure: v.string() },
+  handler: async (ctx, { inboundId, failure }): Promise<null> => {
+    const row = await ctx.db.get(inboundId);
+    if (!row || (row.state !== "received" && row.state !== "fetched")) {
+      return null;
+    }
+    await ctx.db.patch(inboundId, { state: "failed", failure });
+    return null;
+  },
+});
+
+/** Terminal outcome of `process`: catches runs that ended by throwing. */
+export const processed = internalMutation({
+  args: vOnCompleteArgs(v.object({ inboundId: v.id("inbound") })),
+  handler: async (ctx, { context, result }): Promise<null> => {
+    if (result.kind === "success") return null;
+    const row = await ctx.db.get(context.inboundId);
+    if (row?.state !== "received") return null;
+    const failure =
+      result.kind === "failed"
+        ? truncate(result.error, MAX_FAILURE)
+        : "processing was canceled";
+    await ctx.db.patch(context.inboundId, { state: "failed", failure });
+    return null;
+  },
+});
+
+type Candidates = {
+  /** The nearest stored message of either direction, for the thread id. */
+  thread: Doc<"messages"> | null;
+  /** The nearest of OUR messages it answers, for the app. */
+  outbound: Doc<"messages"> | null;
+};
+
+/** Nearest first: In-Reply-To, then References from the last. */
+const candidateIds = (inReplyTo: string | undefined, references: string[]) =>
+  [
+    ...new Set([
+      ...(inReplyTo ? [inReplyTo] : []),
+      ...[...references].reverse(),
+    ]),
+  ].slice(0, MAX_THREAD_CANDIDATES);
+
+/**
+ * Mail that arrived with no tenant (an account-level route and no default)
+ * answering one of our messages takes that message's tenant, but only when
+ * its From is one of that message's recipients: anyone can quote one of our
+ * Message-IDs. Only the nearest cited id that matches our outbound mail
+ * counts, and only when exactly one outbound message carries it.
+ */
+async function adoptTenant(
+  ctx: Pick<MutationCtx, "db">,
+  from: string,
+  inReplyTo: string | undefined,
+  references: string[],
+): Promise<string | undefined> {
+  for (const id of candidateIds(inReplyTo, references)) {
+    const outbound = (
+      await ctx.db
+        .query("messages")
+        .withIndex("by_rfcMessageId", (q) => q.eq("rfcMessageId", id))
+        .take(MAX_SAME_ID)
+    ).filter((m) => m.direction === "outbound");
+    if (outbound.length === 0) continue;
+    const [parent] = outbound;
+    if (outbound.length !== 1 || !parent) return undefined;
+    const sender = normalizeAddress(from);
+    const recipients = [...parent.to, ...parent.cc, ...parent.bcc];
+    return recipients.some((r) => normalizeAddress(r) === sender)
+      ? parent.tenant
+      : undefined;
+  }
+  return undefined;
+}
+
+async function findParents(
+  ctx: Pick<MutationCtx, "db">,
+  tenant: string | undefined,
+  inReplyTo: string | undefined,
+  references: string[],
+): Promise<Candidates> {
+  const ids = candidateIds(inReplyTo, references);
+  let thread: Doc<"messages"> | null = null;
+  let outbound: Doc<"messages"> | null = null;
+  for (const id of ids) {
+    const same = await ctx.db
+      .query("messages")
+      .withIndex("by_tenant_rfcMessageId", (q) =>
+        q.eq("tenant", tenant).eq("rfcMessageId", id),
+      )
+      .take(MAX_SAME_ID);
+    for (const m of same) {
+      thread ??= m;
+      if (m.direction === "outbound") outbound ??= m;
+    }
+    if (thread && outbound) break;
+  }
+  return { thread, outbound };
+}
+
+const vStored = v.object({
+  storageId: v.id("_storage"),
+  filename: v.string(),
+  contentType: v.string(),
+  size: v.number(),
+  contentId: v.optional(v.string()),
+  disposition: vDisposition,
+});
+
+async function buildForApp(
+  ctx: MutationCtx,
+  row: Doc<"inbound">,
+  message: Doc<"messages">,
+  body: { text?: string; html?: string; byReference: boolean },
+): Promise<InboundForApp> {
+  const attachments = await ctx.db
+    .query("attachments")
+    .withIndex("by_message", (q) => q.eq("messageId", message._id))
+    .collect();
+  const { outbound } = await findParents(
+    ctx,
+    message.tenant,
+    message.inReplyTo,
+    message.references,
+  );
+  const bare = (address: string): Addr => ({ address });
+  const addrs = message.addrs ?? {
+    from: bare(message.from),
+    to: message.to.map(bare),
+    cc: message.cc.map(bare),
+  };
+  const recipients = outbound
+    ? [...outbound.to, ...outbound.cc, ...outbound.bcc].map(normalizeAddress)
+    : [];
+  return {
+    messageId: message._id,
+    ...(message.tenant === undefined ? {} : { tenant: message.tenant }),
+    provider: row.provider,
+    from: addrs.from,
+    to: addrs.to,
+    cc: addrs.cc,
+    subject: message.subject,
+    ...(body.byReference || body.text === undefined ? {} : { text: body.text }),
+    ...(body.byReference || body.html === undefined ? {} : { html: body.html }),
+    bodyByReference: body.byReference,
+    hasRemoteImages: message.hasRemoteImages ?? false,
+    attachments: attachments.map((a) => ({
+      id: a._id,
+      filename: a.filename,
+      contentType: a.contentType,
+      size: a.size,
+    })),
+    verdicts: message.verdicts ?? {},
+    threadId: message.threadId,
+    ...(message.truncated ? { truncated: true } : {}),
+    ...(message.tenantAdopted ? { tenantAdopted: true as const } : {}),
+    ...(outbound
+      ? {
+          parent: {
+            messageId: outbound._id,
+            tags: outbound.tags,
+            senderWasRecipient: recipients.includes(
+              normalizeAddress(addrs.from.address),
+            ),
+          },
+        }
+      : {}),
+    headers: message.headers,
+  };
+}
+
+/** Hand the message to the app's handler, or keep it `unhandled`. */
+async function route(
+  ctx: MutationCtx,
+  inboundId: Id<"inbound">,
+  forApp: InboundForApp,
+  config: Doc<"config"> | null,
+  note?: string,
+): Promise<void> {
+  if (!config?.onInboundHandle) {
+    await ctx.db.patch(inboundId, {
+      state: "unhandled",
+      appNote: note
+        ? `${note}; no onInbound handler configured`
+        : "no onInbound handler configured",
+    });
+    return;
+  }
+  const handler = config.onInboundHandle as unknown as FunctionReference<
+    "mutation",
+    "internal",
+    InboundForApp,
+    unknown
+  >;
+  await ctx.db.patch(inboundId, { state: "fetched", appNote: note });
+  await callbacks.enqueueMutation(ctx, handler, forApp, {
+    onComplete: internal.inbound.handlerDone,
+    context: { inboundId },
+  });
+}
+
+export const commit = internalMutation({
+  args: {
+    inboundId: v.id("inbound"),
+    rfcMessageId: v.optional(v.string()),
+    inReplyTo: v.optional(v.string()),
+    references: v.array(v.string()),
+    from: vAddr,
+    to: v.array(vAddr),
+    cc: v.array(vAddr),
+    replyTo: v.array(vAddr),
+    subject: v.string(),
+    headers: v.array(v.object({ name: v.string(), value: v.string() })),
+    contentHash: v.string(),
+    truncated: v.boolean(),
+    textStorageId: v.optional(v.id("_storage")),
+    htmlStorageId: v.optional(v.id("_storage")),
+    hasRemoteImages: v.boolean(),
+    verdicts: vVerdicts,
+    verdictsSource: v.optional(v.string()),
+    attachments: v.array(vStored),
+    /** Present only when the bodies are small enough to pass inline. */
+    inline: v.optional(
+      v.object({ text: v.optional(v.string()), html: v.optional(v.string()) }),
+    ),
+  },
+  handler: async (ctx, args): Promise<null> => {
+    const row = await ctx.db.get(args.inboundId);
+    if (row?.state !== "received") return null;
+    const config = await getConfig(ctx);
+    const adopted =
+      row.tenant === undefined
+        ? await adoptTenant(
+            ctx,
+            args.from.address,
+            args.inReplyTo,
+            args.references,
+          )
+        : undefined;
+    const tenant = row.tenant ?? adopted;
+    // No Message-ID of its own: a stable placeholder keyed by the row.
+    const rfcMessageId =
+      args.rfcMessageId ?? `<inbound-${row._id}@convex-email.invalid>`;
+
+    // The row's raw bytes are kept only when the app asked for them.
+    const rawKept = row.rawStorageId && config?.keepRawMime;
+    const dropRaw = async () => {
+      if (row.rawStorageId && !rawKept) {
+        await ctx.storage.delete(row.rawStorageId);
+      }
+    };
+    const rawPatch = rawKept ? {} : { rawStorageId: undefined };
+
+    // Only INBOUND mail can duplicate: our own outbound copy looping back is
+    // not one. A duplicate has the same sender and content as well; a reused
+    // Message-ID with either different is stored as its own message.
+    let reused = false;
+    const same = await ctx.db
+      .query("messages")
+      .withIndex("by_tenant_rfcMessageId", (q) =>
+        q.eq("tenant", tenant).eq("rfcMessageId", rfcMessageId),
+      )
+      .take(MAX_SAME_ID);
+    for (const m of same) {
+      if (m.direction !== "inbound") continue;
+      if (
+        normalizeAddress(m.from) !== normalizeAddress(args.from.address) ||
+        m.contentHash !== args.contentHash
+      ) {
+        reused = true;
+        continue;
+      }
+      for (const id of [
+        args.textStorageId,
+        args.htmlStorageId,
+        ...args.attachments.map((a) => a.storageId),
+      ]) {
+        if (id) await ctx.storage.delete(id);
+      }
+      await dropRaw();
+      await ctx.db.patch(row._id, {
+        tenant,
+        state: "handled",
+        messageId: m._id,
+        failure: undefined,
+        appNote: "duplicate of a stored message with the same Message-ID",
+        ...rawPatch,
+      });
+      return null;
+    }
+    const note = reused ? REUSED_NOTE : undefined;
+
+    const { thread } = await findParents(
+      ctx,
+      tenant,
+      args.inReplyTo,
+      args.references,
+    );
+    const threadId =
+      thread?.threadId ?? args.references[0] ?? args.inReplyTo ?? rfcMessageId;
+
+    const now = Date.now();
+    const messageId = await ctx.db.insert("messages", {
+      direction: "inbound",
+      provider: row.provider,
+      tenant,
+      inboundId: row._id,
+      // Streams are an outbound lane; this value is not meaningful here.
+      stream: "transactional",
+      from: args.from.address,
+      to: args.to.map((a) => a.address),
+      cc: args.cc.map((a) => a.address),
+      bcc: [],
+      replyTo: args.replyTo.map((a) => a.address),
+      addrs: { from: args.from, to: args.to, cc: args.cc },
+      contentHash: args.contentHash,
+      ...(args.truncated ? { truncated: true } : {}),
+      ...(reused ? { messageIdReused: true } : {}),
+      ...(adopted !== undefined ? { tenantAdopted: true as const } : {}),
+      subject: args.subject,
+      htmlStorageId: args.htmlStorageId,
+      textStorageId: args.textStorageId,
+      headers: args.headers,
+      rfcMessageId,
+      inReplyTo: args.inReplyTo,
+      references: args.references,
+      threadId,
+      status: "received",
+      tags: {},
+      suppressedRecipients: [],
+      verdicts: args.verdicts,
+      verdictsSource: args.verdictsSource,
+      hasRemoteImages: args.hasRemoteImages,
+      createdAt: now,
+      updatedAt: now,
+    });
+    for (const a of args.attachments) {
+      await ctx.db.insert("attachments", { ...a, messageId, tenant });
+    }
+    await dropRaw();
+    await ctx.db.patch(row._id, {
+      tenant,
+      messageId,
+      failure: undefined,
+      ...rawPatch,
+    });
+
+    const message = await ctx.db.get(messageId);
+    if (!message) throw new Error("inbound message vanished");
+    const forApp = await buildForApp(ctx, row, message, {
+      text: args.inline?.text,
+      html: args.inline?.html,
+      byReference: args.inline === undefined,
+    });
+    await route(ctx, row._id, forApp, config, note);
+    return null;
+  },
+});
+
+/** The app handler's outcome: `{ handled: true }` or the message stays kept. */
+export const handlerDone = internalMutation({
+  args: vOnCompleteArgs(v.object({ inboundId: v.id("inbound") })),
+  handler: async (ctx, { context, result }): Promise<null> => {
+    const row = await ctx.db.get(context.inboundId);
+    if (row?.state !== "fetched") return null;
+    if (result.kind === "success") {
+      const answer =
+        typeof result.returnValue === "object" && result.returnValue !== null
+          ? (result.returnValue as { handled?: unknown; note?: unknown })
+          : {};
+      // The app's `note` is kept, after any note the component already made.
+      const appNote =
+        typeof answer.note === "string" && answer.note !== ""
+          ? truncate(
+              row.appNote ? `${row.appNote}; ${answer.note}` : answer.note,
+              MAX_NOTE,
+            )
+          : row.appNote;
+      await ctx.db.patch(row._id, {
+        state: answer.handled === true ? "handled" : "unhandled",
+        appNote,
+      });
+      return null;
+    }
+    await ctx.db.patch(row._id, {
+      state: "unhandled",
+      appNote: truncate(
+        result.kind === "failed" ? result.error : "handler was canceled",
+        MAX_NOTE,
+      ),
+    });
+    return null;
+  },
+});
+
+const vInboundView = v.object({
+  id: v.id("inbound"),
+  provider: vInboundProvider,
+  providerId: v.optional(v.string()),
+  tenant: v.optional(v.string()),
+  source: v.optional(v.string()),
+  state: vInboundState,
+  receivedAt: v.number(),
+  messageId: v.optional(v.id("messages")),
+  from: v.optional(v.string()),
+  subject: v.optional(v.string()),
+  failure: v.optional(v.string()),
+  appNote: v.optional(v.string()),
+});
+
+/** Inbound mail the app did not handle, or that could not be processed. */
+export const listUnhandled = query({
+  args: { tenant: v.optional(v.string()), limit: v.number() },
+  returns: v.array(vInboundView),
+  handler: async (ctx, { tenant, limit }) => {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new Error("limit must be a positive integer");
+    }
+    const scope = tenant ?? (await getConfig(ctx))?.defaultTenant;
+    const rows: Doc<"inbound">[] = [];
+    for (const state of ["unhandled", "failed"] as const) {
+      rows.push(
+        ...(await ctx.db
+          .query("inbound")
+          .withIndex("by_tenant_state", (q) =>
+            q.eq("tenant", scope).eq("state", state),
+          )
+          .take(limit)),
+      );
+    }
+    rows.sort((a, b) => a._creationTime - b._creationTime);
+    return await Promise.all(
+      rows.slice(0, limit).map(async (row) => {
+        const message = row.messageId ? await ctx.db.get(row.messageId) : null;
+        return {
+          id: row._id,
+          provider: row.provider,
+          providerId: row.providerId,
+          tenant: row.tenant,
+          source: row.source,
+          state: row.state,
+          receivedAt: row._creationTime,
+          messageId: row.messageId,
+          from: message?.from,
+          subject: message?.subject,
+          failure: row.failure,
+          appNote: row.appNote,
+        };
+      }),
+    );
+  },
+});
+
+export const retryState = internalQuery({
+  args: { id: v.id("inbound") },
+  handler: async (ctx, { id }) => {
+    const row = await ctx.db.get(id);
+    if (!row) return null;
+    const message = row.messageId ? await ctx.db.get(row.messageId) : null;
+    const size = async (sid: Id<"_storage"> | undefined) =>
+      sid === undefined
+        ? 0
+        : ((await ctx.db.system.get("_storage", sid))?.size ?? 0);
+    return {
+      state: row.state,
+      message,
+      bodyBytes:
+        (await size(message?.textStorageId)) +
+        (await size(message?.htmlStorageId)),
+    };
+  },
+});
+
+export const requeue = internalMutation({
+  args: { id: v.id("inbound") },
+  handler: async (ctx, { id }): Promise<null> => {
+    const row = await ctx.db.get(id);
+    if (row?.state !== "failed" || row.messageId) return null;
+    await ctx.db.patch(id, {
+      state: "received",
+      failure: undefined,
+      attempts: 0,
+    });
+    await enqueueProcess(ctx, id);
+    return null;
+  },
+});
+
+export const redeliver = internalMutation({
+  args: {
+    id: v.id("inbound"),
+    byReference: v.boolean(),
+    text: v.optional(v.string()),
+    html: v.optional(v.string()),
+  },
+  handler: async (ctx, { id, byReference, text, html }): Promise<null> => {
+    const row = await ctx.db.get(id);
+    if (row?.state !== "unhandled" || !row.messageId) return null;
+    const message = await ctx.db.get(row.messageId);
+    if (!message) return null;
+    const forApp = await buildForApp(ctx, row, message, {
+      text,
+      html,
+      byReference,
+    });
+    await route(
+      ctx,
+      row._id,
+      forApp,
+      await getConfig(ctx),
+      message.messageIdReused ? REUSED_NOTE : undefined,
+    );
+    return null;
+  },
+});
+
+/**
+ * Try again. A `failed` row runs the whole pipeline again; an `unhandled` row
+ * with a stored message calls the app's `onInbound` again and nothing else.
+ * Any other state is left alone, and the result says so: `{ acted: false }`.
+ */
+export const retry = action({
+  args: { id: v.id("inbound") },
+  returns: v.object({ acted: v.boolean(), state: vInboundState }),
+  handler: async (
+    ctx,
+    { id },
+  ): Promise<{ acted: boolean; state: Doc<"inbound">["state"] }> => {
+    const loaded = await ctx.runQuery(internal.inbound.retryState, { id });
+    if (!loaded) throw new Error("no such inbound message");
+    let acted = false;
+    if (loaded.state === "failed") {
+      await ctx.runMutation(internal.inbound.requeue, { id });
+      acted = true;
+    } else if (loaded.state === "unhandled" && loaded.message) {
+      const { message } = loaded;
+      const byReference = loaded.bodyBytes > BODY_INLINE_LIMIT;
+      const read = async (sid: Id<"_storage"> | undefined) => {
+        if (byReference || sid === undefined) return undefined;
+        const blob = await ctx.storage.get(sid);
+        return blob ? await blob.text() : undefined;
+      };
+      await ctx.runMutation(internal.inbound.redeliver, {
+        id,
+        byReference,
+        text: await read(message.textStorageId),
+        html: await read(message.htmlStorageId),
+      });
+      acted = true;
+    }
+    // `acted: false` means nothing was done; `state` is the row's state when
+    // retry was called (a handled, received or fetched row is left alone).
+    return { acted, state: loaded.state };
+  },
+});

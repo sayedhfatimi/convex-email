@@ -1,0 +1,281 @@
+import { type Validator, v } from "convex/values";
+
+export const vProviderName = v.union(v.literal("resend"), v.literal("ses"));
+export const vStream = v.union(v.literal("transactional"), v.literal("bulk"));
+export const vCredentialPurpose = v.union(
+  v.literal("send"),
+  v.literal("fetchInbound"),
+  v.literal("verifyWebhook"),
+  v.literal("unsubscribe"),
+);
+export const vEventType = v.union(
+  v.literal("sent"),
+  v.literal("delivered"),
+  v.literal("delivery_delayed"),
+  v.literal("bounced"),
+  v.literal("complained"),
+  v.literal("failed"),
+  v.literal("rejected"),
+);
+export const vVerdict = v.union(
+  v.literal("pass"),
+  v.literal("fail"),
+  v.literal("softfail"),
+  v.literal("neutral"),
+  v.literal("none"),
+  v.literal("temperror"),
+  v.literal("permerror"),
+);
+export const vDisposition = v.union(
+  v.literal("attachment"),
+  v.literal("inline"),
+);
+
+export const vResendCredentials = v.object({
+  provider: v.literal("resend"),
+  apiKey: v.string(),
+  webhookSecret: v.string(),
+});
+export const vSesCredentials = v.object({
+  provider: v.literal("ses"),
+  region: v.string(),
+  accessKeyId: v.string(),
+  secretAccessKey: v.string(),
+  sessionToken: v.optional(v.string()),
+  configurationSets: v.object({
+    transactional: v.string(),
+    bulk: v.optional(v.string()),
+  }),
+  trustedTopicArns: v.array(v.string()),
+  inboundBuckets: v.optional(v.array(v.string())),
+});
+export const vUnsubscribeCredentials = v.object({
+  unsubscribeSecret: v.string(),
+});
+
+export const vCapabilities = v.object({
+  tenants: v.boolean(),
+  listManagement: v.boolean(),
+  inbound: v.boolean(),
+  maxMessageBytes: v.number(),
+  maxAttachmentBytes: v.number(),
+  events: v.array(vEventType),
+});
+
+export const vNormalizedEvent = v.object({
+  providerId: v.string(),
+  providerEventId: v.string(),
+  type: vEventType,
+  bounceType: v.optional(
+    v.union(v.literal("hard"), v.literal("soft"), v.literal("undetermined")),
+  ),
+  at: v.number(),
+  recipients: v.array(v.string()),
+  detail: v.optional(v.string()),
+  rfcMessageId: v.optional(v.string()),
+});
+
+export const vEventForApp = v.object({
+  messageId: v.string(),
+  type: vEventType,
+  bounceType: v.optional(
+    v.union(v.literal("hard"), v.literal("soft"), v.literal("undetermined")),
+  ),
+  at: v.number(),
+  tags: v.record(v.string(), v.string()),
+});
+
+const vHeaders = v.array(v.object({ name: v.string(), value: v.string() }));
+
+export const vOutboundPayload = v.object({
+  from: v.string(),
+  to: v.array(v.string()),
+  cc: v.array(v.string()),
+  bcc: v.array(v.string()),
+  replyTo: v.array(v.string()),
+  subject: v.string(),
+  html: v.optional(v.string()),
+  text: v.optional(v.string()),
+  headers: vHeaders,
+  attachments: v.array(
+    v.object({
+      filename: v.string(),
+      contentType: v.string(),
+      content: v.bytes(),
+      contentId: v.optional(v.string()),
+      disposition: vDisposition,
+    }),
+  ),
+  tenant: v.optional(v.string()),
+  stream: vStream,
+  tags: v.record(v.string(), v.string()),
+});
+
+export const vInboundNotification = v.object({
+  providerId: v.string(),
+  recipients: v.array(v.string()),
+  from: v.optional(v.string()),
+  location: v.union(
+    v.object({ kind: v.literal("resend"), emailId: v.string() }),
+    v.object({ kind: v.literal("s3"), bucket: v.string(), key: v.string() }),
+  ),
+  verdicts: v.optional(
+    v.object({
+      spf: v.optional(vVerdict),
+      dkim: v.optional(vVerdict),
+      dmarc: v.optional(vVerdict),
+    }),
+  ),
+});
+
+export const vAddr = v.object({
+  address: v.string(),
+  name: v.optional(v.string()),
+});
+
+export const vVerdicts = v.object({
+  spf: v.optional(vVerdict),
+  dkim: v.optional(vVerdict),
+  dmarc: v.optional(vVerdict),
+});
+
+export const vParsedInbound = v.object({
+  messageId: v.optional(v.string()),
+  inReplyTo: v.optional(v.string()),
+  references: v.array(v.string()),
+  from: vAddr,
+  to: v.array(vAddr),
+  cc: v.array(vAddr),
+  replyTo: v.array(vAddr),
+  subject: v.string(),
+  text: v.optional(v.string()),
+  html: v.optional(v.string()),
+  headers: vHeaders,
+  date: v.optional(v.number()),
+  attachments: v.array(
+    v.object({
+      filename: v.string(),
+      contentType: v.string(),
+      size: v.number(),
+      contentId: v.optional(v.string()),
+      disposition: vDisposition,
+      content: v.bytes(),
+    }),
+  ),
+  truncated: v.optional(v.boolean()),
+  verdicts: v.optional(vVerdicts),
+});
+
+export const vInboundForApp = v.object({
+  messageId: v.string(),
+  tenant: v.optional(v.string()),
+  provider: v.union(vProviderName, v.literal("raw")),
+  from: vAddr,
+  to: v.array(vAddr),
+  cc: v.array(vAddr),
+  subject: v.string(),
+  text: v.optional(v.string()),
+  html: v.optional(v.string()),
+  bodyByReference: v.boolean(),
+  hasRemoteImages: v.boolean(),
+  attachments: v.array(
+    v.object({
+      id: v.string(),
+      filename: v.string(),
+      contentType: v.string(),
+      size: v.number(),
+    }),
+  ),
+  verdicts: vVerdicts,
+  threadId: v.string(),
+  truncated: v.optional(v.boolean()),
+  tenantAdopted: v.optional(v.literal(true)),
+  parent: v.optional(
+    v.object({
+      messageId: v.string(),
+      tags: v.record(v.string(), v.string()),
+      senderWasRecipient: v.boolean(),
+    }),
+  ),
+  headers: vHeaders,
+});
+
+export const vSendResult = v.union(
+  v.object({
+    ok: v.literal(true),
+    providerId: v.string(),
+    rfcMessageId: v.optional(v.string()),
+  }),
+  v.object({
+    ok: v.literal(false),
+    retryable: v.boolean(),
+    error: v.string(),
+    ambiguous: v.optional(v.literal(true)),
+  }),
+);
+
+export const vWebhookRequest = v.object({
+  headers: v.record(v.string(), v.string()),
+  body: v.string(),
+  tenant: v.optional(v.string()),
+});
+
+// `v.any()` infers `any`; the public type says `unknown`. Same runtime check.
+const vUnknown = v.any() as unknown as Validator<unknown, "required", string>;
+
+export const vVerifyResult = v.union(
+  v.object({ ok: v.literal(true), payload: vUnknown, deliveryId: v.string() }),
+  v.object({
+    ok: v.literal(true),
+    handled: v.literal(true),
+    status: v.number(),
+  }),
+  v.object({
+    ok: v.literal(false),
+    status: v.union(v.literal(401), v.literal(400)),
+    reason: v.string(),
+  }),
+);
+
+export const vParsedWebhook = v.object({
+  events: v.array(vNormalizedEvent),
+  inbound: v.array(vInboundNotification),
+  ignored: v.number(),
+});
+
+export const vAdapterOptions = v.object({
+  resend: v.optional(v.object({ ownDomains: v.array(v.string()) })),
+});
+
+export const vMessageStatus = v.union(
+  v.literal("received"),
+  v.literal("queued"),
+  v.literal("test"),
+  v.literal("suppressed"),
+  v.literal("sending"),
+  v.literal("sent"),
+  v.literal("delivery_delayed"),
+  v.literal("delivered"),
+  v.literal("bounced"),
+  v.literal("complained"),
+  v.literal("failed"),
+  v.literal("rejected"),
+);
+
+export const vRuntimeConfig = v.object({
+  providers: v.array(vProviderName),
+  sendVia: vProviderName,
+  credentialsHandle: v.string(),
+  onInboundHandle: v.optional(v.string()),
+  onEventHandle: v.optional(v.string()),
+  testMode: v.boolean(),
+  testAllowlist: v.array(v.string()),
+  defaultTenant: v.optional(v.string()),
+  adapterOptions: vAdapterOptions,
+  unsubscribe: v.optional(
+    v.object({ url: v.string(), mailto: v.optional(v.string()) }),
+  ),
+  keepRawMime: v.boolean(),
+  messageIdDomain: v.optional(v.string()),
+  trustedAuthServIds: v.optional(v.array(v.string())),
+});

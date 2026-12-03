@@ -1,0 +1,232 @@
+import type { Verdict } from "../../shared/authResults.js";
+import type {
+  AdapterOptions,
+  EventType,
+  InboundNotification,
+  NormalizedEvent,
+  ParsedWebhook,
+} from "../../shared/types.js";
+
+type Json = Record<string, unknown>;
+
+const EVENT_TYPES: Record<string, EventType> = {
+  Send: "sent",
+  Delivery: "delivered",
+  DeliveryDelay: "delivery_delayed",
+  Bounce: "bounced",
+  Complaint: "complained",
+  Reject: "rejected",
+  "Rendering Failure": "failed",
+};
+
+const isObject = (x: unknown): x is Json =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
+const section = (parent: Json, key: string): Json => {
+  const v = parent[key];
+  return isObject(v) ? v : {};
+};
+const str = (x: unknown): string => (typeof x === "string" ? x : "");
+const strings = (x: unknown): string[] =>
+  Array.isArray(x) ? x.filter((v): v is string => typeof v === "string") : [];
+
+/** `emailAddress` of each `{ emailAddress }` entry. */
+function addressesOf(x: unknown): string[] {
+  if (!Array.isArray(x)) return [];
+  return x.flatMap((r) =>
+    isObject(r) && typeof r.emailAddress === "string" ? [r.emailAddress] : [],
+  );
+}
+
+function bounceType(raw: unknown): NormalizedEvent["bounceType"] {
+  const t = str(raw).toLowerCase();
+  if (t === "permanent") return "hard";
+  if (t === "transient") return "soft";
+  return "undetermined";
+}
+
+const VERDICTS: Record<string, Verdict> = {
+  PASS: "pass",
+  FAIL: "fail",
+  GRAY: "neutral",
+  PROCESSING_FAILED: "temperror",
+};
+
+function verdictOf(receipt: Json, key: string): Verdict | undefined {
+  return VERDICTS[str(section(receipt, key).status)];
+}
+
+function bracketed(id: string): string {
+  const t = id.trim();
+  return t.startsWith("<") ? t : `<${t}>`;
+}
+
+/** First parseable candidate; the SNS envelope Timestamp, then now, last. */
+function stamp(fallback: string, ...candidates: unknown[]): number {
+  for (const c of [...candidates, fallback]) {
+    const t = Date.parse(str(c));
+    if (!Number.isNaN(t)) return t;
+  }
+  return Date.now();
+}
+
+/** What each event type contributes: recipients, a timestamp and a detail. */
+function eventParts(
+  eventType: string,
+  payload: Json,
+  mail: Json,
+  fallback: string,
+): { recipients: string[]; at: number; detail?: string } {
+  const destination = strings(mail.destination);
+  switch (eventType) {
+    case "Delivery": {
+      const d = section(payload, "delivery");
+      const recipients = strings(d.recipients);
+      return {
+        recipients: recipients.length > 0 ? recipients : destination,
+        at: stamp(fallback, d.timestamp, mail.timestamp),
+        detail: str(d.smtpResponse) || undefined,
+      };
+    }
+    case "DeliveryDelay": {
+      const d = section(payload, "deliveryDelay");
+      const delayed = addressesOf(d.delayedRecipients);
+      return {
+        recipients: delayed.length > 0 ? delayed : destination,
+        at: stamp(fallback, d.timestamp, mail.timestamp),
+        detail: str(d.delayType) || undefined,
+      };
+    }
+    case "Bounce": {
+      const b = section(payload, "bounce");
+      const bounced = addressesOf(b.bouncedRecipients);
+      const first = Array.isArray(b.bouncedRecipients)
+        ? b.bouncedRecipients[0]
+        : undefined;
+      const diagnostic = isObject(first) ? str(first.diagnosticCode) : "";
+      const kind = [str(b.bounceType), str(b.bounceSubType)]
+        .filter(Boolean)
+        .join("/");
+      return {
+        recipients: bounced.length > 0 ? bounced : destination,
+        at: stamp(fallback, b.timestamp, mail.timestamp),
+        detail: [kind, diagnostic].filter(Boolean).join(": ") || undefined,
+      };
+    }
+    case "Complaint": {
+      const c = section(payload, "complaint");
+      const complained = addressesOf(c.complainedRecipients);
+      return {
+        recipients: complained.length > 0 ? complained : destination,
+        at: stamp(fallback, c.timestamp, mail.timestamp),
+        detail: str(c.complaintFeedbackType) || undefined,
+      };
+    }
+    case "Reject":
+      return {
+        recipients: destination,
+        at: stamp(fallback, mail.timestamp),
+        detail: str(section(payload, "reject").reason) || undefined,
+      };
+    case "Rendering Failure":
+      return {
+        recipients: destination,
+        at: stamp(fallback, mail.timestamp),
+        detail:
+          str(section(payload, "failure").errorMessage) ||
+          str(section(payload, "renderingFailure").errorMessage) ||
+          undefined,
+      };
+    default:
+      return { recipients: destination, at: stamp(fallback, mail.timestamp) };
+  }
+}
+
+function parseReceipt(payload: Json): InboundNotification | null {
+  const mail = section(payload, "mail");
+  const receipt = section(payload, "receipt");
+  const action = section(receipt, "action");
+  const bucket = str(action.bucketName);
+  const key = str(action.objectKey);
+  const providerId = str(mail.messageId);
+  if (!providerId || !bucket || !key) return null;
+  const recipients = strings(receipt.recipients);
+  const from =
+    str(mail.source) || strings(section(mail, "commonHeaders").from)[0];
+  const verdicts: InboundNotification["verdicts"] = {};
+  for (const [name, field] of [
+    ["spf", "spfVerdict"],
+    ["dkim", "dkimVerdict"],
+    ["dmarc", "dmarcVerdict"],
+  ] as const) {
+    const v = verdictOf(receipt, field);
+    if (v) verdicts[name] = v;
+  }
+  return {
+    providerId,
+    recipients: recipients.length > 0 ? recipients : strings(mail.destination),
+    ...(from ? { from } : {}),
+    location: { kind: "s3", bucket, key },
+    ...(Object.keys(verdicts).length > 0 ? { verdicts } : {}),
+  };
+}
+
+/**
+ * Takes the verified SNS envelope (its `Message` is the SES JSON); the bare
+ * SES JSON is accepted too.
+ */
+export function parseSesWebhook(
+  payload: unknown,
+  deliveryId: string,
+  _options: AdapterOptions,
+): ParsedWebhook {
+  const result: ParsedWebhook = { events: [], inbound: [], ignored: 0 };
+  let body = payload;
+  let envelopeTimestamp = "";
+  if (isObject(body) && body.Type === "Notification" && "Message" in body) {
+    envelopeTimestamp = str(body.Timestamp);
+    try {
+      body = JSON.parse(str(body.Message));
+    } catch {
+      body = null;
+    }
+  }
+  if (!isObject(body)) {
+    result.ignored = 1;
+    return result;
+  }
+
+  if (body.notificationType === "Received") {
+    const inbound = parseReceipt(body);
+    if (inbound) result.inbound.push(inbound);
+    else result.ignored = 1;
+    return result;
+  }
+
+  const eventType = str(body.eventType);
+  const type = EVENT_TYPES[eventType];
+  const mail = section(body, "mail");
+  const providerId = str(mail.messageId);
+  if (!type || !providerId) {
+    result.ignored = 1;
+    return result;
+  }
+  const parts = eventParts(eventType, body, mail, envelopeTimestamp);
+  const event: NormalizedEvent = {
+    providerId,
+    providerEventId: deliveryId,
+    type,
+    at: parts.at,
+    recipients: parts.recipients,
+  };
+  if (type === "bounced") {
+    event.bounceType = bounceType(section(body, "bounce").bounceType);
+  }
+  if (parts.detail) event.detail = parts.detail.slice(0, 500);
+  if (type === "sent") {
+    const rfc = str(section(mail, "commonHeaders").messageId);
+    // The authoritative Message-ID: SES assigns it, whatever we supplied.
+    if (rfc.trim()) event.rfcMessageId = bracketed(rfc);
+  }
+  result.events.push(event);
+  return result;
+}
