@@ -236,12 +236,26 @@ describe("purge.inbound", () => {
     expect(await s.attachments()).toHaveLength(1);
     // Text, HTML and the attachment.
     expect(await s.blobs()).toHaveLength(3);
+    await s.inComponent(async (ctx) => {
+      await ctx.db.insert("events", {
+        messageId: msg?._id,
+        provider: "resend",
+        providerId: "p1",
+        providerEventId: "e1",
+        type: "delivered",
+        at: 0,
+        orphan: false,
+      });
+    });
 
     expect(await s.purge(msg?._id as string)).toEqual({ purged: true });
 
     expect(await s.messages()).toEqual([]);
     expect(await s.attachments()).toEqual([]);
     expect(await s.blobs()).toEqual([]);
+    expect(
+      await s.inComponent((ctx) => ctx.db.query("events").collect()),
+    ).toEqual([]);
     const [row] = await s.rows();
     expectTombstone(row);
     expect(row).toMatchObject({ provider: "resend", providerId: "in1" });
@@ -295,6 +309,26 @@ describe("purge.inbound", () => {
     const after = await s.rows();
     expect(after.find((r) => r._id === original?._id)).toEqual(original);
     expectTombstone(after.find((r) => r._id === duplicate?._id));
+  });
+
+  test("purging a message with a duplicate tombstones both rows", async () => {
+    for (const by of ["message", "storing row"] as const) {
+      const s = await setup();
+      await s.notify(note("in1"), note("in2"));
+      const [msg] = await s.messages();
+      expect(await s.rows()).toHaveLength(2);
+      const id = by === "message" ? msg?._id : msg?.inboundId;
+      expect(await s.purge(id as string)).toEqual({ purged: true });
+
+      expect(await s.messages()).toEqual([]);
+      expect(await s.attachments()).toEqual([]);
+      expect(await s.blobs()).toEqual([]);
+      const after = await s.rows();
+      expect(after).toHaveLength(2);
+      for (const row of after) expectTombstone(row);
+      resetAdaptersForTesting();
+      vi.useRealTimers();
+    }
   });
 
   test("a failed row becomes a tombstone and leaves listUnhandled", async () => {

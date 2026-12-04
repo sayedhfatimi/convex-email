@@ -35,7 +35,10 @@ export const inbound = internalMutationGeneric({
   },
 });
 
-/** An `onInbound` handler that purges the message it was handed. */
+/**
+ * An `onInbound` handler that purges the message it was handed. It answers
+ * `handled: false`, so a `handlerDone` that patched a purged row would show.
+ */
 export const inboundThenPurge = internalMutationGeneric({
   args: vInboundForApp,
   handler: async (ctx, args) => {
@@ -47,7 +50,7 @@ export const inboundThenPurge = internalMutationGeneric({
       id: args.messageId,
       tenant: args.tenant,
     } as never);
-    return { handled: true };
+    return { handled: false };
   },
 });
 
