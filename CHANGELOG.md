@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.8 — 2026-12-04
+
+No change to the published package's API or behaviour.
+
+### Changed
+
+- The Convex components directory shows the README from the introduction through "Verified live", without the header block or the Development section.
+- Biome and vitest ignore `.claude`, so `bun run check` passes locally when Claude Code worktrees are present.
+- More tests (725 → 742), including a CI check that every README and guide sample matches its source in `example/convex`.
+
+### Fixed
+
+- The README's inbound section says Resend mail is fetched from Resend's API as JSON, while SES and `receiveRaw` mail is parsed as raw MIME.
+
 ## 0.1.7 — 2026-12-04
 
 Upgrade note: errors that said a message or attachment "belongs to another tenant" now use the same text as a missing one. If you match error text, match `forward: no such message`, `inReplyTo: no such message` and `attachment: no such attachment` instead.
