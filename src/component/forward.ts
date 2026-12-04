@@ -97,12 +97,13 @@ export const enqueue = mutation({
     }
 
     const row = await ctx.db.get(forward.inbound);
-    if (!row) throw new Error("forward: no such message");
+    // Another tenant's message reads as a missing one, before any other
+    // check, so the error never tells a caller that an id exists elsewhere.
+    if (!row || row.tenant !== tenant) {
+      throw new Error("forward: no such message");
+    }
     if (row.direction !== "inbound") {
       throw new Error("forward: only an inbound message can be forwarded");
-    }
-    if (row.tenant !== tenant) {
-      throw new Error("forward: message belongs to another tenant");
     }
     if (row.bodiesPurgedAt !== undefined) {
       throw new Error("forward: the original's body was removed by cleanup");

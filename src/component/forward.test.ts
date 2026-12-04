@@ -388,9 +388,13 @@ describe("forward.enqueue", () => {
     await expect(s.forward({ inbound: outbound })).rejects.toThrow(
       "forward: only an inbound message can be forwarded",
     );
+    // Another tenant's message, inbound or outbound, reads as a missing one.
     await expect(s.forward({ inbound, tenant: "other" })).rejects.toThrow(
-      "forward: message belongs to another tenant",
+      "forward: no such message",
     );
+    await expect(
+      s.forward({ inbound: outbound, tenant: "other" }),
+    ).rejects.toThrow("forward: no such message");
 
     // Mark it handled, then let cleanup purge its bodies.
     await s.inComponent(async (ctx) => {

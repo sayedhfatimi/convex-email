@@ -582,15 +582,15 @@ describe("send.enqueue", () => {
       });
     const forA = await mk("A");
     await expect(send(t, { tenant: "B", attachments: [forA] })).rejects.toThrow(
-      /another tenant/,
+      "attachment: no such attachment",
     );
     await expect(send(t, { attachments: [forA] })).rejects.toThrow(
-      /another tenant/,
+      "attachment: no such attachment",
     );
     const untenanted = await mk();
     await expect(
       send(t, { tenant: "A", attachments: [untenanted] }),
-    ).rejects.toThrow(/another tenant/);
+    ).rejects.toThrow("attachment: no such attachment");
     expect((await send(t, { tenant: "A", attachments: [forA] })).status).toBe(
       "queued",
     );
@@ -614,9 +614,9 @@ describe("send.enqueue", () => {
     const parent = await send(t, { tenant: "A" });
     await expect(
       send(t, { tenant: "B", inReplyTo: parent.messageId }),
-    ).rejects.toThrow(/another tenant/);
+    ).rejects.toThrow("inReplyTo: no such message");
     await expect(send(t, { inReplyTo: parent.messageId })).rejects.toThrow(
-      /another tenant/,
+      "inReplyTo: no such message",
     );
     const gone = await t.run(async (ctx) => {
       const id = await ctx.db.insert("messages", {
@@ -643,7 +643,7 @@ describe("send.enqueue", () => {
       return id;
     });
     await expect(send(t, { inReplyTo: gone })).rejects.toThrow(
-      /no such message/,
+      "inReplyTo: no such message",
     );
   });
 

@@ -101,9 +101,9 @@ async function resolveParent(
   const id = ctx.db.normalizeId("messages", inReplyTo);
   if (id) {
     const parent = await ctx.db.get(id);
-    if (!parent) throw new Error("inReplyTo: no such message");
-    if (parent.tenant !== tenant) {
-      throw new Error("inReplyTo: message belongs to another tenant");
+    // Another tenant's message reads as a missing one.
+    if (!parent || parent.tenant !== tenant) {
+      throw new Error("inReplyTo: no such message");
     }
     return parent;
   }
@@ -296,9 +296,9 @@ export async function enqueueMessage(
   const attachmentDocs: Doc<"attachments">[] = [];
   for (const id of message.attachments ?? []) {
     const att = await ctx.db.get(id);
-    if (!att) throw new Error("attachment: no such attachment");
-    if (att.tenant !== tenant) {
-      throw new Error("attachment: belongs to another tenant");
+    // Another tenant's attachment reads as a missing one.
+    if (!att || att.tenant !== tenant) {
+      throw new Error("attachment: no such attachment");
     }
     if (att.messageId) {
       throw new Error("attachment: already linked to a message");

@@ -74,9 +74,11 @@ export const forwardToMe = mutation({
   handler: async (ctx, { messageId }): Promise<string> => {
     const user = await requireUser(ctx);
     const original = await mail.get(ctx, messageId);
-    if (!original) throw new Error("no such message");
-    // In the person's own tenant, whatever the route says.
-    if (original.tenant !== user.tenant) throw new Error("not your message");
+    // In the person's own tenant, whatever the route says. Another tenant's
+    // message gets the same error as a missing one.
+    if (!original || original.tenant !== user.tenant) {
+      throw new Error("no such message");
+    }
     // Theirs only if one of the addresses it went to is routed to them.
     let theirs = false;
     for (const a of [...original.to, ...original.cc]) {
