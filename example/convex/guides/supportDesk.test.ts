@@ -95,14 +95,16 @@ async function twoTickets() {
 
 describe("support-desk guide: fileSupportMail", () => {
   test("a parent from another ticket does not verify a follow-up", async () => {
-    // In-Reply-To names the victim's thread, References the attacker's own
-    // reply: the component gives the message the victim's thread and the
-    // attacker's reply as `parent`, with `senderWasRecipient: true`.
+    // A message in the victim's thread whose `parent` is the attacker's reply
+    // on another ticket. The component no longer produces this pairing (it
+    // sets `parent` only from the message's own thread); the test checks the
+    // guide's own `threadId` comparison.
     const { t, victim } = await twoTickets();
     await t.mutation(
       internal.guides.supportDesk.fileSupportMail,
       inbound("hijack", "mallory@example.net", "victim-thread", {
         messageId: "reply-a",
+        threadId: "other-thread",
         tags: {},
         senderWasRecipient: true,
       }),
@@ -126,6 +128,7 @@ describe("support-desk guide: fileSupportMail", () => {
       internal.guides.supportDesk.fileSupportMail,
       inbound("answer", "victim@example.org", "victim-thread", {
         messageId: "reply-v",
+        threadId: "victim-thread",
         tags: {},
         senderWasRecipient: true,
       }),

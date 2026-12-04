@@ -459,6 +459,7 @@ describe("parseWebhook", () => {
   test("ownDomains matching folds case and is exact", () => {
     const folded = structuredClone(received);
     folded.data.to = ["Probe@RESEND-TEST.Convex-Email.dev"];
+    folded.data.received_for = folded.data.to;
     expect(parse(folded).inbound).toHaveLength(1);
     for (const to of [
       "a@evilresend-test.convex-email.dev",
@@ -466,8 +467,85 @@ describe("parseWebhook", () => {
     ]) {
       const other = structuredClone(received);
       other.data.to = [to];
+      other.data.received_for = [to];
       expect(parse(other)).toEqual({ events: [], inbound: [], ignored: 1 });
     }
+  });
+
+  test("a Bcc'd message named only in received_for is accepted", () => {
+    const bcc = structuredClone(received);
+    bcc.data.to = ["someone@other.example"];
+    bcc.data.received_for = ["Probe@Resend-Test.Convex-Email.dev"];
+    const out = parse(bcc);
+    expect(out.inbound).toHaveLength(1);
+    expect(out.inbound[0]?.recipients).toEqual([
+      "probe@resend-test.convex-email.dev",
+    ]);
+  });
+
+  test("recipients keep only own-domain addresses", () => {
+    const p = structuredClone(received) as unknown as {
+      data: Record<string, unknown>;
+    };
+    p.data.to = ["someone@other.example"];
+    p.data.received_for = [
+      "probe@resend-test.convex-email.dev",
+      "x@another-product.example",
+    ];
+    expect(parse(p).inbound[0]?.recipients).toEqual([
+      "probe@resend-test.convex-email.dev",
+    ]);
+    delete p.data.received_for;
+    p.data.to = ["a@resend-test.convex-email.dev", "alice@gmail.example"];
+    expect(parse(p).inbound[0]?.recipients).toEqual([
+      "a@resend-test.convex-email.dev",
+    ]);
+    p.data.received_for = ["x@other.example"];
+    p.data.to = ["b@resend-test.convex-email.dev"];
+    const out = parse(p);
+    expect(out.inbound).toHaveLength(1);
+    expect(out.inbound[0]?.recipients).toEqual([]);
+  });
+
+  test("an empty received_for falls back to the headers", () => {
+    const p = structuredClone(received) as unknown as {
+      data: Record<string, unknown>;
+    };
+    p.data.received_for = [];
+    p.data.to = ["b@resend-test.convex-email.dev"];
+    expect(parse(p).inbound[0]?.recipients).toEqual([
+      "b@resend-test.convex-email.dev",
+    ]);
+  });
+
+  test("delivery recipients come from received_for, else the headers", () => {
+    const p = structuredClone(received) as unknown as {
+      data: Record<string, unknown>;
+    };
+    p.data.received_for = ["a@resend-test.convex-email.dev"];
+    p.data.to = ["b@resend-test.convex-email.dev"];
+    expect(parse(p).inbound[0]?.recipients).toEqual([
+      "a@resend-test.convex-email.dev",
+    ]);
+    p.data.received_for = "c@resend-test.convex-email.dev";
+    expect(parse(p).inbound[0]?.recipients).toEqual([
+      "c@resend-test.convex-email.dev",
+    ]);
+    delete p.data.received_for;
+    expect(parse(p).inbound[0]?.recipients).toEqual([
+      "b@resend-test.convex-email.dev",
+    ]);
+  });
+
+  test("received_for naming only another domain is still ignored", () => {
+    const p = structuredClone(received) as unknown as {
+      data: Record<string, unknown>;
+    };
+    p.data.to = ["a@other.example"];
+    p.data.cc = ["b@other.example"];
+    p.data.bcc = ["c@other.example"];
+    p.data.received_for = ["d@other.example"];
+    expect(parse(p)).toEqual({ events: [], inbound: [], ignored: 1 });
   });
 
   test("opens, clicks and unknown types are ignored", () => {

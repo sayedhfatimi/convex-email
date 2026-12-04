@@ -545,7 +545,8 @@ export const filteredResendWebhook = httpAction(async (ctx, request) => {
     return myDomains.some((d) => addr.endsWith(`@${d}`));
   };
   // Sent, delivered, bounced and complained events name you in `from`; inbound
-  // mail names you in `to`, `cc` or `bcc` (the adapter accepts all three).
+  // mail names you in `to`, `cc`, `bcc` or `received_for` (the adapter
+  // accepts all four).
   const fields = [
     data?.from,
     data?.to,

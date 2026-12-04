@@ -123,6 +123,11 @@ export type VerifyResult =
 
 export type InboundNotification = {
   providerId: string;
+  /**
+   * Delivery recipients: SES envelope recipients; on Resend, `received_for`
+   * (else the headers), only addresses at your `ownDomains`, so it can be
+   * empty when the mail was delivered to none of them.
+   */
   recipients: string[];
   from?: string;
   location:
@@ -181,6 +186,14 @@ export type InboundForApp = {
   from: Addr;
   to: Addr[];
   cc: Addr[];
+  /**
+   * The addresses the provider delivered this message to (SES: the envelope
+   * recipients; Resend: `received_for`, or the headers when it has none,
+   * only addresses at your `ownDomains`, so it can be empty when the mail
+   * was delivered to none of them), lower-cased. Can name Bcc'd addresses:
+   * show a tenant only its own. Absent for `receiveRaw`.
+   */
+  deliveredTo?: string[];
   subject: string;
   /**
    * Present whenever the message had any body: the sender's text part, or,
@@ -210,12 +223,15 @@ export type InboundForApp = {
    */
   tenantAdopted?: true;
   /**
-   * The outbound message this answers. `senderWasRecipient` is true when the
-   * inbound From is one of that message's recipients; a reply from anyone
-   * else merely quotes our Message-ID, so the app decides whether to trust it.
+   * The outbound message this answers, always one in this message's own
+   * thread. `senderWasRecipient` is true when the inbound From is one of
+   * that message's recipients; a reply from anyone else merely quotes our
+   * Message-ID, so the app decides whether to trust it.
    */
   parent?: {
     messageId: string;
+    /** Always the message's own `threadId`. */
+    threadId: string;
     tags: Record<string, string>;
     senderWasRecipient: boolean;
   };
