@@ -36,7 +36,9 @@ const RESULT =
  * Parse an Authentication-Results header (RFC 8601). The header is tokenised
  * once so quoted strings and comments are opaque: only the first token of each
  * `;`-separated clause after the authserv-id can be a method result. The first
- * clause per method wins; unknown result words leave the method unset.
+ * clause per method wins; unknown result words leave the method unset. A
+ * clause cut off by an unterminated comment or quote may report a failure but
+ * never a pass.
  */
 export function parseAuthenticationResults(header: string | undefined): {
   spf?: Verdict;
@@ -45,7 +47,9 @@ export function parseAuthenticationResults(header: string | undefined): {
 } {
   const out: { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict } = {};
   if (!header) return out;
-  for (const clause of splitClauses(header).slice(1)) {
+  const { clauses, cut } = splitClauses(header);
+  for (const [index, clause] of clauses.entries()) {
+    if (index === 0) continue;
     const match = RESULT.exec(clause.replace(/^[ \t\r\n]+/, ""));
     if (!match) continue;
     const method = (match[1] as string).toLowerCase() as
@@ -53,18 +57,22 @@ export function parseAuthenticationResults(header: string | undefined): {
       | "dkim"
       | "dmarc";
     const verdict = toVerdict(match[2]);
-    if (verdict && out[method] === undefined) out[method] = verdict;
+    if (!verdict) continue;
+    // A cut-off last clause may report a failure, never a pass.
+    if (cut && index === clauses.length - 1 && verdict === "pass") continue;
+    if (out[method] === undefined) out[method] = verdict;
   }
   return out;
 }
 
 /**
  * Split on `;` outside quotes and comments. Comments become a space; a quoted
- * string becomes a single opaque placeholder. A clause cut off by an
- * unterminated quote or comment is dropped whole (not even its leading part is
- * trusted); clauses completed before it still count.
+ * string becomes a single opaque placeholder. When the scan ends inside a quote
+ * or comment the last clause is still returned, flagged `cut`: what precedes
+ * the opener is kept so a `fail` there is not lost, and the caller refuses to
+ * trust a `pass` from it.
  */
-function splitClauses(s: string): string[] {
+function splitClauses(s: string): { clauses: string[]; cut: boolean } {
   const clauses: string[] = [];
   let cur = "";
   let depth = 0;
@@ -96,6 +104,6 @@ function splitClauses(s: string): string[] {
       cur = "";
     } else cur += c;
   }
-  if (!inQuote && depth === 0) clauses.push(cur);
-  return clauses;
+  clauses.push(cur);
+  return { clauses, cut: inQuote || depth > 0 };
 }

@@ -100,17 +100,22 @@ describe("parseAuthenticationResults", () => {
       expect(parseAuthenticationResults("mx; spf=pass\u00a0x")).toEqual({});
       expect(parseAuthenticationResults("mx;\u00a0spf=pass")).toEqual({});
     });
-    it("drops a clause cut off by an unterminated quote or comment", () => {
-      expect(
-        parseAuthenticationResults('mx; spf=fail smtp.mailfrom="x; dmarc=pass'),
-      ).toEqual({});
-      expect(parseAuthenticationResults("mx; spf=fail (x; dmarc=pass")).toEqual(
-        {},
-      );
-      expect(parseAuthenticationResults('mx; "dmarc=pass')).toEqual({});
-      expect(parseAuthenticationResults("mx; dkim=pass; spf=fail (x")).toEqual({
-        dkim: "pass",
+    it("a clause cut off by an unterminated quote or comment can fail but never pass", () => {
+      const parse = parseAuthenticationResults;
+      expect(parse('mx; spf=fail smtp.mailfrom="x; dmarc=pass')).toEqual({
+        spf: "fail",
       });
+      expect(parse("mx; spf=fail (x; dmarc=pass")).toEqual({ spf: "fail" });
+      expect(parse('mx; "dmarc=pass')).toEqual({});
+      expect(parse("mx; dkim=pass; spf=fail (x")).toEqual({
+        dkim: "pass",
+        spf: "fail",
+      });
+      expect(parse("mx; spf=pass (unterminated")).toEqual({});
+      expect(parse('mx; dmarc=pass header.from="a')).toEqual({});
+      expect(
+        parse("mx; spf=fail smtp.mailfrom=a(b@x; dkim=pass; dmarc=pass"),
+      ).toEqual({ spf: "fail" });
     });
     it("parses a CRLF-folded header", () => {
       expect(
