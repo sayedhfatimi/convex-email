@@ -63,6 +63,64 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    forward: {
+      enqueue: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          config: {
+            adapterOptions: { resend?: { ownDomains: Array<string> } };
+            credentialsHandle: string;
+            defaultTenant?: string;
+            keepRawMime: boolean;
+            messageIdDomain?: string;
+            onEventHandle?: string;
+            onInboundHandle?: string;
+            onUnsubscribeHandle?: string;
+            providers: Array<"resend" | "ses">;
+            sendVia: "resend" | "ses";
+            testAllowlist: Array<string>;
+            testMode: boolean;
+            trustedAuthServIds?: Array<string>;
+            unsubscribe?: { mailto?: string; url: string };
+          };
+          forward: {
+            attachments?: boolean;
+            bcc?: string | Array<string>;
+            category?: string;
+            cc?: string | Array<string>;
+            from: string;
+            idempotencyKey?: string;
+            inbound: string;
+            note?: { html?: string; text?: string };
+            replyTo?: string | Array<string>;
+            stream?: "transactional" | "bulk";
+            subject?: string;
+            tags?: Record<string, string>;
+            tenant?: string;
+            to: string | Array<string>;
+          };
+        },
+        {
+          deduplicated: boolean;
+          messageId: string;
+          status:
+            | "received"
+            | "queued"
+            | "test"
+            | "suppressed"
+            | "sending"
+            | "sent"
+            | "delivery_delayed"
+            | "delivered"
+            | "bounced"
+            | "complained"
+            | "failed"
+            | "rejected";
+        },
+        Name
+      >;
+    };
     inbound: {
       listUnhandled: FunctionReference<
         "query",
@@ -197,6 +255,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | "failed"
               | "rejected";
           }>;
+          forwardOf?: string;
           from: string;
           htmlUrl: string | null;
           id: string;

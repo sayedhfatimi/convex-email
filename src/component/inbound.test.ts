@@ -445,6 +445,7 @@ describe("inbound pipeline", () => {
     expect(m.threadId).toBe(out?.threadId);
     expect(m.parent).toEqual({
       messageId: outId,
+      threadId: out?.threadId,
       tags: { ticketId: "t9" },
       senderWasRecipient: true,
     });
@@ -465,6 +466,113 @@ describe("inbound pipeline", () => {
     await s.notify(note("in2"));
     expect(last().threadId).toBe(first.threadId);
     expect(last().parent).toBeUndefined();
+  });
+
+  test("a parent from another thread is never paired with this one", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ to: "mallory@x.io" });
+    const [p] = await s.messages();
+    s.setMail(mail({ messageId: "<v@y>", from: { address: "alice@y.io" } }));
+    await s.notify(note("in1"));
+    const victim = last();
+    expect(victim.threadId).not.toBe(p?.threadId);
+    s.setMail(
+      mail({
+        messageId: "<m@x>",
+        from: { address: "mallory@x.io" },
+        inReplyTo: "<v@y>",
+        references: [p?.rfcMessageId as string, "<v@y>"],
+      }),
+    );
+    await s.notify(note("in2"));
+    expect(last().threadId).toBe(victim.threadId);
+    expect(last().parent).toBeUndefined();
+  });
+
+  test("the parent is the nearest outbound message in the filed thread", async () => {
+    const s = await setup({ onInbound: true });
+    const p1Id = await s.sendMessage({ to: "bob@example.com" });
+    s.setMail(mail({ messageId: "<a@y>", from: { address: "alice@y.io" } }));
+    await s.notify(note("in1"));
+    const p2Id = await s.sendMessage({
+      to: "bob@example.com",
+      inReplyTo: last().messageId,
+    });
+    const all = await s.messages();
+    const p1 = all.find((m) => m._id === p1Id);
+    const p2 = all.find((m) => m._id === p2Id);
+    expect(p2?.threadId).toBe(last().threadId);
+    expect(p1?.threadId).not.toBe(p2?.threadId);
+    s.setMail(
+      mail({
+        messageId: "<r@x>",
+        inReplyTo: p2?.rfcMessageId,
+        references: [p1?.rfcMessageId as string, p2?.rfcMessageId as string],
+      }),
+    );
+    await s.notify(note("in2"));
+    expect(last().threadId).toBe(p2?.threadId);
+    expect(last().parent?.messageId).toBe(p2Id);
+    expect(last().parent?.threadId).toBe(p2?.threadId);
+  });
+
+  test("a nearer cited outbound message in another thread is skipped", async () => {
+    const s = await setup({ onInbound: true });
+    const p1Id = await s.sendMessage({ to: "bob@example.com" });
+    s.setMail(mail({ messageId: "<a@y>", from: { address: "alice@y.io" } }));
+    await s.notify(note("in1"));
+    const aId = last().messageId;
+    const aThread = last().threadId;
+    const p2Id = await s.sendMessage({
+      to: "bob@example.com",
+      inReplyTo: aId,
+    });
+    const all = await s.messages();
+    const p1 = all.find((m) => m._id === p1Id);
+    const p2 = all.find((m) => m._id === p2Id);
+    expect(p2?.threadId).toBe(aThread);
+    expect(p1?.threadId).not.toBe(aThread);
+    // Candidate order is In-Reply-To, then References last-first: P1 is nearer
+    // than P2 here, but sits in another thread and must be skipped.
+    s.setMail(
+      mail({
+        messageId: "<r@x>",
+        inReplyTo: "<a@y>",
+        references: [
+          "<a@y>",
+          p2?.rfcMessageId as string,
+          p1?.rfcMessageId as string,
+        ],
+      }),
+    );
+    await s.notify(note("in2"));
+    expect(last().threadId).toBe(aThread);
+    expect(last().parent?.messageId).toBe(p2Id);
+  });
+
+  test("a reply to its own follow-up still names our message as parent", async () => {
+    const s = await setup({ onInbound: true });
+    const pId = await s.sendMessage({ to: "bob@example.com" });
+    const [p] = await s.messages();
+    s.setMail(
+      mail({
+        messageId: "<f@x>",
+        inReplyTo: p?.rfcMessageId,
+        references: [p?.rfcMessageId as string],
+      }),
+    );
+    await s.notify(note("in1"));
+    s.setMail(
+      mail({
+        messageId: "<g@x>",
+        inReplyTo: "<f@x>",
+        references: [p?.rfcMessageId as string, "<f@x>"],
+      }),
+    );
+    await s.notify(note("in2"));
+    expect(last().parent?.messageId).toBe(pId);
+    expect(last().parent?.threadId).toBe(last().threadId);
+    expect(last().parent?.senderWasRecipient).toBe(true);
   });
 
   test("an unknown parent starts a thread from the References root", async () => {
@@ -521,6 +629,29 @@ describe("inbound pipeline", () => {
     });
   });
 
+  test("onInbound gets the stored delivery recipients, lower-cased and de-duplicated", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ to: [{ address: "someone@else.io" }] }));
+    await s.notify(
+      note("in1", {
+        recipients: ["Team@Example.com", "team@example.com", "bcc@example.com"],
+      }),
+    );
+    expect(last().deliveredTo).toEqual(["team@example.com", "bcc@example.com"]);
+  });
+
+  test("deliveredTo is capped like To and Cc, and drops overlong addresses", async () => {
+    const s = await setup({ onInbound: true });
+    const many = Array.from({ length: 600 }, (_, i) => `u${i}@example.com`);
+    await s.notify(
+      note("in1", {
+        recipients: [`${"x".repeat(400)}@example.com`, ...many],
+      }),
+    );
+    expect(last().deliveredTo).toHaveLength(500);
+    expect(last().deliveredTo?.[0]).toBe("u0@example.com");
+  });
+
   test("unhandled is kept: a throwing handler, then retry calls it again", async () => {
     const s = await setup({ onInbound: true });
     script.onInbound = () => {
@@ -537,6 +668,7 @@ describe("inbound pipeline", () => {
     await s.t.action(s.email.inbound.retry, { id: row?._id as string });
     await s.drain();
     expect(receivedInbound).toHaveLength(2);
+    expect(last().deliveredTo).toEqual(["support@example.com"]);
     // The message was not fetched or stored again.
     expect(s.fetches).toHaveLength(1);
     expect(await s.messages()).toHaveLength(1);
@@ -1055,6 +1187,7 @@ describe("receiveRaw", () => {
     });
     expect(m.verdicts).toEqual({ spf: "pass", dkim: "pass" });
     expect(m.text?.trim()).toBe("See attached.");
+    expect(m.deliveredTo).toBeUndefined();
     const [row] = await s.rows();
     expect(row?._id).toBe(id);
     expect(row).toMatchObject({
@@ -1219,6 +1352,7 @@ describe("Message-ID form", () => {
     const m = last();
     expect(m.parent).toEqual({
       messageId: outId,
+      threadId: out?.threadId,
       tags: { ticketId: "t1" },
       senderWasRecipient: true,
     });

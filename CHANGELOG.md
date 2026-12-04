@@ -14,6 +14,30 @@
 - An oversize download whose stream cancel fails is now treated as too big rather than as a fetch error: a Resend attachment is skipped and the message marked truncated, and an oversize SNS signing certificate is rejected instead of answered with a retryable error.
 - A `Content-Length` that is not plain digits is ignored rather than trusted, and an all-digit value beyond the safe integer range counts as over the cap.
 
+## 0.1.5 — 2026-12-04
+
+Upgrade note: `vInboundForApp` gains `deliveredTo` and `parent.threadId`, so an `onInbound` declared with `args: vInboundForApp` needs no change. If your `onInbound` uses a hand-written validator instead, add both fields before you upgrade: Convex rejects the unknown fields, so every Resend and SES message fails the handler's argument validation and stays unhandled until the validator is updated. Then run `retryInbound` on those messages.
+
+The schema change for `mail.forward` is additive (an optional `messages.forward`), so no data migration is needed.
+
+### Added
+
+- `deliveredTo` on `onInbound` messages (`InboundForApp`): the addresses the provider delivered the message to, lower-cased and de-duplicated. SES: the envelope recipients. Resend: `received_for`, or `to`, `cc` and `bcc` when Resend sends none, keeping only addresses at your `ownDomains` (so it can be empty). Absent for `receiveRaw`. It can name Bcc'd addresses: show a tenant only its own. At most 500 addresses. Filled from the stored notification, so mail received before the upgrade and run through `onInbound` again (`retryInbound`) gets it too, from what was stored then: on Resend, the unfiltered `to`, `cc` and `bcc`, other domains included. The team-inbox guide now routes by it, so Bcc'd and mailing-list mail reaches its inbox; its `unroutedMail.named` field is now `recipients`, so rename it if you copied the table.
+- `parent.threadId` on `onInbound` messages, always the message's own `threadId`.
+- `mail.forward(ctx, ForwardInput)`: queue a forward of a received message. The body is inline: an optional note, a `---------- Forwarded message ---------` block, then the original body, composed at delivery and stored so a retry reuses it. The original's attachments share the stored files (nothing is copied) and are included by default; files past the provider's limits are left off and listed in the body. The default subject is "Fwd: " plus the original's, the default Reply-To is the original's Reply-To, else its From, and the message carries `Auto-Submitted: auto-forwarded`. Every send rule applies (test mode, suppression, unsubscribes, tenant, idempotency, streams). It throws for a message that is not inbound, is in another tenant, has had its body purged by `cleanup`, or is too large for the provider. `mail.get` returns `forwardOf` for a forward. Exports `ForwardInput`.
+- A README section, "Forward a message", and a guide, [Forward to a person](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/forward-to-a-person.md), with a type-checked sample under `example/convex/guides/`.
+
+### Fixed
+
+- `parent` is always a message of the thread the reply is filed under. A cited outbound message from another thread no longer becomes `parent`, so `parent` can now be absent where 0.1.4 set one. The support-desk guide drops its own check (`isReplyOnTicket`) for this.
+- Resend inbound mail that names an `ownDomains` address only in `received_for` (Bcc, forwarding) is no longer ignored. The adapter now accepts mail when `to`, `cc`, `bcc` or `received_for` names one of your domains.
+- An attachment file shared by two rows is deleted only with the last row that uses it, so purging an original does not break a forward that shares its files.
+- Docs only: the README and guide samples now authorise every public function. If you copied one, check your copy: the old samples let any signed-in user (a customer too) read a tenant's mail, and the send samples mailed any address passed as an argument. Each public sample now finds the caller's row in a `staff` table of your own (`requireStaff`), and takes the tenant from that row, never from an argument or an identity claim.
+  - README: `thread` takes no `tenant`. `messageBody`, `attachmentLink`, `replyInThread`, `sendTicketReply`, `myMessageStatus` and `forwardToMe` take the id of your own `mailbox` row and check its tenant (`rowOfCaller`) instead of a component message id. No public sample takes a recipient: `sendFromAction` sends to the caller's own address, and `sendNewsletter` and `sendWithAttachment` are `internalMutation`s. `replyInThread` answers the `Reply-To` only when DMARC passed, and the `From` otherwise. `sendTicketReply` drops its `to`, `ticketId` and `inReplyTo` arguments, answers the stored `From`, and sets `tags.ticket` to the `mailbox` row id: a `routeInbound` that maps `parent.tags.ticket` to a table of its own must change. `finishUpload` registers the file under the caller's tenant, and `setNewsletter` needs a verified email.
+  - Support-desk guide: `requireAgent` is `requireStaff`, and `tickets`, `heldMail` and `spam` take no `tenant`. A new `supportHeld` table (`tenant`, `messageId`, `from`, `subject`, `at`; indexes `by_message` and `by_tenant`) holds the mail `fileSupportMail` keeps for a person. `heldMail` lists it, `review` and `processAgain` take its row id (`heldId`) instead of `tenant` and `inboundId`, and `messageBody` and `attachmentLink` reach held mail only through it. `supportTickets.assignee` and `supportMessages.agent` are now `v.id("staff")`: existing documents holding an identity `subject` fail schema validation on push until you migrate or clear them.
+  - Team-inbox guide: `requireMember` (a `tenant` claim) is `requireStaff`.
+  - The example app's `sendHello` and `status` are internal.
+
 ## 0.1.4 — 2026-12-03
 
 ### Added

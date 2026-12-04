@@ -23,7 +23,7 @@ Receiving, from Resend receiving, an SES receipt rule, or raw MIME you already h
 
 - **Parsed and cleaned.** The message is parsed (MIME for SES and raw mail, the Receiving API's JSON for Resend), the HTML cleaned with an allow-list (remote images kept but flagged), and bodies and attachments stored in file storage.
 - **Verdicts.** SPF, DKIM and DMARC from the provider, from verdicts you pass with raw MIME, or from an `Authentication-Results` header you trust.
-- **Threading.** A reply joins the thread of the message it answers. When it answers one of yours, `parent` names that message, its tags, and whether the sender was one of its recipients.
+- **Threading.** A reply joins the thread of the message it answers. When it answers one of yours, `parent` names that message, its tags, and whether the sender was one of its recipients; `parent` is always a message of the reply's own thread.
 - **De-duplication.** A provider that delivers the same notification twice gets one stored message.
 - **An `onInbound` hook.** Your mutation gets each message, normalized, and returns `{ handled }`. Unhandled and failed mail stays listable and can be retried.
 - **Text for HTML-only mail.** When the sender sent only HTML, `text` is derived from it and flagged `textFromHtml`.
@@ -240,7 +240,8 @@ export const filteredResendWebhook = httpAction(async (ctx, request) => {
     return myDomains.some((d) => addr.endsWith(`@${d}`));
   };
   // Sent, delivered, bounced and complained events name you in `from`; inbound
-  // mail names you in `to`, `cc` or `bcc` (the adapter accepts all three).
+  // mail names you in `to`, `cc`, `bcc` or `received_for` (the adapter
+  // accepts all four).
   const fields = [
     data?.from,
     data?.to,
@@ -303,26 +304,70 @@ export const fileInbound = internalMutation({
 
 Returning `{ handled: true }` marks the message handled. Returning `handled: false`, or throwing, keeps it `unhandled`: `mail.listUnhandled` lists it, with the `note` you returned, and `mail.retryInbound` calls `onInbound` again (see [Inbound mail](#inbound-mail)). Only the `onInbound` result sets this flag; keep your own open or answered state in your table.
 
+Who may read and answer this mail is your app's rule, not the component's. Here it is a `staff` table of your own, and two helpers that every public function in this section calls: `requireStaff` finds the caller's `staff` row (being signed in is not enough), and `rowOfCaller` loads a `mailbox` row only when it is in the caller's tenant. `staffOfCaller` and `rowForAction` are the same checks as internal queries, for actions. `Doc`, `Id` and `DatabaseReader` are the types from your `./_generated/dataModel` and `./_generated/server`.
+
+```ts
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `staff`. */
+export const staff = defineTable({
+  tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
+  tenant: v.optional(v.string()), // the tenant they work for, if you have tenants
+  email: v.string(), // the member's own address, verified by your app
+}).index("by_token", ["tokenIdentifier"]);
+
+type Caller = { staff: Doc<"staff">; tenant: string | undefined };
+
+/** Your app's rule for who may read, answer and send mail: a `staff` row. */
+async function requireStaff(ctx: {
+  auth: Auth;
+  db: DatabaseReader;
+}): Promise<Caller> {
+  const identity = await ctx.auth.getUserIdentity();
+  if (!identity) throw new Error("not signed in");
+  // Signed in is not enough: your customers can sign in too.
+  const staff = await ctx.db
+    .query("staff")
+    .withIndex("by_token", (q) =>
+      q.eq("tokenIdentifier", identity.tokenIdentifier),
+    )
+    .unique();
+  if (!staff) throw new Error("not a staff member");
+  // The tenant comes from your row, never from an argument.
+  return { staff, tenant: staff.tenant };
+}
+
+/** A mailbox row of the caller's tenant: the only way to a message. */
+async function rowOfCaller(
+  ctx: { auth: Auth; db: DatabaseReader },
+  rowId: Id<"mailbox">,
+): Promise<Doc<"mailbox">> {
+  const { tenant } = await requireStaff(ctx);
+  const row = await ctx.db.get(rowId);
+  // The same error for another tenant's row as for none at all.
+  if (!row || row.tenant !== tenant) throw new Error("no such message");
+  return row;
+}
+
+/** Actions have no `ctx.db`, so they run the same checks as internal queries. */
+export const staffOfCaller = internalQuery({
+  args: {},
+  handler: async (ctx): Promise<Caller> => await requireStaff(ctx),
+});
+
+export const rowForAction = internalQuery({
+  args: { rowId: v.id("mailbox") },
+  handler: async (ctx, { rowId }): Promise<Doc<"mailbox">> =>
+    await rowOfCaller(ctx, rowId),
+});
+```
+
 List a thread, and read what a row does not hold:
 
 ```ts
-/** Your app's rule for who may read and answer mail: here, anyone signed in. */
-async function requireAgent(ctx: { auth: Auth }): Promise<UserIdentity> {
-  const agent = await ctx.auth.getUserIdentity();
-  if (!agent) throw new Error("not signed in");
-  return agent;
-}
-
-/** Your app's rule for tenants: here, a `tenant` claim on the identity. */
-function requireTenant(agent: UserIdentity, tenant: string | undefined): void {
-  if (agent.tenant !== tenant) throw new Error("not your tenant");
-}
-
-/** One conversation, oldest first. */
+/** One conversation of the caller's tenant, oldest first. */
 export const thread = query({
-  args: { tenant: v.optional(v.string()), threadId: v.string() },
-  handler: async (ctx, { tenant, threadId }) => {
-    requireTenant(await requireAgent(ctx), tenant);
+  args: { threadId: v.string() },
+  handler: async (ctx, { threadId }) => {
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("mailbox")
       .withIndex("by_thread", (q) =>
@@ -334,28 +379,25 @@ export const thread = query({
 
 /** The full body: text and cleaned HTML, read from storage. */
 export const messageBody = action({
-  args: { messageId: v.string() },
+  args: { rowId: v.id("mailbox") },
   handler: async (
     ctx,
-    { messageId },
+    { rowId },
   ): Promise<{ text?: string; html?: string }> => {
-    const agent = await requireAgent(ctx);
-    const message = await mail.get(ctx, messageId);
-    if (!message) throw new Error("no such message");
-    requireTenant(agent, message.tenant);
-    return await mail.inboundBody(ctx, messageId);
+    const row: Doc<"mailbox"> = await ctx.runQuery(
+      internal.readmeExamples.rowForAction,
+      { rowId },
+    );
+    return await mail.inboundBody(ctx, row.messageId);
   },
 });
 
 /** A download URL for one attachment, which serves it while it is stored. */
 export const attachmentLink = query({
-  args: { messageId: v.string(), attachmentId: v.string() },
-  handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
-    const agent = await requireAgent(ctx);
-    const message = await mail.get(ctx, messageId);
-    if (!message) throw new Error("no such message");
-    requireTenant(agent, message.tenant);
-    if (!message.attachments.some((a) => a.id === attachmentId)) {
+  args: { rowId: v.id("mailbox"), attachmentId: v.string() },
+  handler: async (ctx, { rowId, attachmentId }): Promise<string | null> => {
+    const row = await rowOfCaller(ctx, rowId);
+    if (!row.attachments.some((a) => a.id === attachmentId)) {
       throw new Error("not an attachment of this message");
     }
     return await mail.attachmentUrl(ctx, attachmentId);
@@ -370,27 +412,32 @@ Reply in the thread:
 ```ts
 /** Answer a message in its thread. */
 export const replyInThread = mutation({
-  args: { messageId: v.string(), text: v.string() },
-  handler: async (ctx, { messageId, text }): Promise<string> => {
-    const agent = await requireAgent(ctx);
-    const original = await mail.get(ctx, messageId);
+  args: { rowId: v.id("mailbox"), text: v.string() },
+  handler: async (ctx, { rowId, text }): Promise<string> => {
+    const row = await rowOfCaller(ctx, rowId);
+    if (row.direction !== "inbound") throw new Error("not a received message");
+    const original = await mail.get(ctx, row.messageId);
     if (!original) throw new Error("no such message");
-    requireTenant(agent, original.tenant);
     const subject = /^re:/i.test(original.subject)
       ? original.subject
       : `Re: ${original.subject}`;
     const id = await mail.send(ctx, {
       from: "Support <support@example.com>",
-      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      // From the stored message, never from an argument. Its Reply-To only
+      // when DMARC vouched for the sender: otherwise anyone could set it.
+      to:
+        original.verdicts?.dmarc === "pass"
+          ? [...new Set([...original.replyTo, original.from])]
+          : original.from,
       subject,
       text,
       // Sets In-Reply-To and References, and joins the original's thread.
-      inReplyTo: messageId,
-      tenant: original.tenant,
+      inReplyTo: row.messageId,
+      tenant: row.tenant,
     });
     await ctx.db.insert("mailbox", {
-      tenant: original.tenant,
-      threadId: original.threadId,
+      tenant: row.tenant,
+      threadId: row.threadId,
       messageId: id,
       direction: "outbound",
       from: "support@example.com",
@@ -404,42 +451,36 @@ export const replyInThread = mutation({
 });
 ```
 
-When the customer answers your reply, the answer arrives with the same `threadId` and a `parent` naming your message, so it lands in the same conversation.
+The reply goes to the stored message's `From`, and also to its `Reply-To` only when DMARC passed (`verdicts.dmarc === "pass"`): without a pass, anyone could have written the `Reply-To`, and your answer would go to them. When the customer answers your reply, the answer arrives with the same `threadId` and a `parent` naming your message, so it lands in the same conversation.
 
 What your app owns:
 
-- **Auth.** `get`, `inboundBody`, `attachmentUrl` and `status` take bare ids, and the component has no notion of users. `requireAgent` and `requireTenant` stand in for your own rules: every public function in this section checks both before it returns a row, a body or a link, or sends. The samples after it that are public (the send and upload ones) call `requireAgent`; the admin ones, and `receiveFromRouter`, are `internal*` functions for you to call from your own authorised code.
-- **Tenants.** The component threads within a tenant, but a thread id is a Message-ID, so two tenants can hold the same one: the table's index starts with the tenant, and `requireTenant` checks that the caller belongs to it. A single-tenant app has no tenant, and the check passes when the identity has no `tenant` claim either.
+- **Auth.** `get`, `inboundBody`, `attachmentUrl` and `status` take bare ids, and the component has no notion of users. `requireStaff` and `rowOfCaller` stand in for your own rules. `thread` reads only the caller's tenant. The others take the id of a `mailbox` row, never a component message id, and reach the message only through a row of the caller's tenant, so a guessed id gets nothing. An action has no `ctx.db`, so `messageBody` runs the same check as the internal query `rowForAction`. The public samples after this section call the same helpers, apart from `setNewsletter`, which acts only on the caller's own verified address; the admin ones, and `receiveFromRouter`, are `internal*` functions for you to call from your own authorised code.
+- **Tenants.** The component threads within a tenant, but a thread id is a Message-ID, so two tenants can hold the same one: the table's index starts with the tenant, and the caller's tenant comes from their `staff` row, never from an argument. A single-tenant app has no tenant: its staff and mailbox rows have none, and they match. If you set a default `tenant` in the `Email` options, inbound mail carries it, so give your staff rows that tenant too.
 - **Retention.** `cleanup` deletes stored bodies and attachment files past its cut-off, and with `purge: true` the messages too (see [Housekeeping](#housekeeping)); keep in your table what you need for longer.
 - **Trust.** Threading follows the `In-Reply-To` and `References` headers the sender wrote, so anyone who quotes a Message-ID joins its thread. Check `verdicts`, and `parent.senderWasRecipient` for a reply to your own mail, before you act on who a message claims to be from.
 
 ## Sending
 
-The samples from here on leave out the app's own auth, apart from `requireAgent` where a signed-in user calls them: a public function that sends or reads mail must check its caller first, and the `internal*` ones are for your own authorised functions to call.
+Being signed in is not enough to send. Every public sample from here on checks its caller with `requireStaff` or `rowOfCaller` from [Build a mailbox](#build-a-mailbox), with two exceptions: `setNewsletter` acts only on the caller's own address, from a verified identity email, and the webhook route `filteredResendWebhook` is checked by the provider's signature. None takes a recipient from its arguments: `sendTicketReply` answers the stored message's `From`, `replyInThread` its `From` (and its `Reply-To` too only on a DMARC pass), and a message to oneself goes to the caller's own address from your table. A function that sends to any other address, such as a newsletter to each subscriber, is `internal*`, for your own code to call once it has decided who gets what.
 
 `mail.send(ctx, input)` works from a mutation or an action and returns the message id. It validates, writes the message row and the bodies, and queues delivery; it does not wait for the provider.
 
 ```ts
 /** A reply to a stored message, with a tag the app can read back. */
 export const sendTicketReply = mutation({
-  args: {
-    to: v.string(),
-    ticketId: v.string(),
-    replyId: v.string(),
-    inReplyTo: v.string(),
-  },
-  handler: async (
-    ctx,
-    { to, ticketId, replyId, inReplyTo },
-  ): Promise<string> => {
-    await requireAgent(ctx);
+  args: { rowId: v.id("mailbox"), replyId: v.string() },
+  handler: async (ctx, { rowId, replyId }): Promise<string> => {
+    const row = await rowOfCaller(ctx, rowId);
+    if (row.direction !== "inbound") throw new Error("not a received message");
     return await mail.send(ctx, {
       from: "Support <support@example.com>",
-      to,
+      to: row.from, // the stored message's sender, never an argument
       subject: "Re: your request",
       text: "Thanks, we are on it.",
-      inReplyTo,
-      tags: { ticket: ticketId },
+      inReplyTo: row.messageId,
+      tenant: row.tenant,
+      tags: { ticket: row._id },
       // One key per reply: a key per ticket would swallow every later reply.
       idempotencyKey: `ticket-reply-${replyId}`,
     });
@@ -458,19 +499,23 @@ Fields: `from`, `to`, `cc`, `bcc`, `replyTo` (a string or an array), `subject`, 
 - When `unsubscribe` is configured, a message with a `category` must have exactly one recipient across `to`, `cc` and `bcc`: the unsubscribe link in it names that address.
 - The raw size limit is 10 MiB on both adapters (bodies plus attachments). The providers allow about 30 MiB raw (40 MB after base64), but a send holds the whole message in memory in Convex's default runtime, so the component stays well below that; the live probes measure the real ceiling.
 
-Sending from an action works the same way:
+Sending from an action works the same way. An action has no `ctx.db`, so it checks its caller with the internal query `staffOfCaller`:
 
 ```ts
-/** `send` works from an action too. */
+/** `send` works from an action too: here, to the caller's own address. */
 export const sendFromAction = action({
-  args: { to: v.string() },
-  handler: async (ctx, { to }): Promise<string> => {
-    await requireAgent(ctx);
+  args: {},
+  handler: async (ctx): Promise<string> => {
+    const { staff: me, tenant }: Caller = await ctx.runQuery(
+      internal.readmeExamples.staffOfCaller,
+      {},
+    );
     return await mail.send(ctx, {
       from: "Example <hello@example.com>",
-      to,
+      to: me.email,
       subject: "Sent from an action",
       text: "Hello.",
+      tenant,
     });
   },
 });
@@ -478,14 +523,16 @@ export const sendFromAction = action({
 
 ### Attachments
 
-Store the file first, then pass its id. An attachment can be linked to one message only.
+Store the file first, then pass its id. An attachment can be linked to one message only. The sample is internal because it takes the recipient as an argument: call it from your own code that knows whose invoice it is.
 
 ```ts
-/** Store a file, then attach it. An attachment links to one message only. */
-export const sendWithAttachment = mutation({
+/**
+ * Store a file, then attach it. An attachment links to one message only.
+ * Internal: your billing code calls it, and knows whose invoice it is.
+ */
+export const sendWithAttachment = internalMutation({
   args: { to: v.string(), bytes: v.bytes() },
   handler: async (ctx, { to, bytes }): Promise<string> => {
-    await requireAgent(ctx);
     const invoice = await mail.storeAttachment(ctx, {
       bytes,
       filename: "invoice.pdf",
@@ -509,7 +556,7 @@ For a large file, have the browser upload to a one-time URL instead of passing b
 export const startUpload = mutation({
   args: {},
   handler: async (ctx): Promise<string> => {
-    await requireAgent(ctx);
+    await requireStaff(ctx);
     return await mail.attachmentUploadUrl(ctx);
   },
 });
@@ -521,13 +568,16 @@ export const finishUpload = mutation({
     contentType: v.string(),
   },
   handler: async (ctx, args): Promise<string> => {
-    await requireAgent(ctx);
-    return await mail.registerUpload(ctx, args);
+    const { tenant } = await requireStaff(ctx);
+    // Under the caller's tenant, so only that tenant's mail can attach it.
+    return await mail.registerUpload(ctx, { ...args, tenant });
   },
 });
+
+// --- Reading: the app authorises, the component serves by bare id ---------
 ```
 
-`storeAttachment` and `registerUpload` also take `contentId` and `disposition: "inline"` for images referenced from the HTML (`cid:`). Files that are stored but never attached are removed by `cleanup`.
+`registerUpload` registers a file by its storage id, and the component cannot tell who uploaded it: register only ids your own upload flow handed back. `finishUpload` registers the file under the caller's tenant, so only that tenant's mail can attach it. `storeAttachment` and `registerUpload` also take `contentId` and `disposition: "inline"` for images referenced from the HTML (`cid:`). Files that are stored but never attached are removed by `cleanup`.
 
 ### Statuses
 
@@ -613,17 +663,16 @@ export const tenantCredentials = internalAction({
 
 Throw for a tenant you do not know: a message whose credentials cannot be fetched is recorded as `failed`, and a webhook for it gets a 500 and is not stored (the provider retries it).
 
-**Your app authorises reads.** The component has no notion of users. `status`, `get`, `inboundBody` and `attachmentUrl` take bare ids, so anything you expose to a client must first check that the id belongs to the caller (and tenant) in your own tables:
+**Your app authorises reads.** The component has no notion of users. `status`, `get`, `inboundBody` and `attachmentUrl` take bare ids, so anything you expose to a client must first check that the id belongs to the caller (and tenant) in your own tables. Take the id of your own row, as `rowOfCaller` does, not a message id:
 
 ```ts
+/** A message's status, reached through the caller's own row for it. */
 export const myMessageStatus = query({
-  args: { id: v.string() },
-  handler: async (ctx, { id }): Promise<string | null> => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) throw new Error("not signed in");
-    // Check here that `id` belongs to this user (your own table) before
-    // asking the component about it.
-    return await mail.status(ctx, id);
+  args: { rowId: v.id("mailbox") },
+  handler: async (ctx, { rowId }): Promise<string | null> => {
+    // Never a bare message id from the client: your row names the message.
+    const row = await rowOfCaller(ctx, rowId);
+    return await mail.status(ctx, row.messageId);
   },
 });
 ```
@@ -692,20 +741,21 @@ export const unsuppress = internalMutation({
 Send with a `category` and, if you configured `unsubscribe: { url, mailto? }`, the message carries `List-Unsubscribe` (your URL with a signed token `t`, plus a `mailto:` when set) and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. The token is signed with the `unsubscribeSecret` from your credentials callback, which is asked with `{ provider: null, tenant, purpose: "unsubscribe" }` both when signing and when checking a link, so links survive a provider cutover. The token names the tenant, address and category. The URL and `mailto` are those configured when the message was sent. A bulk send with a category and no `unsubscribe` option is rejected; on the transactional stream the header is simply left off.
 
 ```ts
-/** A newsletter: its own lane, with an unsubscribe link for the category. */
-export const sendNewsletter = mutation({
+/**
+ * A newsletter: its own lane, with an unsubscribe link for the category.
+ * Internal: your own code calls it for each subscriber it has chosen.
+ */
+export const sendNewsletter = internalMutation({
   args: { to: v.string() },
-  handler: async (ctx, { to }): Promise<string> => {
-    await requireAgent(ctx);
-    return await mail.send(ctx, {
+  handler: async (ctx, { to }): Promise<string> =>
+    await mail.send(ctx, {
       from: "News <news@example.com>",
       to,
       subject: "This month",
       html: "<p>News.</p>",
       stream: "bulk",
       category: "newsletter",
-    });
-  },
+    }),
 });
 ```
 
@@ -768,9 +818,11 @@ export const onUnsubscribe = internalMutation({
 export const setNewsletter = mutation({
   args: { on: v.boolean() },
   handler: async (ctx, { on }): Promise<void> => {
-    // The address comes from the caller's identity, never from an argument.
+    // The address comes from the caller's identity, never from an argument,
+    // and only once your auth provider has verified it.
     const user = await ctx.auth.getUserIdentity();
     if (!user?.email) throw new Error("not signed in");
+    if (user.emailVerified !== true) throw new Error("email not verified");
     const address = user.email.trim().toLowerCase();
     const row = await ctx.db
       .query("notificationPreferences")
@@ -826,17 +878,18 @@ export const routeInbound = internalMutation({
 });
 ```
 
-What the handler receives (`InboundForApp`): `messageId`, `tenant`, `provider` (`"resend"`, `"ses"` or `"raw"`), `from`, `to`, `cc`, `subject`, `text`, `textFromHtml`, cleaned `html`, `bodyByReference`, `hasRemoteImages`, `attachments` (`id`, `filename`, `contentType`, `size`), `verdicts` (`spf`, `dkim`, `dmarc`), `threadId`, `parent`, `truncated`, `tenantAdopted`, and the stored `headers`. The `note` you return is kept on the inbound row (`appNote` in `listUnhandled`), handled or not.
+What the handler receives (`InboundForApp`): `messageId`, `tenant`, `provider` (`"resend"`, `"ses"` or `"raw"`), `from`, `to`, `cc`, `deliveredTo`, `subject`, `text`, `textFromHtml`, cleaned `html`, `bodyByReference`, `hasRemoteImages`, `attachments` (`id`, `filename`, `contentType`, `size`), `verdicts` (`spf`, `dkim`, `dmarc`), `threadId`, `parent`, `truncated`, `tenantAdopted`, and the stored `headers`. The `note` you return is kept on the inbound row (`appNote` in `listUnhandled`), handled or not.
 
 - **Bodies.** Text plus HTML over 256 KiB are not passed inline (`bodyByReference: true`); read them in an action with `mail.inboundBody(ctx, messageId)`. Attachment bytes: `mail.attachmentUrl(ctx, attachmentId)` returns a URL that serves the file while it is stored. Treat these URLs, and `get`'s body URLs, as secrets: anyone with one can fetch the file until `cleanup` deletes it, so hand them only to authorised users.
 - **Text.** `text` is present whenever the message had any body. When the sender sent no text part (absent, empty or only whitespace) but did send HTML (common for automated senders), the component derives `text` from the HTML (read before cleaning, so `<title>`, `<noscript>`, `<template>`, `<svg>`, `hidden` and `display:none` content such as preheaders is left out) and sets `textFromHtml: true` on the `onInbound` message and on the `get` view. Blocks and `<br>` become line breaks, list items get `- `, a link reads `text [url]` (just the text when it equals the URL), entities are decoded, and images, styles, scripts, zero-width padding and tracking pixels are dropped. A real text part is kept verbatim and `textFromHtml` is absent. A message with no readable content in either part has no `text`. Derived text is cut at 1 MiB (and the message marked `truncated`), and the HTML it is read from at 2 MiB.
 - **HTML** is cleaned with an allow-list. Remote images are kept but flagged (`hasRemoteImages`, and each one carries `data-remote-image`) so you can block or allow them; block them by default. Inline raster `data:` images (png, jpeg, gif, webp; base64 only) are kept and not flagged, since Resend's Receiving API may inline `cid:` images as data URIs; every other `data:` source is dropped. Bodies and attachments served by these URLs come from the deployment's storage origin with the sender's content type: never open them on a sensitive origin (one that holds your session).
-- **Parent.** When the message answers one of ours, `parent` has the outbound message id and its `tags`. `senderWasRecipient` is `true` only when the inbound `From` was one of that message's recipients; check it before trusting `parent.tags` (ticket ids, say), because anyone can quote our Message-ID.
-- **Adopted tenant.** `tenantAdopted: true` (also readable from `get`) means the message arrived with no tenant (an account-level route) and took `tenant` from the outbound message it answers, because its `From` was one of that message's recipients. `From` is not authenticated by itself: check `verdicts` (DMARC) before acting on an adopted tenant.
+- **Delivered to.** `deliveredTo` lists the addresses the provider delivered the message to (at most 500), lower-cased and de-duplicated, unlike `to` and `cc`, which are the headers the sender wrote. On SES it is the envelope recipients. On Resend it is `received_for` (Resend takes it from the `for` clause of the message's `Received` headers), or `to`, `cc` and `bcc` when Resend sends no `received_for`, keeping only addresses at your `ownDomains`, so it is empty when the mail was delivered to none of them. Route by it to reach Bcc'd and mailing-list mail. It can name Bcc'd addresses: show a tenant only its own addresses from it, never the whole list. It is absent for `receiveRaw`.
+- **Parent.** When the message answers one of ours, `parent` has the outbound message id, its `threadId` and its `tags`. `parent` is the nearest of our messages it cites that is in the thread the message is filed under, so `parent.threadId` is always the message's own `threadId`. A message of ours from another thread is never the `parent`, even when the mail cites it. `senderWasRecipient` is `true` only when the inbound `From` was one of that message's recipients; check it before trusting `parent.tags` (ticket ids, say), because anyone can quote our Message-ID.
+- **Adopted tenant.** `tenantAdopted: true` (also readable from `get`) means the message arrived with no tenant (an account-level route) and took `tenant` from the outbound message it answers, because its `From` was one of that message's recipients. `From` is not authenticated by itself: check `verdicts` (DMARC) before acting on an adopted tenant. An adopted reply filed in another of that tenant's threads has no `parent`; don't assume one.
 - **Message-IDs** are stored in `<…>` form whatever the provider hands over, so replies thread to your outbound mail on every adapter.
 - **Verdicts.** SPF, DKIM and DMARC come from the provider where it gives them and those always win: SES always does, and Resend does too, from the `authentication` block of its Receiving API (read when the message is fetched). So `trustedAuthServIds` is not needed for Resend. Its receiving host signs `Authentication-Results` as `receive.forge.rmta.net` (observed 2026-12-03), should you ever want the header instead. Otherwise they are read from an `Authentication-Results` header, but only when `trustedAuthServIds` lists the id of the host that added it. Set that list only for a receiving service that adds its own header and strips forged ones carrying its id; only the topmost header is considered. With no match, no verdicts are recorded.
 - **Duplicates.** A second notification for the same provider id does nothing. Inbound mail with the same Message-ID, sender and content as a stored message is a duplicate; a Message-ID reused by a different message is stored separately and flagged.
-- **Limits.** Sender-controlled fields are bounded so a row always fits Convex's 1 MiB document limit: subject 2000 bytes, 200 headers (8 KiB per value, 64 KiB in total), 500 addresses per list, 100 attachments, filenames 255 bytes. Anything cut marks the stored message `truncated`. The flag is `truncated` on the `onInbound` message (present only when `true`) and on the `get` view. A message over 10 MiB fails permanently on SES. On Resend, an attachment over the limit is skipped and the message is marked `truncated`.
+- **Limits.** Sender-controlled fields are bounded so a row always fits Convex's 1 MiB document limit: subject 2000 bytes, 200 headers (8 KiB per value, 64 KiB in total), 500 addresses per list, 100 attachments, filenames 255 bytes. Anything cut marks the stored message `truncated`, except `deliveredTo`: it is capped at 500 addresses, and addresses over 320 characters are dropped, without setting `truncated`. The flag is `truncated` on the `onInbound` message (present only when `true`) and on the `get` view. A message over 10 MiB fails permanently on SES. On Resend, an attachment over the limit is skipped and the message is marked `truncated`.
 - **Failures.** A provider fetch that fails is retried after 30 s, 2 min and 10 min, then the row becomes `failed`. Nothing is dropped silently: failed and unhandled rows stay listable.
 
 ```ts
@@ -879,6 +932,38 @@ export const receiveFromRouter = internalAction({
 ```
 
 Without `verdicts`, the component reads a trusted Authentication-Results header (see `trustedAuthServIds`) and otherwise records none. Verdicts you pass are recorded with `source` as their origin, never as the provider's, and are authoritative: no header is read, even when you pass `{}`. The `keepRawMime` option applies to `receiveRaw` only: the raw bytes are stored for it and deleted after parsing unless `keepRawMime` is `true`. Provider-delivered mail is never kept raw by the component.
+
+### Forward a message
+
+`mail.forward` sends a received message on to a person. It returns at once with the new message's id; delivery happens in the background, as for `send`. The sample uses the `staff` table and `requireStaff` from [Build a mailbox](#build-a-mailbox).
+
+```ts
+/** The signed-in staff member forwards a received message to themselves. */
+export const forwardToMe = mutation({
+  args: { rowId: v.id("mailbox") },
+  handler: async (ctx, { rowId }): Promise<string> => {
+    // Who gets it comes from your own table, never from an argument.
+    const { staff: me } = await requireStaff(ctx);
+    const row = await rowOfCaller(ctx, rowId);
+    if (row.direction !== "inbound") throw new Error("not a received message");
+    return await mail.forward(ctx, {
+      inbound: row.messageId,
+      from: "Support <support@example.com>",
+      to: me.email,
+      note: { text: "Forwarded from the support inbox." },
+      tenant: row.tenant,
+    });
+  },
+});
+```
+
+- **The body is inline.** It is your optional `note`, then a `---------- Forwarded message ---------` block (From, Date, Subject, To, Cc), then the original's body. It is composed when the message is delivered and stored, so a retry sends the same body.
+- **Attachments are shared, not copied.** The original's attachments go with the forward by default, and use the files already in storage. `attachments: false` leaves them off. A file that would push the message past the provider's size limit (10 MiB on both Resend and SES) is left off and listed in the body under "Not attached (too large):".
+- **Defaults.** The subject is "Fwd: " plus the original's, never doubled. Reply-To is the original's Reply-To, else its From; invalid addresses are dropped, and it is unset when none is valid. Every forward carries `Auto-Submitted: auto-forwarded`.
+- **Every send rule applies**: test mode, suppression, unsubscribes (`category`), `tenant`, `idempotencyKey` and `stream`.
+- **It throws** when the message is not inbound, belongs to another tenant, has had its body purged by `cleanup`, or is too large for the provider even without its attachments. If `cleanup` purges the original after the forward is queued, the forward fails permanently.
+- **`get` returns `forwardOf`** on a forward: the id of the original.
+- **You authorize the caller.** The component cannot tell who is asking. The sample takes the id of the caller's own `mailbox` row and nothing else: `rowOfCaller` loads it only when it is in the caller's tenant, the row must be a received message, and the message to forward is the one the row names, never a message id from the client. The recipient is the signed-in member's own address from their `staff` row, and `forward` is given the row's tenant. Never take the recipient from an argument. For forwarding without a person pressing a button, see the [Forward to a person](docs/guides/forward-to-a-person.md) guide.
 
 ## Resend set-up
 
@@ -934,6 +1019,7 @@ SES chooses the `Message-ID` itself, so the component sends none. It records the
 |                                | Resend                                                         | Amazon SES                                                                                       |
 | ------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | Inbound                        | yes (Receiving API)                                            | yes (receipt rule to S3 + SNS)                                                                   |
+| Forward a received message     | yes (inline, attachments shared)                               | yes (inline, attachments shared)                                                                 |
 | Provider-side tenants          | no (tenant kept by the component only)                         | yes (`TenantName`)                                                                               |
 | Provider-side list management  | no                                                             | available in SES; unused, because the component sends its own `List-Unsubscribe` headers on both |
 | Max message / attachment (raw) | 10 MiB / 10 MiB                                                | 10 MiB / 10 MiB                                                                                  |
@@ -969,7 +1055,7 @@ Every message records the provider that sent or received it, and an old message'
 
 ## Housekeeping
 
-`cleanup({ olderThanMs })` deletes stored bodies, attachment rows and files, and the kept raw MIME of handled inbound mail, for messages older than the cut-off. It keeps message rows and events, so history and threading survive. It never touches `queued` or `sending` messages, or inbound mail that is unhandled or failed. It is global (not per tenant) and bounded per call: when it returns `more: true`, call it again. A duplicate inbound row never purges the message it points at; only the row that stored that message does.
+`cleanup({ olderThanMs })` deletes stored bodies, attachment rows and files (a file another message still uses, such as a forward's, stays until the last one goes), and the kept raw MIME of handled inbound mail, for messages older than the cut-off. It keeps message rows and events, so history and threading survive. It never touches `queued` or `sending` messages, or inbound mail that is unhandled or failed. It is global (not per tenant) and bounded per call: when it returns `more: true`, call it again. A duplicate inbound row never purges the message it points at; only the row that stored that message does.
 
 `cleanup({ olderThanMs, purge: true })` does the same and then deletes the rows as well: outbound messages in a final status (`test`, `suppressed`, `sent`, `delivery_delayed`, `delivered`, `bounced`, `complained`, `failed`, `rejected`) not updated since the cut-off, with their events and attachments; handled inbound rows older than the cut-off, with the message each one stored and its raw MIME (a duplicate row deletes only itself); and orphan events older than the cut-off. A message is kept when its status (or its Message-ID) changed after the cut-off; an event that changes neither, such as a second recipient's `delivered`, does not extend its life, and the purge deletes that event with the message. A delivery still delayed after the cut-off counts as final. It never touches `queued` or `sending` messages, inbound mail that is received, fetched, unhandled or failed, suppressions or unsubscribes. It is global and bounded the same way: call it again while it returns `more: true`. Deleting the rows has costs. A reply to a purged message no longer joins its thread: `inReplyTo` with the purged message's Message-ID starts a new thread from that id, and with its component id it throws. An inbound reply to a purged message gets no `parent` and does not adopt its tenant. A `send` with a purged message's `idempotencyKey` sends again. A late event for a purged message is stored as an orphan, which a later purge removes. A provider that redelivers a purged inbound notification has it processed again, because the row that de-duplicated it is gone. A suppression keeps the id of a message that may be gone.
 

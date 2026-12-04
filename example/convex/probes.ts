@@ -6,7 +6,12 @@
  * Test mode must let the simulator addresses through: set
  * `EMAIL_TEST_ALLOWLIST` to include them, for example
  * `bounced@resend.dev,complained@resend.dev,bounce@simulator.amazonses.com,complaint@simulator.amazonses.com`
- * plus the owner's own mailbox for `sendWithAttachment`.
+ * plus the owner's own mailbox for `sendWithAttachment` and `forwardInbound`.
+ *
+ * The probes: `sendWithAttachment`, `bounceToSimulator`,
+ * `complaintToSimulator`, `checkStatus`, `inboundSummary`, `suppressionsFor`
+ * and `forwardInbound` (forward a received message, whose id
+ * `inboundSummary` shows, to `to`).
  *
  * Pass `{ "ses": true }` to send from the SES test domain (and to the SES
  * simulator). `EMAIL_SEND_VIA` (`resend` or `ses`, default `resend`) decides
@@ -100,3 +105,19 @@ export const suppressionsFor = internalQuery({
 // the component (`events.orphan`), but no component query exposes them and the
 // probes must not add component API. Check them in the Convex dashboard's
 // component data view (table `events`, `orphan = true`).
+
+export const forwardInbound = internalMutation({
+  args: {
+    inbound: v.string(),
+    to: v.string(),
+    ses: v.optional(v.boolean()),
+  },
+  handler: async (ctx, { inbound, to, ses }): Promise<string> =>
+    await mail.forward(ctx, {
+      inbound,
+      from: sender(ses),
+      to,
+      note: { text: "convex-email probe: a forward of a received message." },
+      tags: { probe: "forward" },
+    }),
+});

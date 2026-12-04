@@ -202,6 +202,38 @@ describe("read surface", () => {
     expect(await s.attachmentUrl(attachmentId)).toBeNull();
   });
 
+  test("get returns forwardOf for a forward and undefined otherwise", async () => {
+    const s = await setup();
+    await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: fixture("multipart-attachment.eml"),
+      source: "router",
+    });
+    await s.t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [row] = (await s.inComponent((ctx) =>
+      (
+        ctx as unknown as {
+          db: { query: (t: string) => { collect: () => Promise<unknown[]> } };
+        }
+      ).db
+        .query("messages")
+        .collect(),
+    )) as { _id: string }[];
+    const inboundId = row?._id as string;
+    const { messageId } = await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.forward.enqueue, {
+        config: s.config,
+        forward: {
+          inbound: inboundId,
+          from: "Support <support@example.com>",
+          to: "ann@x.io",
+        },
+      } as never),
+    );
+    expect((await s.get(messageId))?.forwardOf).toBe(inboundId);
+    expect((await s.get(inboundId))?.forwardOf).toBeUndefined();
+  });
+
   test("an inbound message: get, body, attachmentUrl, then purged", async () => {
     const s = await setup();
     await s.t.action(s.email.inbound.receiveRaw, {

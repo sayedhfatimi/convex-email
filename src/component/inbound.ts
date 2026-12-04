@@ -510,6 +510,8 @@ export const process = internalAction({
         inline: bodyByReference ? undefined : { text, html },
       });
     } catch (e) {
+      // Stored by this same run; no attachment row references them yet, so
+      // they cannot be shared.
       for (const id of storedIds) {
         try {
           await ctx.storage.delete(id);
@@ -574,13 +576,6 @@ export const processed = internalMutation({
   },
 });
 
-type Candidates = {
-  /** The nearest stored message of either direction, for the thread id. */
-  thread: Doc<"messages"> | null;
-  /** The nearest of OUR messages it answers, for the app. */
-  outbound: Doc<"messages"> | null;
-};
-
 /** Nearest first: In-Reply-To, then References from the last. */
 const candidateIds = (inReplyTo: string | undefined, references: string[]) =>
   [
@@ -622,29 +617,55 @@ async function adoptTenant(
   return undefined;
 }
 
-async function findParents(
+/** Stored messages that carry `id` in this tenant, for the nearest-first walk. */
+const sameId = (
+  ctx: Pick<MutationCtx, "db">,
+  tenant: string | undefined,
+  id: string,
+) =>
+  ctx.db
+    .query("messages")
+    .withIndex("by_tenant_rfcMessageId", (q) =>
+      q.eq("tenant", tenant).eq("rfcMessageId", id),
+    )
+    .take(MAX_SAME_ID);
+
+/**
+ * The nearest stored message of either direction that the mail cites: its
+ * thread is the thread the mail is filed under.
+ */
+async function findThread(
   ctx: Pick<MutationCtx, "db">,
   tenant: string | undefined,
   inReplyTo: string | undefined,
   references: string[],
-): Promise<Candidates> {
-  const ids = candidateIds(inReplyTo, references);
-  let thread: Doc<"messages"> | null = null;
-  let outbound: Doc<"messages"> | null = null;
-  for (const id of ids) {
-    const same = await ctx.db
-      .query("messages")
-      .withIndex("by_tenant_rfcMessageId", (q) =>
-        q.eq("tenant", tenant).eq("rfcMessageId", id),
-      )
-      .take(MAX_SAME_ID);
-    for (const m of same) {
-      thread ??= m;
-      if (m.direction === "outbound") outbound ??= m;
-    }
-    if (thread && outbound) break;
+): Promise<Doc<"messages"> | null> {
+  for (const id of candidateIds(inReplyTo, references)) {
+    const [first] = await sameId(ctx, tenant, id);
+    if (first) return first;
   }
-  return { thread, outbound };
+  return null;
+}
+
+/**
+ * The nearest of OUR messages the mail cites that sits in `threadId`, the
+ * thread the mail was filed under. A citation of our message in another
+ * thread is never a parent, so `parent` and `threadId` can't disagree.
+ */
+async function findParent(
+  ctx: Pick<MutationCtx, "db">,
+  tenant: string | undefined,
+  threadId: string,
+  inReplyTo: string | undefined,
+  references: string[],
+): Promise<Doc<"messages"> | null> {
+  for (const id of candidateIds(inReplyTo, references)) {
+    const match = (await sameId(ctx, tenant, id)).find(
+      (m) => m.direction === "outbound" && m.threadId === threadId,
+    );
+    if (match) return match;
+  }
+  return null;
 }
 
 const vStored = v.object({
@@ -666,9 +687,10 @@ async function buildForApp(
     .query("attachments")
     .withIndex("by_message", (q) => q.eq("messageId", message._id))
     .collect();
-  const { outbound } = await findParents(
+  const outbound = await findParent(
     ctx,
     message.tenant,
+    message.threadId,
     message.inReplyTo,
     message.references,
   );
@@ -681,6 +703,16 @@ async function buildForApp(
   const recipients = outbound
     ? [...outbound.to, ...outbound.cc, ...outbound.bcc].map(normalizeAddress)
     : [];
+  // Capped like `To` and `Cc`: an app may look each one up.
+  const delivered = row.notification
+    ? [
+        ...new Set(
+          row.notification.recipients
+            .map(normalizeAddress)
+            .filter((a) => a !== "" && a.length <= MAX_ADDRESS),
+        ),
+      ].slice(0, MAX_ADDRS)
+    : undefined;
   return {
     messageId: message._id,
     ...(message.tenant === undefined ? {} : { tenant: message.tenant }),
@@ -688,6 +720,7 @@ async function buildForApp(
     from: addrs.from,
     to: addrs.to,
     cc: addrs.cc,
+    ...(delivered ? { deliveredTo: delivered } : {}),
     subject: message.subject,
     ...(body.byReference || body.text === undefined ? {} : { text: body.text }),
     ...(message.textFromHtml ? { textFromHtml: true as const } : {}),
@@ -708,6 +741,7 @@ async function buildForApp(
       ? {
           parent: {
             messageId: outbound._id,
+            threadId: outbound.threadId,
             tags: outbound.tags,
             senderWasRecipient: recipients.includes(
               normalizeAddress(addrs.from.address),
@@ -821,6 +855,8 @@ export const commit = internalMutation({
         reused = true;
         continue;
       }
+      // Stored by this same run; no attachment row references them yet, so
+      // they cannot be shared.
       for (const id of [
         args.textStorageId,
         args.htmlStorageId,
@@ -841,7 +877,7 @@ export const commit = internalMutation({
     }
     const note = reused ? REUSED_NOTE : undefined;
 
-    const { thread } = await findParents(
+    const thread = await findThread(
       ctx,
       tenant,
       args.inReplyTo,

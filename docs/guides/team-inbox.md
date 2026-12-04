@@ -14,7 +14,7 @@ Every code block here is copied from [`example/convex/guides/teamInbox.ts`](../.
 
 You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your inbox domain (see [What your app writes](../../README.md#what-your-app-writes), [Tenants](../../README.md#tenants), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `httpRouter`, `Auth` and `GenericDatabaseReader` from `convex/server`. In your app, put the code in `convex/teamInbox.ts`, add the three tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericId<"inboxMessages">` is `Id<"inboxMessages">`).
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `httpRouter`, `Auth` and `GenericDatabaseReader` from `convex/server`. In your app, put the code in `convex/teamInbox.ts`, add the four tables (the three below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericId<"inboxMessages">` is `Id<"inboxMessages">`).
 
 ## Two set-ups
 
@@ -27,7 +27,7 @@ In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInbo
 
 **(b) Per-tenant provider accounts, or per-tenant SES SNS subscriptions.** Each tenant's webhooks arrive on their own route, mounted with `tenantPathPrefix`, and your `credentials` callback returns each tenant's own secrets (the callback receives `tenant`). The component verifies each request with the tenant's credentials and stores its inbound mail and events in that tenant, so the component's tenant is authoritative.
 
-The `onInbound` mutation below serves both, and both can run in one deployment: an account-level route for the tenants on the shared account, and tenant routes for the tenants with their own. Mixing them has one catch: a message that names a shared-account inbox and a set-up (b) tenant's address reaches both accounts, so that tenant gets it twice, once from each route. If that matters, mark the set-up (b) tenants in your own table and skip them in `fileTeamMail` when `routeTenant` is undefined.
+The `onInbound` mutation below serves both, and both can run in one deployment: an account-level route for the tenants on the shared account, and tenant routes for the tenants with their own. Mixing them has one catch: a message that names a shared-account inbox and a set-up (b) tenant's address reaches both accounts, and that tenant can get it twice, once from each route. On the shared account that needs Resend's header fallback (no `received_for`) and the set-up (b) tenant's domain in `ownDomains`. If that matters, mark the set-up (b) tenants in your own table and skip them in `fileTeamMail` when `routeTenant` is undefined.
 
 ## Choosing the addresses
 
@@ -42,7 +42,7 @@ Never give an address to another tenant, even after the first one leaves: people
 
 ## The tables
 
-Three tables of your own: which tenant owns each address, each tenant's copy of each message, and mail that names no inbox.
+Three tables of your own: which tenant owns each address, each tenant's copy of each message, and mail delivered to no inbox.
 
 ```ts
 /** Which tenant owns each inbox address. One row per address, ever. */
@@ -72,11 +72,12 @@ export const inboxMessages = defineTable({
   .index("by_thread", ["tenant", "threadId", "at"])
   .index("by_message", ["tenant", "messageId"]);
 
-/** Mail that names none of your inboxes: for your operators, not tenants. */
+/** Mail delivered to none of your inboxes: for your operators, not tenants. */
 export const unroutedMail = defineTable({
   messageId: v.string(),
   from: v.string(),
-  named: v.array(v.string()), // To and Cc, as the sender wrote them
+  // The delivery recipients, or To and Cc for a raw hand-in.
+  recipients: v.array(v.string()),
   subject: v.string(),
   at: v.number(),
 });
@@ -126,9 +127,17 @@ export const fileTeamMail = internalMutation({
         ? undefined
         : m.tenant;
 
-    // One row per tenant, from the first of its inboxes the mail names.
+    // The addresses the provider delivered the mail to. A raw hand-in has
+    // none, so it falls back to the To and Cc headers. An empty list means
+    // it was delivered to none of your domains: no header fallback, so it
+    // is unrouted on the account-level route.
+    const recipients =
+      m.deliveredTo ??
+      [...m.to, ...m.cc].map((a) => a.address.trim().toLowerCase());
+
+    // One row per tenant, from the first of its inboxes the mail reached.
     const inboxFor = new Map<string, string>();
-    for (const inbox of await inboxesNamed(ctx.db, m)) {
+    for (const inbox of await inboxesOf(ctx.db, recipients)) {
       if (routeTenant !== undefined && inbox.tenant !== routeTenant) continue;
       if (!inboxFor.has(inbox.tenant)) {
         inboxFor.set(inbox.tenant, inbox.address);
@@ -136,7 +145,9 @@ export const fileTeamMail = internalMutation({
     }
     if (routeTenant !== undefined && inboxFor.size === 0) {
       // Mail that came through a tenant's own account is that tenant's,
-      // even when it names none of its inboxes (Bcc, a mailing list).
+      // even when it reached none of its inboxes (an address not in
+      // `tenantInboxes`, delivered to none of your domains, or a raw hand-in
+      // whose headers name none).
       const first = await ctx.db
         .query("tenantInboxes")
         .withIndex("by_tenant", (q) => q.eq("tenant", routeTenant))
@@ -149,11 +160,11 @@ export const fileTeamMail = internalMutation({
       await ctx.db.insert("unroutedMail", {
         messageId: m.messageId,
         from: m.from.address,
-        named: [...m.to, ...m.cc].map((a) => a.address),
+        recipients,
         subject: m.subject,
         at: Date.now(),
       });
-      return { handled: true, note: "names no inbox" };
+      return { handled: true, note: "delivered to no inbox" };
     }
 
     for (const [tenant, inbox] of inboxFor) {
@@ -180,16 +191,16 @@ export const fileTeamMail = internalMutation({
   },
 });
 
-/** The inboxes the mail names in To or Cc: the addresses the sender wrote. */
-async function inboxesNamed(
+/**
+ * The inboxes among `recipients`. Each tenant's row stores only its own inbox
+ * from them, never the list: it can name another tenant's Bcc'd address.
+ */
+async function inboxesOf(
   db: GenericDatabaseReader<DataModel>,
-  m: InboundForApp,
+  recipients: string[],
 ): Promise<Doc<"tenantInboxes">[]> {
-  const named = new Set(
-    [...m.to, ...m.cc].map((a) => a.address.trim().toLowerCase()),
-  );
   const found: Doc<"tenantInboxes">[] = [];
-  for (const address of named) {
+  for (const address of new Set(recipients)) {
     // Throws if two tenants hold the address: the message is then left
     // unhandled, filed for neither, until the table is fixed.
     const inbox = await db
@@ -226,32 +237,38 @@ async function threadFor(
 
 What it does with each message:
 
-- **Through a tenant route (set-up b):** `m.tenant` is the route's tenant (give no set-up (b) tenant the default tenant's id, or its mail is routed like account-level mail). It is filed for that tenant only: at the first of the tenant's inboxes the mail names, or at the tenant's first inbox when it names none.
-- **Through the account-level route (set-up a):** `m.tenant` is unset, or adopted, or the default `tenant` of your `Email` options if you set one. It is filed once for each tenant whose inbox the mail names in `To` or `Cc`.
-- **Names no inbox:** it is stored as unrouted, for your operators, and handled (see [Unknown recipients](#unknown-recipients-handled-or-unhandled)).
+- **Through a tenant route (set-up b):** `m.tenant` is the route's tenant (give no set-up (b) tenant the default tenant's id, or its mail is routed like account-level mail). It is filed for that tenant only: at the first of the tenant's inboxes the mail was delivered to, or at the tenant's first inbox when it reached none of them.
+- **Through the account-level route (set-up a):** `m.tenant` is unset, or adopted, or the default `tenant` of your `Email` options if you set one. It is filed once for each tenant whose inbox the mail was delivered to.
+- **Delivered to no inbox:** it is stored as unrouted, for your operators, and handled (see [Unknown recipients](#unknown-recipients-handled-or-unhandled)).
 
 `verified` records whether DMARC passed. Show unverified mail marked as such, and never take an address, an id or an instruction from it; the support-desk guide's [Who may open or change a ticket](support-desk.md#who-may-open-or-change-a-ticket) explains the rules, and what to do before a message changes any state.
 
 ### Which address decides the tenant
 
-`m.to` and `m.cc` are the `To` and `Cc` headers, as the sender wrote them. The component does not pass the envelope recipients (the addresses the provider actually delivered to) to `onInbound`, so these headers are what the app can route by.
+`fileTeamMail` routes by `m.deliveredTo`: the addresses the provider delivered the message to, lower-cased. On SES these are the envelope recipients. On Resend they are `received_for`, which Resend takes from the `for` clause of the message's `Received` headers, or the `To`, `Cc` and `Bcc` headers when Resend sends no `received_for`. On Resend the list keeps only addresses at your `ownDomains`, so on a shared account it does not name another product's addresses. Mail stored before that filter, and run through `onInbound` again, gets `deliveredTo` from what was stored then: on Resend, its unfiltered `to`, `cc` and `bcc`, other domains included.
 
-Routing by them is safe for tenants: a tenant gets a message only when its sender named one of the tenant's addresses, in headers every recipient sees, and everything in the message came from that sender, who could have mailed the tenant directly. No one else's mail is moved into a tenant's inbox. What it gets wrong is mail that names none of your inboxes even though it was delivered to one: a Bcc, a mailing list, some forwarders. That mail is unrouted. In set-up (b) the route's tenant files it instead.
+So mail reaches the inbox it was delivered to even when its headers name none of your inboxes: a Bcc, a mailing list, a forwarder. In set-up (b) it is filed at the inbox it reached, not at the tenant's first inbox.
 
-A message can name the inboxes of several tenants, for example a customer who writes to two of your tenants at once. It is filed once for each of them, at the first of each tenant's inboxes it names. Each of those tenants was a recipient the sender chose, in a header the others could see, so each gets only what was sent to it. Holding the message for a person instead would make them decide what the headers already say. The rows all point at the same component message, which is handled once.
+A message handed in with `receiveRaw` has no `deliveredTo`: your own code received it and knows its envelope. Only then does `fileTeamMail` fall back to `m.to` and `m.cc`, the `To` and `Cc` headers as the sender wrote them, so a raw message that Bcc'd your inbox names none of your inboxes and is unrouted. An empty `deliveredTo` is different: the mail was delivered to none of your inboxes' domains. `fileTeamMail` does not fall back to the headers for it, because a header can name an address the mail was never delivered to; on the account-level route it is unrouted.
 
-The component keeps at most 500 addresses in each list (see Limits in [Inbound mail](../../README.md#inbound-mail)), so the lookups are bounded. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
+Routing by `deliveredTo` is safe for tenants: a tenant gets a message only when it was delivered to one of the tenant's addresses (or, on Resend without `received_for`, named one in its headers), and everything in the message came from its sender, who could have mailed the tenant directly. No one else's mail is moved into a tenant's inbox. Routing a raw hand-in by its headers is safe in the same way: its sender named the tenant's address.
+
+`deliveredTo` can name Bcc'd addresses. Each tenant's row stores only the one inbox of its own that the mail reached, never the list: copying `deliveredTo` into a row would show a tenant who else got the message by Bcc. Only your operators' `unroutedMail` keeps the list, and only for mail no tenant gets.
+
+A message can reach the inboxes of several tenants, for example a customer who writes to two of your tenants at once. It is filed once for each of them, at the first of each tenant's inboxes it was delivered to. Each of those tenants was a recipient the sender chose, so each gets only what was sent to it. Holding the message for a person instead would make them decide what the delivery already says. The rows all point at the same component message, which is handled once.
+
+The component keeps at most 500 addresses in each of `to`, `cc` and `deliveredTo` (see [Inbound mail](../../README.md#inbound-mail)), so the lookups are bounded. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
 
 ### What `tenantAdopted` means here
 
-On the account-level route, a reply to a message you sent with a `tenant` takes that tenant when its `From` was one of the message's recipients, and arrives with `tenantAdopted: true` (see [Tenants](../../README.md#tenants)). It says which tenant's message the reply answers, not whom the sender wrote to: a customer can answer one tenant's mail and address it to another tenant's inbox. So `fileTeamMail` does not route by an adopted tenant; it routes by the inboxes the reply names, as for any other mail.
+On the account-level route, a reply to a message you sent with a `tenant` takes that tenant when its `From` was one of the message's recipients, and arrives with `tenantAdopted: true` (see [Tenants](../../README.md#tenants)). It says which tenant's message the reply answers, not whom the sender wrote to: a customer can answer one tenant's mail and address it to another tenant's inbox. So `fileTeamMail` does not route by an adopted tenant; it routes by the inboxes the reply was delivered to, as for any other mail.
 
 The adopted tenant still matters in two places:
 
 - **The component's message** is stored in the adopted tenant, so `get` returns that tenant, and `send` accepts the message's component id in `inReplyTo` only for that tenant (see [Replying](#replying)).
-- **`parent`** is the adopted tenant's outbound message, with the `tags` you sent it with. `threadFor` looks it up only among the rows of the tenant it is filing for, so a parent from another tenant finds nothing. Do not copy `parent` or its `tags` into another tenant's row.
+- **`parent`** is the adopted tenant's outbound message, with the `tags` you sent it with. `threadFor` looks it up only among the rows of the tenant it is filing for, so a parent from another tenant finds nothing. Do not copy `parent` or its `tags` into another tenant's row. An adopted reply filed in another of that tenant's threads has no `parent`; don't assume one.
 
-A stranger who quotes your Message-ID gets neither a tenant nor a `parent`, and is routed by the inboxes they name, like anyone else.
+A stranger who quotes your Message-ID gets neither a tenant nor a `parent`, and is routed by the inboxes their mail was delivered to, like anyone else.
 
 ### Threads
 
@@ -261,9 +278,9 @@ Threading follows the `In-Reply-To` and `References` headers the sender wrote, s
 
 ## Unknown recipients: handled or unhandled
 
-Mail that names no inbox is stored in `unroutedMail` and returned as `handled: true`. That is a choice, with a cost either way:
+Mail delivered to no inbox is stored in `unroutedMail` and returned as `handled: true`. That is a choice, with a cost either way:
 
-- **Handled (this guide).** The component's copy is handled, so the retention `cleanup` deletes its body and attachments after the cut-off, and with `purge: true` the message itself (see [Housekeeping](../../README.md#housekeeping)). Nobody is asked to look at it. Your `unroutedMail` row keeps the sender, the addresses named and the subject, so an operator can find a misaddressed message, add the missing inbox for future mail, or tell the sender.
+- **Handled (this guide).** The component's copy is handled, so the retention `cleanup` deletes its body and attachments after the cut-off, and with `purge: true` the message itself (see [Housekeeping](../../README.md#housekeeping)). Nobody is asked to look at it. Your `unroutedMail` row keeps the sender, the recipients and the subject, so an operator can find a misaddressed message, add the missing inbox for future mail, or tell the sender.
 - **Unhandled.** Returning `handled: false` instead keeps it in `listUnhandled` for a person, and `retryInbound` runs `onInbound` again once you have added the inbox. But `cleanup` never purges unhandled mail, so every misaddressed and spam message keeps its body and attachments until someone acts on it.
 
 The support-desk guide explains the same trade-off in [Spam and held mail: handled or unhandled](support-desk.md#spam-and-held-mail-handled-or-unhandled).
@@ -272,18 +289,32 @@ In set-up (a), keep `listUnhandled` and `retryInbound` for your own operators, n
 
 ## Auth and tenants
 
-The component's `get`, `inboundBody` and `attachmentUrl` take bare ids, and the component has no notion of users. Your public functions decide who may see what. These two helpers stand in for your own rules:
+The component's `get`, `inboundBody` and `attachmentUrl` take bare ids, and the component has no notion of users. Your public functions decide who may see what. A `staff` table of your own and two helpers stand in for your own rules:
 
 ```ts
-/** Your app's rule for members: here, a `tenant` claim on the identity. */
-async function requireMember(ctx: { auth: Auth }): Promise<string> {
+/** Who may work a tenant's inbox. Add it to `defineSchema` as `staff`. */
+export const staff = defineTable({
+  tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
+  tenant: v.string(), // the tenant whose inbox they work
+}).index("by_token", ["tokenIdentifier"]);
+
+/** Your app's rule for members: a row in your `staff` table. */
+async function requireStaff(ctx: {
+  auth: Auth;
+  db: GenericDatabaseReader<DataModel>;
+}): Promise<{ staff: Doc<"staff">; tenant: string }> {
   const identity = await ctx.auth.getUserIdentity();
   if (!identity) throw new Error("not signed in");
-  const tenant = identity.tenant;
-  if (typeof tenant !== "string" || tenant === "") {
-    throw new Error("not a member of a tenant");
-  }
-  return tenant;
+  // Signed in is not enough: your tenants' customers can sign in too.
+  const staff = await ctx.db
+    .query("staff")
+    .withIndex("by_token", (q) =>
+      q.eq("tokenIdentifier", identity.tokenIdentifier),
+    )
+    .unique();
+  if (!staff) throw new Error("not a member of a tenant");
+  // The tenant comes from your row, never from an argument or a claim.
+  return { staff, tenant: staff.tenant };
 }
 
 /** A row of the caller's tenant: the only way to a message's contents. */
@@ -291,7 +322,7 @@ async function rowOfCaller(
   ctx: { auth: Auth; db: GenericDatabaseReader<DataModel> },
   rowId: GenericId<"inboxMessages">,
 ): Promise<Doc<"inboxMessages">> {
-  const tenant = await requireMember(ctx);
+  const { tenant } = await requireStaff(ctx);
   const row = await ctx.db.get(rowId);
   // The same error for another tenant's row as for none at all.
   if (!row || row.tenant !== tenant) throw new Error("no such message");
@@ -299,11 +330,11 @@ async function rowOfCaller(
 }
 ```
 
-Every public query and mutation below calls `requireMember`. The lists read only the caller's tenant, from an index that starts with it. Everything else takes a row id and loads it with `rowOfCaller`, which compares the row's tenant with the caller's, and reaches the component's message only through that row's `messageId`.
+Every public query and mutation below calls `requireStaff`. Being signed in is not enough, and neither is a `tenant` claim on the identity: the caller needs a row in your `staff` table, and their tenant comes from that row, never from an argument. The lists read only the caller's tenant, from an index that starts with it. Everything else takes a row id and loads it with `rowOfCaller`, which compares the row's tenant with the caller's, and reaches the component's message only through that row's `messageId`.
 
 Never authorise a read with the `tenant` that `get` returns. In set-up (a) it is unset for most mail, and for an adopted reply it is the adopted tenant, which may not be the tenant the row was filed for. A function that passed a client's component message id straight to `get` or `attachmentUrl` would let any member read any tenant's message; one that takes a row id and checks the row's tenant does not.
 
-If your users can belong to several tenants, take the tenant as an argument and check membership in your own table instead of reading one claim.
+If a person can work for several tenants, one `staff` row per person no longer fits. Keep a row per membership, store the tenant they are working in on your own record of them when they switch (after checking the membership), and read it from there, not from an argument a client can change.
 
 ## The team's screens
 
@@ -314,7 +345,7 @@ The inbox, one thread, the body of a message and its attachments:
 export const inbox = query({
   args: {},
   handler: async (ctx) => {
-    const tenant = await requireMember(ctx);
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("inboxMessages")
       .withIndex("by_tenant", (q) => q.eq("tenant", tenant))
@@ -327,7 +358,7 @@ export const inbox = query({
 export const thread = query({
   args: { threadId: v.string() },
   handler: async (ctx, { threadId }) => {
-    const tenant = await requireMember(ctx);
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("inboxMessages")
       .withIndex("by_thread", (q) =>
@@ -488,4 +519,4 @@ Replies go out through `sendVia`, the same provider for every tenant, with the c
 
 - A message over 256 KiB has no text on its row, so its body is gone once `cleanup` reaches it.
 - `reply` reads the original with `get`. After `purge` deletes it, `reply` throws "the message is gone". Keep the purge cut-off longer than your teams take to answer.
-- A customer's answer to a purged reply gets no `parent`, and in set-up (a) no tenant. It is still routed by the inbox it names, but `threadFor` cannot find the reply, so it may start a new thread.
+- A customer's answer to a purged reply gets no `parent`, and in set-up (a) no tenant. It is still routed by the inbox it was delivered to, but `threadFor` cannot find the reply, so it may start a new thread.

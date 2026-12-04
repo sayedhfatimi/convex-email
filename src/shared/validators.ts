@@ -180,6 +180,7 @@ export const vInboundForApp = v.object({
   from: vAddr,
   to: v.array(vAddr),
   cc: v.array(vAddr),
+  deliveredTo: v.optional(v.array(v.string())),
   subject: v.string(),
   text: v.optional(v.string()),
   textFromHtml: v.optional(v.literal(true)),
@@ -201,6 +202,7 @@ export const vInboundForApp = v.object({
   parent: v.optional(
     v.object({
       messageId: v.string(),
+      threadId: v.string(),
       tags: v.record(v.string(), v.string()),
       senderWasRecipient: v.boolean(),
     }),

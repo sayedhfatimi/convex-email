@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
+import { deleteAttachmentRow } from "./attachments.js";
 
 /** Messages (and, separately, loose attachments) handled per call. */
 const BATCH = 200;
@@ -248,6 +249,16 @@ async function purgeMessage(
   await ctx.db.patch(message._id, {
     htmlStorageId: undefined,
     textStorageId: undefined,
+    // A row never keeps the id of a deleted file.
+    ...(message.forward
+      ? {
+          forward: {
+            ...message.forward,
+            noteTextStorageId: undefined,
+            noteHtmlStorageId: undefined,
+          },
+        }
+      : {}),
     bodiesPurgedAt: now,
   });
   budget.messages -= 1;
@@ -300,8 +311,15 @@ async function deleteFiles(
   if (attachments.length > budget.attachments) return null;
   budget.attachments -= attachments.length;
   let removed = await deleteAttachments(ctx, attachments);
-  for (const id of [message.htmlStorageId, message.textStorageId]) {
+  for (const id of [
+    message.htmlStorageId,
+    message.textStorageId,
+    message.forward?.noteTextStorageId,
+    message.forward?.noteHtmlStorageId,
+  ]) {
     if (id === undefined) continue;
+    // A file already gone must not wedge cleanup.
+    if ((await ctx.db.system.get(id)) === null) continue;
     await ctx.storage.delete(id);
     removed += 1;
   }
@@ -312,9 +330,9 @@ async function deleteAttachments(
   ctx: MutationCtx,
   rows: Doc<"attachments">[],
 ): Promise<number> {
+  let removed = 0;
   for (const row of rows) {
-    await ctx.storage.delete(row.storageId);
-    await ctx.db.delete(row._id);
+    if (await deleteAttachmentRow(ctx, row)) removed += 1;
   }
-  return rows.length;
+  return removed;
 }

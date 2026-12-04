@@ -7,17 +7,20 @@ import {
   type Auth,
   cronJobs,
   type DataModelFromSchemaDefinition,
+  type DocumentByName,
   defineTable,
+  type GenericDatabaseReader,
   internalMutationGeneric,
+  internalQueryGeneric,
   type MutationBuilder,
   mutationGeneric,
   paginationOptsValidator,
   type QueryBuilder,
   queryGeneric,
   type SchemaDefinition,
-  type UserIdentity,
+  type TableNamesInDataModel,
 } from "convex/server";
-import { v } from "convex/values";
+import { type GenericId, v } from "convex/values";
 import {
   type CredentialPurpose,
   Email,
@@ -26,34 +29,42 @@ import {
   type SesCredentials,
   type UnsubscribeCredentials,
   vCredentialPurpose,
+  vEventForApp,
   vInboundForApp,
   vProviderName,
   vUnsubscribeForApp,
 } from "../../src/client/index.js";
 import { components, internal } from "./_generated/api";
-import {
-  action,
-  httpAction,
-  internalAction,
-  internalQuery,
-} from "./_generated/server";
+import { action, httpAction, internalAction } from "./_generated/server";
 import { mail } from "./email";
 
 // Not in the README. This app's schema (the live-test app's) does not have the
-// `mailbox` or `notificationPreferences` tables, so the builders here are typed
-// with them locally, as an app's own `./_generated/server` types them once the
-// tables are in its schema.
+// `mailbox`, `notificationPreferences` or `staff` tables, so the builders, `Doc`,
+// `Id` and `DatabaseReader` are typed with them locally, as an app's own
+// `./_generated/server` and `./_generated/dataModel` type them once the tables
+// are in its schema.
 type DataModel = DataModelFromSchemaDefinition<
   SchemaDefinition<
     {
       mailbox: typeof mailbox;
       notificationPreferences: typeof notificationPreferences;
+      staff: typeof staff;
     },
     true
   >
 >;
+type Doc<T extends TableNamesInDataModel<DataModel>> = DocumentByName<
+  DataModel,
+  T
+>;
+type Id<T extends TableNamesInDataModel<DataModel>> = GenericId<T>;
+type DatabaseReader = GenericDatabaseReader<DataModel>;
 const query = queryGeneric as QueryBuilder<DataModel, "public">;
 const mutation = mutationGeneric as MutationBuilder<DataModel, "public">;
+const internalQuery = internalQueryGeneric as QueryBuilder<
+  DataModel,
+  "internal"
+>;
 const internalMutation = internalMutationGeneric as MutationBuilder<
   DataModel,
   "internal"
@@ -98,23 +109,63 @@ export const fileInbound = internalMutation({
   },
 });
 
-/** Your app's rule for who may read and answer mail: here, anyone signed in. */
-async function requireAgent(ctx: { auth: Auth }): Promise<UserIdentity> {
-  const agent = await ctx.auth.getUserIdentity();
-  if (!agent) throw new Error("not signed in");
-  return agent;
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `staff`. */
+export const staff = defineTable({
+  tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
+  tenant: v.optional(v.string()), // the tenant they work for, if you have tenants
+  email: v.string(), // the member's own address, verified by your app
+}).index("by_token", ["tokenIdentifier"]);
+
+type Caller = { staff: Doc<"staff">; tenant: string | undefined };
+
+/** Your app's rule for who may read, answer and send mail: a `staff` row. */
+async function requireStaff(ctx: {
+  auth: Auth;
+  db: DatabaseReader;
+}): Promise<Caller> {
+  const identity = await ctx.auth.getUserIdentity();
+  if (!identity) throw new Error("not signed in");
+  // Signed in is not enough: your customers can sign in too.
+  const staff = await ctx.db
+    .query("staff")
+    .withIndex("by_token", (q) =>
+      q.eq("tokenIdentifier", identity.tokenIdentifier),
+    )
+    .unique();
+  if (!staff) throw new Error("not a staff member");
+  // The tenant comes from your row, never from an argument.
+  return { staff, tenant: staff.tenant };
 }
 
-/** Your app's rule for tenants: here, a `tenant` claim on the identity. */
-function requireTenant(agent: UserIdentity, tenant: string | undefined): void {
-  if (agent.tenant !== tenant) throw new Error("not your tenant");
+/** A mailbox row of the caller's tenant: the only way to a message. */
+async function rowOfCaller(
+  ctx: { auth: Auth; db: DatabaseReader },
+  rowId: Id<"mailbox">,
+): Promise<Doc<"mailbox">> {
+  const { tenant } = await requireStaff(ctx);
+  const row = await ctx.db.get(rowId);
+  // The same error for another tenant's row as for none at all.
+  if (!row || row.tenant !== tenant) throw new Error("no such message");
+  return row;
 }
 
-/** One conversation, oldest first. */
+/** Actions have no `ctx.db`, so they run the same checks as internal queries. */
+export const staffOfCaller = internalQuery({
+  args: {},
+  handler: async (ctx): Promise<Caller> => await requireStaff(ctx),
+});
+
+export const rowForAction = internalQuery({
+  args: { rowId: v.id("mailbox") },
+  handler: async (ctx, { rowId }): Promise<Doc<"mailbox">> =>
+    await rowOfCaller(ctx, rowId),
+});
+
+/** One conversation of the caller's tenant, oldest first. */
 export const thread = query({
-  args: { tenant: v.optional(v.string()), threadId: v.string() },
-  handler: async (ctx, { tenant, threadId }) => {
-    requireTenant(await requireAgent(ctx), tenant);
+  args: { threadId: v.string() },
+  handler: async (ctx, { threadId }) => {
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("mailbox")
       .withIndex("by_thread", (q) =>
@@ -126,28 +177,25 @@ export const thread = query({
 
 /** The full body: text and cleaned HTML, read from storage. */
 export const messageBody = action({
-  args: { messageId: v.string() },
+  args: { rowId: v.id("mailbox") },
   handler: async (
     ctx,
-    { messageId },
+    { rowId },
   ): Promise<{ text?: string; html?: string }> => {
-    const agent = await requireAgent(ctx);
-    const message = await mail.get(ctx, messageId);
-    if (!message) throw new Error("no such message");
-    requireTenant(agent, message.tenant);
-    return await mail.inboundBody(ctx, messageId);
+    const row: Doc<"mailbox"> = await ctx.runQuery(
+      internal.readmeExamples.rowForAction,
+      { rowId },
+    );
+    return await mail.inboundBody(ctx, row.messageId);
   },
 });
 
 /** A download URL for one attachment, which serves it while it is stored. */
 export const attachmentLink = query({
-  args: { messageId: v.string(), attachmentId: v.string() },
-  handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
-    const agent = await requireAgent(ctx);
-    const message = await mail.get(ctx, messageId);
-    if (!message) throw new Error("no such message");
-    requireTenant(agent, message.tenant);
-    if (!message.attachments.some((a) => a.id === attachmentId)) {
+  args: { rowId: v.id("mailbox"), attachmentId: v.string() },
+  handler: async (ctx, { rowId, attachmentId }): Promise<string | null> => {
+    const row = await rowOfCaller(ctx, rowId);
+    if (!row.attachments.some((a) => a.id === attachmentId)) {
       throw new Error("not an attachment of this message");
     }
     return await mail.attachmentUrl(ctx, attachmentId);
@@ -156,27 +204,32 @@ export const attachmentLink = query({
 
 /** Answer a message in its thread. */
 export const replyInThread = mutation({
-  args: { messageId: v.string(), text: v.string() },
-  handler: async (ctx, { messageId, text }): Promise<string> => {
-    const agent = await requireAgent(ctx);
-    const original = await mail.get(ctx, messageId);
+  args: { rowId: v.id("mailbox"), text: v.string() },
+  handler: async (ctx, { rowId, text }): Promise<string> => {
+    const row = await rowOfCaller(ctx, rowId);
+    if (row.direction !== "inbound") throw new Error("not a received message");
+    const original = await mail.get(ctx, row.messageId);
     if (!original) throw new Error("no such message");
-    requireTenant(agent, original.tenant);
     const subject = /^re:/i.test(original.subject)
       ? original.subject
       : `Re: ${original.subject}`;
     const id = await mail.send(ctx, {
       from: "Support <support@example.com>",
-      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      // From the stored message, never from an argument. Its Reply-To only
+      // when DMARC vouched for the sender: otherwise anyone could set it.
+      to:
+        original.verdicts?.dmarc === "pass"
+          ? [...new Set([...original.replyTo, original.from])]
+          : original.from,
       subject,
       text,
       // Sets In-Reply-To and References, and joins the original's thread.
-      inReplyTo: messageId,
-      tenant: original.tenant,
+      inReplyTo: row.messageId,
+      tenant: row.tenant,
     });
     await ctx.db.insert("mailbox", {
-      tenant: original.tenant,
-      threadId: original.threadId,
+      tenant: row.tenant,
+      threadId: row.threadId,
       messageId: id,
       direction: "outbound",
       from: "support@example.com",
@@ -259,40 +312,38 @@ export const mailOnSes = new Email(components.email, {
 
 /** A reply to a stored message, with a tag the app can read back. */
 export const sendTicketReply = mutation({
-  args: {
-    to: v.string(),
-    ticketId: v.string(),
-    replyId: v.string(),
-    inReplyTo: v.string(),
-  },
-  handler: async (
-    ctx,
-    { to, ticketId, replyId, inReplyTo },
-  ): Promise<string> => {
-    await requireAgent(ctx);
+  args: { rowId: v.id("mailbox"), replyId: v.string() },
+  handler: async (ctx, { rowId, replyId }): Promise<string> => {
+    const row = await rowOfCaller(ctx, rowId);
+    if (row.direction !== "inbound") throw new Error("not a received message");
     return await mail.send(ctx, {
       from: "Support <support@example.com>",
-      to,
+      to: row.from, // the stored message's sender, never an argument
       subject: "Re: your request",
       text: "Thanks, we are on it.",
-      inReplyTo,
-      tags: { ticket: ticketId },
+      inReplyTo: row.messageId,
+      tenant: row.tenant,
+      tags: { ticket: row._id },
       // One key per reply: a key per ticket would swallow every later reply.
       idempotencyKey: `ticket-reply-${replyId}`,
     });
   },
 });
 
-/** `send` works from an action too. */
+/** `send` works from an action too: here, to the caller's own address. */
 export const sendFromAction = action({
-  args: { to: v.string() },
-  handler: async (ctx, { to }): Promise<string> => {
-    await requireAgent(ctx);
+  args: {},
+  handler: async (ctx): Promise<string> => {
+    const { staff: me, tenant }: Caller = await ctx.runQuery(
+      internal.readmeExamples.staffOfCaller,
+      {},
+    );
     return await mail.send(ctx, {
       from: "Example <hello@example.com>",
-      to,
+      to: me.email,
       subject: "Sent from an action",
       text: "Hello.",
+      tenant,
     });
   },
 });
@@ -308,27 +359,30 @@ export const retryFailedSend = internalMutation({
   },
 });
 
-/** A newsletter: its own lane, with an unsubscribe link for the category. */
-export const sendNewsletter = mutation({
+/**
+ * A newsletter: its own lane, with an unsubscribe link for the category.
+ * Internal: your own code calls it for each subscriber it has chosen.
+ */
+export const sendNewsletter = internalMutation({
   args: { to: v.string() },
-  handler: async (ctx, { to }): Promise<string> => {
-    await requireAgent(ctx);
-    return await mail.send(ctx, {
+  handler: async (ctx, { to }): Promise<string> =>
+    await mail.send(ctx, {
       from: "News <news@example.com>",
       to,
       subject: "This month",
       html: "<p>News.</p>",
       stream: "bulk",
       category: "newsletter",
-    });
-  },
+    }),
 });
 
-/** Store a file, then attach it. An attachment links to one message only. */
-export const sendWithAttachment = mutation({
+/**
+ * Store a file, then attach it. An attachment links to one message only.
+ * Internal: your billing code calls it, and knows whose invoice it is.
+ */
+export const sendWithAttachment = internalMutation({
   args: { to: v.string(), bytes: v.bytes() },
   handler: async (ctx, { to, bytes }): Promise<string> => {
-    await requireAgent(ctx);
     const invoice = await mail.storeAttachment(ctx, {
       bytes,
       filename: "invoice.pdf",
@@ -348,7 +402,7 @@ export const sendWithAttachment = mutation({
 export const startUpload = mutation({
   args: {},
   handler: async (ctx): Promise<string> => {
-    await requireAgent(ctx);
+    await requireStaff(ctx);
     return await mail.attachmentUploadUrl(ctx);
   },
 });
@@ -360,22 +414,21 @@ export const finishUpload = mutation({
     contentType: v.string(),
   },
   handler: async (ctx, args): Promise<string> => {
-    await requireAgent(ctx);
-    return await mail.registerUpload(ctx, args);
+    const { tenant } = await requireStaff(ctx);
+    // Under the caller's tenant, so only that tenant's mail can attach it.
+    return await mail.registerUpload(ctx, { ...args, tenant });
   },
 });
 
 // --- Reading: the app authorises, the component serves by bare id ---------
 
-/** The id of a message this app has recorded as belonging to a user. */
+/** A message's status, reached through the caller's own row for it. */
 export const myMessageStatus = query({
-  args: { id: v.string() },
-  handler: async (ctx, { id }): Promise<string | null> => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) throw new Error("not signed in");
-    // Check here that `id` belongs to this user (your own table) before
-    // asking the component about it.
-    return await mail.status(ctx, id);
+  args: { rowId: v.id("mailbox") },
+  handler: async (ctx, { rowId }): Promise<string | null> => {
+    // Never a bare message id from the client: your row names the message.
+    const row = await rowOfCaller(ctx, rowId);
+    return await mail.status(ctx, row.messageId);
   },
 });
 
@@ -410,17 +463,6 @@ export const readBody = internalAction({
     await mail.inboundBody(ctx, id),
 });
 
-/** Hand in a raw RFC 822 message the app already holds. */
-export const receiveFromRouter = internalAction({
-  args: { mime: v.bytes() },
-  handler: async (ctx, { mime }): Promise<string> =>
-    // Call this from your own authenticated route or function, the one that
-    // actually receives the raw message. `verdicts` is omitted on purpose: the
-    // component then reads a trusted Authentication-Results header, or records
-    // no verdict. Pass `verdicts` only if your own router computed them.
-    await mail.receiveRaw(ctx, { mime, source: "console-router" }),
-});
-
 /**
  * A support screen: unhandled and failed inbound mail, and a retry. Internal:
  * call them from your own functions, after checking who is asking.
@@ -433,6 +475,37 @@ export const unhandled = internalQuery({
 export const retry = internalAction({
   args: { id: v.string() },
   handler: async (ctx, { id }) => await mail.retryInbound(ctx, id),
+});
+
+/** Hand in a raw RFC 822 message the app already holds. */
+export const receiveFromRouter = internalAction({
+  args: { mime: v.bytes() },
+  handler: async (ctx, { mime }): Promise<string> =>
+    // Call this from your own authenticated route or function, the one that
+    // actually receives the raw message. `verdicts` is omitted on purpose: the
+    // component then reads a trusted Authentication-Results header, or records
+    // no verdict. Pass `verdicts` only if your own router computed them.
+    await mail.receiveRaw(ctx, { mime, source: "console-router" }),
+});
+
+// --- Forward a message ----------------------------------------------------------
+
+/** The signed-in staff member forwards a received message to themselves. */
+export const forwardToMe = mutation({
+  args: { rowId: v.id("mailbox") },
+  handler: async (ctx, { rowId }): Promise<string> => {
+    // Who gets it comes from your own table, never from an argument.
+    const { staff: me } = await requireStaff(ctx);
+    const row = await rowOfCaller(ctx, rowId);
+    if (row.direction !== "inbound") throw new Error("not a received message");
+    return await mail.forward(ctx, {
+      inbound: row.messageId,
+      from: "Support <support@example.com>",
+      to: me.email,
+      note: { text: "Forwarded from the support inbox." },
+      tenant: row.tenant,
+    });
+  },
 });
 
 // --- Suppressions and unsubscribes -----------------------------------------
@@ -498,9 +571,11 @@ export const onUnsubscribe = internalMutation({
 export const setNewsletter = mutation({
   args: { on: v.boolean() },
   handler: async (ctx, { on }): Promise<void> => {
-    // The address comes from the caller's identity, never from an argument.
+    // The address comes from the caller's identity, never from an argument,
+    // and only once your auth provider has verified it.
     const user = await ctx.auth.getUserIdentity();
     if (!user?.email) throw new Error("not signed in");
+    if (user.emailVerified !== true) throw new Error("email not verified");
     const address = user.email.trim().toLowerCase();
     const row = await ctx.db
       .query("notificationPreferences")
@@ -519,6 +594,13 @@ export const setNewsletter = mutation({
       unsubscribed: !on,
     });
   },
+});
+
+// --- Delivery events ---------------------------------------------------------
+
+export const onEvent = internalMutation({
+  args: vEventForApp, // { messageId, type, bounceType?, at, tags }
+  handler: async (): Promise<null> => null,
 });
 
 // --- Filtering webhooks in your own route -------------------------------------
@@ -545,7 +627,8 @@ export const filteredResendWebhook = httpAction(async (ctx, request) => {
     return myDomains.some((d) => addr.endsWith(`@${d}`));
   };
   // Sent, delivered, bounced and complained events name you in `from`; inbound
-  // mail names you in `to`, `cc` or `bcc` (the adapter accepts all three).
+  // mail names you in `to`, `cc`, `bcc` or `received_for` (the adapter
+  // accepts all four).
   const fields = [
     data?.from,
     data?.to,
