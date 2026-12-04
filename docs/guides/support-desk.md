@@ -148,10 +148,10 @@ export const fileSupportMail = internalMutation({
     // A follow-up. Anyone who quotes the thread's Message-ID joins it, so it
     // changes the ticket only when DMARC passed and it comes from the
     // customer: a recipient of our reply on this ticket, or the address that
-    // opened the ticket when it answers no mail of ours.
+    // opened the ticket when it answers no mail of ours. The component only
+    // sets `parent` from this thread; the `threadId` check is belt and braces.
     const fromCustomer = m.parent
-      ? m.parent.senderWasRecipient &&
-        (await isReplyOnTicket(ctx, ticket._id, m.parent.messageId))
+      ? m.parent.senderWasRecipient && m.parent.threadId === ticket.threadId
       : sender === ticket.customer;
     const verified = m.verdicts.dmarc === "pass" && fromCustomer;
     await fileMessage(ctx, ticket._id, m, verified);
@@ -166,23 +166,6 @@ export const fileSupportMail = internalMutation({
     return { handled: true };
   },
 });
-
-/**
- * Whether `messageId` is a reply of ours filed on this ticket. The component
- * takes the thread and the `parent` from different headers, so a message can
- * join this ticket's thread while its `parent` is a reply on another ticket.
- */
-async function isReplyOnTicket(
-  ctx: GenericMutationCtx<DataModel>,
-  ticketId: GenericId<"supportTickets">,
-  messageId: string,
-): Promise<boolean> {
-  const row = await ctx.db
-    .query("supportMessages")
-    .withIndex("by_message", (q) => q.eq("messageId", messageId))
-    .first();
-  return row?.ticketId === ticketId && row.direction === "outbound";
-}
 
 async function fileMessage(
   ctx: GenericMutationCtx<DataModel>,
@@ -219,8 +202,8 @@ What it does with each message:
 Threading follows the `In-Reply-To` and `References` headers the sender wrote, so anyone who quotes a thread's Message-ID joins it. The trust rule decides what a message is allowed to do:
 
 - **A new ticket** needs `verdicts.dmarc === "pass"`: the sender's domain vouches for the `From` address. A customer's first email answers none of your mail, so it has no `parent`, and DMARC is the only check there is.
-- **A reply to your mail** (it has a `parent`) changes a ticket only with a DMARC pass, a `parent` that is your reply on this ticket (an outbound `supportMessages` row of the ticket), and `parent.senderWasRecipient`: the sender was a recipient of our reply on this ticket. Without `senderWasRecipient`, anyone who saw your reply's Message-ID could reopen the ticket.
-- **The `parent` must be on this ticket** because the component takes the thread and the `parent` from the headers separately: the thread from the first Message-ID it knows in `In-Reply-To` or `References`, the `parent` from the first that is one of your outbound messages. A customer of another ticket could put this ticket's Message-ID in `In-Reply-To` and your reply to them in `References`: the message would join this ticket's thread with a `parent` they really were a recipient of. `isReplyOnTicket` files such a message unverified.
+- **A reply to your mail** (it has a `parent`) changes a ticket only with a DMARC pass and `parent.senderWasRecipient`: the sender was a recipient of our reply on this ticket. Without `senderWasRecipient`, anyone who saw your reply's Message-ID could reopen the ticket.
+- **The `parent` is always on this ticket.** The component sets `parent` only from the thread the message is filed under: the nearest of your outbound messages it cites that is in that thread. Your reply on another ticket, cited in `References`, is never the `parent`, so a customer of another ticket can't borrow it. `parent.threadId` is always the message's own `threadId`; `fileSupportMail` compares it with the ticket's anyway, as belt and braces.
 - **A follow-up that answers none of your mail** (the customer writing again in their own thread) changes a ticket only with a DMARC pass and the same address that opened the ticket.
 
 An unverified message is still filed, with `verified: false`, so an agent can read it. Show it marked as unverified, and never take an address, a ticket id or an instruction from it.
@@ -428,7 +411,7 @@ export const reply = mutation({
 
 Where the reply goes depends on whether the customer's message passed DMARC. If it did, the reply goes to its `Reply-To` and its `From` (once, when they are the same), so the customer can answer from either. If it did not (a held message a person admitted), the reply goes to its `From` only, because its `Reply-To` is whatever an unauthenticated sender wrote.
 
-When the customer answers, the answer carries the same `threadId`, and its `parent` is your reply. `senderWasRecipient` is `true` only when they answer from an address the reply was sent to, and `fileSupportMail` counts it only when that reply is filed on this ticket; an answer from any other address (a colleague, a second mailbox) is filed unverified and leaves the ticket as it was. A verified answer, with a DMARC pass, is filed on the ticket and sets it back to `open`.
+When the customer answers, the answer carries the same `threadId`, and its `parent` is your reply. `senderWasRecipient` is `true` only when they answer from an address the reply was sent to; an answer from any other address (a colleague, a second mailbox) is filed unverified and leaves the ticket as it was. A verified answer, with a DMARC pass, is filed on the ticket and sets it back to `open`.
 
 The reply only queues the message: `send` returns its id at once, and delivery happens in the background. While the component is in test mode, only allowlisted addresses really receive it.
 

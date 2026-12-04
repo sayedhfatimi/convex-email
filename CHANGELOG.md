@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+`vInboundForApp` gains `deliveredTo` and `parent.threadId`, so an `onInbound` declared with `args: vInboundForApp` keeps type-checking; one declared with a hand-written validator must add them.
+
+### Added
+
+- `deliveredTo` on `onInbound` messages (`InboundForApp`): the addresses the provider delivered the message to, lower-cased and de-duplicated. SES: the envelope recipients. Resend: `received_for`, or `to`, `cc` and `bcc` when Resend sends none, keeping only addresses at your `ownDomains` (so it can be empty). Absent for `receiveRaw`. It can name Bcc'd addresses: show a tenant only its own. Filled from the stored notification, so mail received before the upgrade and run through `onInbound` again (`retryInbound`) gets it too. The team-inbox guide now routes by it, so Bcc'd and mailing-list mail reaches its inbox.
+- `parent.threadId` on `onInbound` messages, always the message's own `threadId`.
+
+### Fixed
+
+- `parent` is always a message of the thread the reply is filed under. A cited outbound message from another thread no longer becomes `parent`, so `parent` can now be absent where 0.1.4 set one. The support-desk guide drops its own check (`isReplyOnTicket`) for this.
+- Resend inbound mail that names an `ownDomains` address only in `received_for` (Bcc, forwarding) is no longer ignored. The adapter now accepts mail when `to`, `cc`, `bcc` or `received_for` names one of your domains.
+
 ## 0.1.4 — 2026-12-03
 
 ### Added

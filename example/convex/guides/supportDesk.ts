@@ -160,10 +160,10 @@ export const fileSupportMail = internalMutation({
     // A follow-up. Anyone who quotes the thread's Message-ID joins it, so it
     // changes the ticket only when DMARC passed and it comes from the
     // customer: a recipient of our reply on this ticket, or the address that
-    // opened the ticket when it answers no mail of ours.
+    // opened the ticket when it answers no mail of ours. The component only
+    // sets `parent` from this thread; the `threadId` check is belt and braces.
     const fromCustomer = m.parent
-      ? m.parent.senderWasRecipient &&
-        (await isReplyOnTicket(ctx, ticket._id, m.parent.messageId))
+      ? m.parent.senderWasRecipient && m.parent.threadId === ticket.threadId
       : sender === ticket.customer;
     const verified = m.verdicts.dmarc === "pass" && fromCustomer;
     await fileMessage(ctx, ticket._id, m, verified);
@@ -178,23 +178,6 @@ export const fileSupportMail = internalMutation({
     return { handled: true };
   },
 });
-
-/**
- * Whether `messageId` is a reply of ours filed on this ticket. The component
- * takes the thread and the `parent` from different headers, so a message can
- * join this ticket's thread while its `parent` is a reply on another ticket.
- */
-async function isReplyOnTicket(
-  ctx: GenericMutationCtx<DataModel>,
-  ticketId: GenericId<"supportTickets">,
-  messageId: string,
-): Promise<boolean> {
-  const row = await ctx.db
-    .query("supportMessages")
-    .withIndex("by_message", (q) => q.eq("messageId", messageId))
-    .first();
-  return row?.ticketId === ticketId && row.direction === "outbound";
-}
 
 async function fileMessage(
   ctx: GenericMutationCtx<DataModel>,

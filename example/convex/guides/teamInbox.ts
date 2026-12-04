@@ -84,11 +84,12 @@ export const inboxMessages = defineTable({
   .index("by_thread", ["tenant", "threadId", "at"])
   .index("by_message", ["tenant", "messageId"]);
 
-/** Mail that names none of your inboxes: for your operators, not tenants. */
+/** Mail delivered to none of your inboxes: for your operators, not tenants. */
 export const unroutedMail = defineTable({
   messageId: v.string(),
   from: v.string(),
-  named: v.array(v.string()), // To and Cc, as the sender wrote them
+  // The delivery recipients, or To and Cc for a raw hand-in.
+  recipients: v.array(v.string()),
   subject: v.string(),
   at: v.number(),
 });
@@ -126,9 +127,16 @@ export const fileTeamMail = internalMutation({
         ? undefined
         : m.tenant;
 
-    // One row per tenant, from the first of its inboxes the mail names.
+    // The addresses the provider delivered the mail to. A raw hand-in has
+    // none, so it falls back to the To and Cc headers. An empty list means
+    // it was delivered to none of your domains: unrouted, not a fallback.
+    const recipients =
+      m.deliveredTo ??
+      [...m.to, ...m.cc].map((a) => a.address.trim().toLowerCase());
+
+    // One row per tenant, from the first of its inboxes the mail reached.
     const inboxFor = new Map<string, string>();
-    for (const inbox of await inboxesNamed(ctx.db, m)) {
+    for (const inbox of await inboxesOf(ctx.db, recipients)) {
       if (routeTenant !== undefined && inbox.tenant !== routeTenant) continue;
       if (!inboxFor.has(inbox.tenant)) {
         inboxFor.set(inbox.tenant, inbox.address);
@@ -136,7 +144,8 @@ export const fileTeamMail = internalMutation({
     }
     if (routeTenant !== undefined && inboxFor.size === 0) {
       // Mail that came through a tenant's own account is that tenant's,
-      // even when it names none of its inboxes (Bcc, a mailing list).
+      // even when it reached none of its inboxes (an address not in
+      // `tenantInboxes`, or a raw hand-in whose headers name none).
       const first = await ctx.db
         .query("tenantInboxes")
         .withIndex("by_tenant", (q) => q.eq("tenant", routeTenant))
@@ -149,11 +158,11 @@ export const fileTeamMail = internalMutation({
       await ctx.db.insert("unroutedMail", {
         messageId: m.messageId,
         from: m.from.address,
-        named: [...m.to, ...m.cc].map((a) => a.address),
+        recipients,
         subject: m.subject,
         at: Date.now(),
       });
-      return { handled: true, note: "names no inbox" };
+      return { handled: true, note: "delivered to no inbox" };
     }
 
     for (const [tenant, inbox] of inboxFor) {
@@ -180,16 +189,16 @@ export const fileTeamMail = internalMutation({
   },
 });
 
-/** The inboxes the mail names in To or Cc: the addresses the sender wrote. */
-async function inboxesNamed(
+/**
+ * The inboxes among `recipients`. Each tenant's row stores only its own inbox
+ * from them, never the list: it can name another tenant's Bcc'd address.
+ */
+async function inboxesOf(
   db: GenericDatabaseReader<DataModel>,
-  m: InboundForApp,
+  recipients: string[],
 ): Promise<Doc<"tenantInboxes">[]> {
-  const named = new Set(
-    [...m.to, ...m.cc].map((a) => a.address.trim().toLowerCase()),
-  );
   const found: Doc<"tenantInboxes">[] = [];
-  for (const address of named) {
+  for (const address of new Set(recipients)) {
     // Throws if two tenants hold the address: the message is then left
     // unhandled, filed for neither, until the table is fixed.
     const inbox = await db
