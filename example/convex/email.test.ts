@@ -9,7 +9,7 @@ import {
 } from "../../src/adapters/registry.js";
 import { signUnsubToken } from "../../src/shared/unsubToken.js";
 import { register } from "../../src/test.js";
-import { api, internal } from "./_generated/api.js";
+import { internal } from "./_generated/api.js";
 
 const modules = import.meta.glob(["./**/*.*s", "!./**/*.test.ts"]);
 
@@ -64,21 +64,21 @@ describe("example app", () => {
   test("a mutation sends through the fake adapter and status reaches sent", async () => {
     // The app is in test mode with one allowlisted recipient, so it reaches the provider.
     const { t, fake } = setup();
-    const id = await t.mutation(api.email.sendHello, {
+    const id = await t.mutation(internal.email.sendHello, {
       to: "tester@example.org",
     });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
-    expect(await t.query(api.email.status, { id })).toBe("sent");
+    expect(await t.query(internal.email.status, { id })).toBe("sent");
     expect(fake.sent).toHaveLength(1);
   });
 
   test("a recipient outside the allowlist is held in test mode", async () => {
     const { t, fake } = setup();
-    const id = await t.mutation(api.email.sendHello, {
+    const id = await t.mutation(internal.email.sendHello, {
       to: "real@customer.io",
     });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
-    expect(await t.query(api.email.status, { id })).toBe("test");
+    expect(await t.query(internal.email.status, { id })).toBe("test");
     expect(fake.sent).toHaveLength(0);
   });
 
@@ -222,7 +222,7 @@ describe("example app", () => {
 
   test("cleanup removes bodies and attachment files but keeps the row and events", async () => {
     const { t, component, all } = setup();
-    const id = await t.mutation(api.email.sendHello, {
+    const id = await t.mutation(internal.email.sendHello, {
       to: "tester@example.org",
     });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
@@ -262,7 +262,7 @@ describe("example app", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]?._id).toBe(id);
     expect(rows[0]?.htmlStorageId).toBeUndefined();
-    expect(await t.query(api.email.status, { id })).toBe("sent");
+    expect(await t.query(internal.email.status, { id })).toBe("sent");
     const attachments = await all<{ _id: string }>("attachments");
     expect(attachments.map((a) => a._id)).toEqual([recent]);
     expect(attachments.some((a) => a._id === loose)).toBe(false);
