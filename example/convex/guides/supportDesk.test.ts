@@ -103,6 +103,7 @@ describe("support-desk guide: fileSupportMail", () => {
       internal.guides.supportDesk.fileSupportMail,
       inbound("hijack", "mallory@example.net", "victim-thread", {
         messageId: "reply-a",
+        threadId: "other-thread",
         tags: {},
         senderWasRecipient: true,
       }),
@@ -126,6 +127,7 @@ describe("support-desk guide: fileSupportMail", () => {
       internal.guides.supportDesk.fileSupportMail,
       inbound("answer", "victim@example.org", "victim-thread", {
         messageId: "reply-v",
+        threadId: "victim-thread",
         tags: {},
         senderWasRecipient: true,
       }),

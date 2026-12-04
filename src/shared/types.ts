@@ -210,12 +210,15 @@ export type InboundForApp = {
    */
   tenantAdopted?: true;
   /**
-   * The outbound message this answers. `senderWasRecipient` is true when the
+   * The outbound message this answers, always one in this message's own
+   * thread. `senderWasRecipient` is true when the
    * inbound From is one of that message's recipients; a reply from anyone
    * else merely quotes our Message-ID, so the app decides whether to trust it.
    */
   parent?: {
     messageId: string;
+    /** Always the message's own `threadId`. */
+    threadId: string;
     tags: Record<string, string>;
     senderWasRecipient: boolean;
   };

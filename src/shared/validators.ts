@@ -201,6 +201,7 @@ export const vInboundForApp = v.object({
   parent: v.optional(
     v.object({
       messageId: v.string(),
+      threadId: v.string(),
       tags: v.record(v.string(), v.string()),
       senderWasRecipient: v.boolean(),
     }),
