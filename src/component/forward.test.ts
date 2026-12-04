@@ -313,7 +313,7 @@ describe("forward.enqueue", () => {
   test("an HTML note counts the text original's escaped copy", async () => {
     // With an HTML part, a text-only original is placed again in a `<pre>`,
     // escaped (up to 6 bytes per byte), so the 3000-byte file no longer fits.
-    const s = await setup({ maxMessageBytes: 19_000 });
+    const s = await setup({ maxMessageBytes: 20_000 });
     const inbound = await s.receive(
       withAttachments([{ name: "a.bin", size: 3000 }], "x".repeat(2000)),
     );
@@ -435,6 +435,23 @@ describe("forward.enqueue", () => {
     await expect(s.forward({ inbound })).rejects.toThrow(
       /^forward: the original message is too large to forward \(\d+ bytes; resend allows 1000\)$/,
     );
+  });
+
+  test("counts the header block escaped in the HTML part", async () => {
+    // About 5 KB of Cc names made of characters HTML escaping grows: counted
+    // twice (about 14 KB in all) this would fit under 20 000 bytes.
+    const cc = Array.from(
+      { length: 200 },
+      (_, i) => `"<<>>" <u${i}@example.com>`,
+    ).join(",\r\n ");
+    const s = await setup({ maxMessageBytes: 20_000 });
+    const inbound = await s.receive(raw(["Subject: Hi", `Cc: ${cc}`]));
+    expect((await s.get(inbound)).cc).toHaveLength(200);
+    await expect(
+      s.forward({ inbound, note: { html: "<p>FYI</p>" } }),
+    ).rejects.toThrow(/too large to forward/);
+    // With no HTML part the block appears once more, as plain text only.
+    expect((await s.forward({ inbound })).status).toBe("queued");
   });
 
   test("copies keep the content id and inline disposition", async () => {

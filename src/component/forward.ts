@@ -130,7 +130,8 @@ export const enqueue = mutation({
     // `composeForward` builds an HTML part when the note or the original has
     // HTML. Then a text original with no HTML of its own appears again, in a
     // `<pre>`, and a text note with no HTML note appears again in a `<p>`,
-    // each escaped (at most 6 bytes per byte).
+    // each escaped (at most 6 bytes per byte). The header block is in the
+    // text part as it is and, when there is an HTML part, escaped there too.
     const hasHtmlPart = originalHtml || !!noteHtml;
     const escapedCopies = hasHtmlPart && !originalHtml ? 6 * textBytes : 0;
     const escapedNote = hasHtmlPart && !noteHtml ? 6 * bytes(noteText) : 0;
@@ -141,7 +142,8 @@ export const enqueue = mutation({
       bytes(noteHtml) +
       escapedCopies +
       escapedNote +
-      2 * bytes(block) +
+      bytes(block) +
+      (hasHtmlPart ? 6 : 1) * bytes(block) +
       listBytes +
       MARKUP_ALLOWANCE;
     if (bodyBytes > caps.maxMessageBytes) {
