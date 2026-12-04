@@ -146,7 +146,6 @@ export async function adoptOrphans(
 ): Promise<void> {
   const { provider, providerId } = message;
   if (provider === "raw" || providerId === undefined) return;
-  const config = await getConfig(ctx);
   const orphans = await ctx.db
     .query("events")
     .withIndex("by_provider_providerId_orphan", (q) =>
@@ -156,6 +155,8 @@ export async function adoptOrphans(
         .eq("orphan", true),
     )
     .take(MAX_ADOPT);
+  if (orphans.length === 0) return;
+  const config = await getConfig(ctx);
   for (const orphan of orphans) {
     if (orphan.tenant !== undefined && orphan.tenant !== message.tenant) {
       continue;

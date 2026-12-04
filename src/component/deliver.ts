@@ -186,19 +186,19 @@ async function recordSent(
   const unacknowledgedFailure =
     message.status === "failed" && message.providerId === undefined;
   if (!inFlight && !unacknowledgedFailure) return false;
-  await ctx.db.patch(message._id, {
-    status: "sent",
+  const patch = {
+    status: "sent" as const,
     providerId: result.providerId,
     ...(result.rfcMessageId ? { rfcMessageId: result.rfcMessageId } : {}),
     error: undefined,
     // A failure that turns out to be an acceptance is no longer in doubt.
     ...(unacknowledgedFailure ? { deliveryAmbiguous: undefined } : {}),
     updatedAt: Date.now(),
-  });
+  };
+  await ctx.db.patch(message._id, patch);
   // Events that arrived before the provider id was recorded apply now; they
   // need the message as patched, which carries the provider id.
-  const patched = await ctx.db.get(message._id);
-  if (patched) await adoptOrphans(ctx, patched);
+  await adoptOrphans(ctx, { ...message, ...patch });
   return true;
 }
 
