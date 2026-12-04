@@ -53,6 +53,7 @@ bun add @sayedhfatimi/convex-email
 
 Requires `convex` `^1.51.1`. Mount the component in `convex/convex.config.ts`:
 
+<!-- sample: condensed -->
 ```ts
 import { defineApp } from "convex/server";
 import email from "@sayedhfatimi/convex-email/convex.config.js";
@@ -67,6 +68,7 @@ export default app;
 
 The example app in [`example/convex`](example/convex) is the working version of the next two files (shown here slightly condensed), and every other sample in this README is copied from [`example/convex/readmeExamples.ts`](example/convex/readmeExamples.ts). Both are type-checked against the real API by `bun run check`.
 
+<!-- sample: condensed -->
 ```ts
 // convex/email.ts
 import { v } from "convex/values";
@@ -165,6 +167,7 @@ Create **one `Email` instance per component mount** and use it everywhere. Each 
 
 Routes are mounted by your app, not by the component:
 
+<!-- sample: condensed -->
 ```ts
 // convex/http.ts
 import { httpRouter } from "convex/server";
