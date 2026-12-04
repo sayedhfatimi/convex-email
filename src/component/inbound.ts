@@ -69,8 +69,10 @@ const MAX_NOTE = 500;
 const MAX_FAILURE = 1000;
 const MAX_THREAD_CANDIDATES = 21;
 
+const encoder = new TextEncoder();
+
 const bytes = (s: string | undefined) =>
-  s === undefined ? 0 : new TextEncoder().encode(s).byteLength;
+  s === undefined ? 0 : encoder.encode(s).byteLength;
 
 const truncate = (s: string, max: number) =>
   s.length > max ? `${s.slice(0, max - 1)}…` : s;
@@ -235,7 +237,7 @@ async function contentHash(p: ParsedInbound): Promise<string> {
         ] as const,
     ),
   );
-  const data = new TextEncoder().encode(
+  const data = encoder.encode(
     JSON.stringify([p.subject, p.text ?? null, p.html ?? null, parts]),
   );
   return hex(await crypto.subtle.digest("SHA-256", data));
