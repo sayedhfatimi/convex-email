@@ -74,9 +74,11 @@ export const forwardToMe = mutation({
   handler: async (ctx, { messageId }): Promise<string> => {
     const user = await requireUser(ctx);
     const original = await mail.get(ctx, messageId);
-    if (!original) throw new Error("no such message");
-    // In the person's own tenant, whatever the route says.
-    if (original.tenant !== user.tenant) throw new Error("not your message");
+    // In the person's own tenant, whatever the route says. Another tenant's
+    // message gets the same error as a missing one.
+    if (!original || original.tenant !== user.tenant) {
+      throw new Error("no such message");
+    }
     // Theirs only if one of the addresses it went to is routed to them.
     let theirs = false;
     for (const a of [...original.to, ...original.cc]) {
@@ -103,7 +105,7 @@ export const forwardToMe = mutation({
 What matters here:
 
 - **The only argument is the message id.** The recipient is `user.email`, from your table, found through `ctx.auth`. If the address came from an argument, any signed-in person could send any message to anyone.
-- **The message must be theirs.** It is read with `mail.get`, and it must be in the person's tenant and sent to an address that `forwardRoutes` routes to them (the `to` and `cc` addresses, lower-cased). Without the route check, anyone signed in could forward anything in the tenant, such as mail for someone else's `billing@`, to their own mailbox. Any other rule of your own goes in the same place. `forward` is then given the message's own tenant.
+- **The message must be theirs.** It is read with `mail.get`, and it must be in the person's tenant and sent to an address that `forwardRoutes` routes to them (the `to` and `cc` addresses, lower-cased). Without the route check, anyone signed in could forward anything in the tenant, such as mail for someone else's `billing@`, to their own mailbox. Any other rule of your own goes in the same place. `forward` is then given the message's own tenant. Mail that reached the person only by Bcc can't be forwarded with this button: `mail.get` has no `deliveredTo`, and the check reads `to` and `cc`.
 - **It throws for a purged message.** Once `cleanup` has removed a message's body (any run past its cut-off) there is nothing to forward, and `forward` says so (see [Retention](#retention)). With `purge: true` the message itself is gone, and `forward` throws that there is no such message.
 
 `forward` only queues the message; delivery happens in the background. While the component is in test mode, only allowlisted addresses really receive it.

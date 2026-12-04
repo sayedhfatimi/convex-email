@@ -5,6 +5,7 @@ import {
   normalizeAddress,
   parseAddressList,
 } from "../shared/address.js";
+import { hasControl, noControl } from "../shared/control.js";
 import { oneLine } from "../shared/forward.js";
 import { buildReferences, generateMessageId } from "../shared/threading.js";
 import type { MessageStatus, RuntimeConfig } from "../shared/types.js";
@@ -69,21 +70,6 @@ const MAX_HEADERS = 50;
 const MAX_TAGS = 50;
 const MAX_RECIPIENTS = 100;
 
-/** CR, LF and other control characters (tab only where `allowTab`). */
-function hasControl(value: string, allowTab = false): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if ((c < 32 && !(allowTab && c === 9)) || c === 127) return true;
-  }
-  return false;
-}
-
-function noControl(label: string, value: string, allowTab = false) {
-  if (hasControl(value, allowTab)) {
-    throw new Error(`${label} must not contain control characters`);
-  }
-}
-
 /**
  * One `@` with a non-empty local part and domain; no control character,
  * whitespace, `<`, `>`, `,`, `"` or `;`.
@@ -115,9 +101,9 @@ async function resolveParent(
   const id = ctx.db.normalizeId("messages", inReplyTo);
   if (id) {
     const parent = await ctx.db.get(id);
-    if (!parent) throw new Error("inReplyTo: no such message");
-    if (parent.tenant !== tenant) {
-      throw new Error("inReplyTo: message belongs to another tenant");
+    // Another tenant's message reads as a missing one.
+    if (!parent || parent.tenant !== tenant) {
+      throw new Error("inReplyTo: no such message");
     }
     return parent;
   }
@@ -310,9 +296,9 @@ export async function enqueueMessage(
   const attachmentDocs: Doc<"attachments">[] = [];
   for (const id of message.attachments ?? []) {
     const att = await ctx.db.get(id);
-    if (!att) throw new Error("attachment: no such attachment");
-    if (att.tenant !== tenant) {
-      throw new Error("attachment: belongs to another tenant");
+    // Another tenant's attachment reads as a missing one.
+    if (!att || att.tenant !== tenant) {
+      throw new Error("attachment: no such attachment");
     }
     if (att.messageId) {
       throw new Error("attachment: already linked to a message");
@@ -466,7 +452,8 @@ export async function enqueueMessage(
       messageId,
       tenant,
       storageId: copy.storageId,
-      // Copied from a stranger's MIME: made one line, as `send` does.
+      // Copied from a stranger's MIME, so made one line here; `store` and
+      // `register` refuse such metadata from the app instead.
       filename: oneLine(copy.filename),
       contentType: oneLine(copy.contentType),
       size: copy.size,

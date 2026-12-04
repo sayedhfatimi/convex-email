@@ -136,7 +136,7 @@ async function fetchAttachment(
   } catch {
     parsed = null;
   }
-  if (!parsed || parsed.protocol !== "https:") {
+  if (parsed?.protocol !== "https:") {
     throw new Error("Resend attachment download url is not https");
   }
   let res: Response;

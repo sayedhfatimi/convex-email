@@ -268,7 +268,7 @@ describe("forward-to-a-person guide: forwardToMe", () => {
       t
         .withIdentity({ tokenIdentifier: "https://issuer|ann" })
         .mutation(api.guides.forwardToPerson.forwardToMe, { messageId: id }),
-    ).rejects.toThrow("not your message");
+    ).rejects.toThrow("no such message");
     expect(
       (await rows<{ direction: string }>("messages")).filter(
         (r) => r.direction === "outbound",

@@ -418,7 +418,7 @@ describe("deliver.run", () => {
 
   test("bulk uses the bulk pool", async () => {
     const { t, send, drain } = await setup();
-    const r = await send({ stream: "bulk" });
+    await send({ stream: "bulk" });
     const inPool = async (pool: string) =>
       await (
         t as unknown as {
@@ -437,7 +437,6 @@ describe("deliver.run", () => {
     expect((await inPool("bulk")).length).toBe(1);
     expect((await inPool("transactional")).length).toBe(0);
     await drain();
-    void r;
   });
 });
 
@@ -714,7 +713,9 @@ describe("retrySend", () => {
     expect(failed.status).toBe("failed");
     // An explicit provider rejection: nothing was delivered.
     expect(failed.deliveryAmbiguous).toBeUndefined();
-    await t.mutation(email.send.retry, { messageId: r.messageId as never });
+    expect(
+      await t.mutation(email.send.retry, { messageId: r.messageId as never }),
+    ).toBe("queued");
     const queued = await get(r.messageId);
     expect(queued.status).toBe("queued");
     expect(queued.error).toBeUndefined();

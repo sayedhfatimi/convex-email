@@ -332,15 +332,29 @@ describe("suppression and unsubscribe API", () => {
 
   test("add is idempotent and keeps a stronger existing reason", async () => {
     const { t, email, all } = await setup();
-    await t.mutation(email.suppression.add, {
-      address: "a@x.io",
-      reason: "manual",
-    });
+    await (
+      t as unknown as {
+        runInComponent: (
+          path: string,
+          f: (ctx: {
+            db: { insert: (table: string, doc: object) => Promise<unknown> };
+          }) => Promise<unknown>,
+        ) => Promise<unknown>;
+      }
+    ).runInComponent("email", (ctx) =>
+      ctx.db.insert("suppressions", {
+        address: "a@x.io",
+        reason: "hard_bounce",
+        createdAt: Date.now(),
+      }),
+    );
     await t.mutation(email.suppression.add, {
       address: "Name <a@x.io>",
       reason: "manual",
     });
-    expect(await all("suppressions")).toHaveLength(1);
+    const rows = await all<{ reason: string }>("suppressions");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.reason).toBe("hard_bounce");
   });
 
   test("tenant undefined matches only undefined", async () => {
