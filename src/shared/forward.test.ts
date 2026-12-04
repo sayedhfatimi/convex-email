@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  composeForward,
   FORWARD_SEPARATOR,
   forwardHeaderBlock,
   forwardSubject,
@@ -118,5 +119,90 @@ describe("originalFromRow", () => {
     expect(o.from).toBe("Ann <ann@x.io>");
     expect(o.to).toBe("support@example.com");
     expect(o.cc).toBe("Cy <cy@x.io>");
+  });
+});
+
+describe("composeForward", () => {
+  const original = {
+    from: "Ann <ann@x.io>",
+    date: "Tue, 2 Dec 2026 09:00:00 +0100",
+    subject: "Hello",
+    to: "support@example.com",
+  };
+  const block = forwardHeaderBlock(original);
+
+  it("joins note, block and a text-only original; no html", () => {
+    const r = composeForward({
+      note: { text: "FYI" },
+      original,
+      text: "Body line",
+      omitted: [],
+    });
+    expect(r.text).toBe(`FYI\n\n${block}\n\nBody line`);
+    expect(r.html).toBeUndefined();
+  });
+
+  it("has no note section without a note", () => {
+    const r = composeForward({ original, text: "Body", omitted: [] });
+    expect(r.text).toBe(`${block}\n\nBody`);
+  });
+
+  it("handles an html original without a note", () => {
+    const r = composeForward({
+      original,
+      text: "plain",
+      html: "<p>Rich <b>body</b></p>",
+      omitted: [],
+    });
+    expect(r.text).toContain(block);
+    expect(r.html).toContain(
+      `<div>${FORWARD_SEPARATOR}<br>From: Ann &lt;ann@x.io&gt;<br>`,
+    );
+    expect(r.html).toContain("<p>Rich <b>body</b></p>");
+    expect(r.html).not.toContain("<pre");
+  });
+
+  it("wraps a text-only original in a pre when the note has html", () => {
+    const r = composeForward({
+      note: { html: "<p>Look</p>" },
+      original,
+      text: "a < b & c",
+      omitted: [],
+    });
+    expect(r.text).toBe(`${block}\n\na < b & c`);
+    expect(r.html?.startsWith("<p>Look</p><div>")).toBe(true);
+    expect(r.html).toContain(
+      '<pre style="white-space:pre-wrap">a &lt; b &amp; c</pre>',
+    );
+  });
+
+  it("escapes a hostile header value and a text note in html", () => {
+    const r = composeForward({
+      note: { text: `"hi" & 'bye'` },
+      original: { ...original, subject: "<script>alert(1)</script>" },
+      html: "<p>x</p>",
+      omitted: [],
+    });
+    expect(r.html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(r.html).not.toContain("<script>");
+    expect(r.html).toContain("<p>&quot;hi&quot; &amp; &#39;bye&#39;</p>");
+  });
+
+  it("lists omitted attachments in both parts", () => {
+    const r = composeForward({
+      original,
+      text: "Body",
+      html: "<p>Body</p>",
+      omitted: [
+        { filename: "big.zip", size: 123 },
+        { filename: "<b>.txt", size: 4 },
+      ],
+    });
+    expect(r.text).toBe(
+      `${block}\n\nBody\n\nNot attached (too large):\n- big.zip (123 bytes)\n- <b>.txt (4 bytes)`,
+    );
+    expect(r.html).toContain(
+      "<ul><li>big.zip (123 bytes)</li><li>&lt;b&gt;.txt (4 bytes)</li></ul>",
+    );
   });
 });

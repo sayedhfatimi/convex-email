@@ -91,3 +91,62 @@ export function originalFromRow(row: {
     ...(cc.length > 0 ? { cc: cc.join(", ") } : {}),
   };
 }
+
+const HTML_ESCAPES: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+/** Escape `& < > " '` for HTML text and attribute values. */
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c] as string);
+}
+
+/**
+ * The body of a forward: an optional note, the forwarded header block, the
+ * original body, and (when some attachments were too large to carry) a list
+ * of what was left out. The HTML part exists only when the note or the
+ * original has HTML; every value placed in it from text is escaped.
+ */
+export function composeForward(a: {
+  note?: { text?: string; html?: string };
+  original: ForwardOriginal;
+  text?: string;
+  html?: string;
+  omitted: { filename: string; size: number }[];
+}): { text: string; html?: string } {
+  const block = forwardHeaderBlock(a.original);
+  const noteText = a.note?.text;
+  const noteHtml = a.note?.html;
+
+  let text = "";
+  if (noteText) text += `${noteText}\n\n`;
+  text += `${block}\n\n${a.text ?? ""}`;
+  if (a.omitted.length > 0) {
+    text += `\n\nNot attached (too large):\n${a.omitted
+      .map((o) => `- ${o.filename} (${o.size} bytes)`)
+      .join("\n")}`;
+  }
+
+  if (!noteHtml && !a.html) return { text };
+
+  const parts: string[] = [];
+  if (noteHtml) parts.push(noteHtml);
+  else if (noteText) parts.push(`<p>${escapeHtml(noteText)}</p>`);
+  parts.push(`<div>${block.split("\n").map(escapeHtml).join("<br>")}</div>`);
+  parts.push(
+    a.html ??
+      `<pre style="white-space:pre-wrap">${escapeHtml(a.text ?? "")}</pre>`,
+  );
+  if (a.omitted.length > 0) {
+    parts.push(
+      `<p>Not attached (too large):</p><ul>${a.omitted
+        .map((o) => `<li>${escapeHtml(`${o.filename} (${o.size} bytes)`)}</li>`)
+        .join("")}</ul>`,
+    );
+  }
+  return { text, html: parts.join("") };
+}
