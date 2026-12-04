@@ -101,4 +101,14 @@ describe("team-inbox guide: who may read and answer", () => {
       await expect(call(bob)).rejects.toThrow("no such message");
     }
   });
+
+  test("an attachment that is not on the row is refused", async () => {
+    const { rowId, ann } = await setup();
+    await expect(
+      ann.query(api.guides.teamInbox.attachmentLink, {
+        rowId,
+        attachmentId: "someone-elses",
+      }),
+    ).rejects.toThrow("not an attachment of this message");
+  });
 });

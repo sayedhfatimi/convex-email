@@ -2,11 +2,17 @@
 import { defineSchema } from "convex/server";
 import { convexTest } from "convex-test";
 import { describe, expect, test, vi } from "vitest";
+import { createFakeAdapter } from "../../../src/adapters/fake.js";
+import {
+  resetAdaptersForTesting,
+  setAdapterForTesting,
+} from "../../../src/adapters/registry.js";
 import type { InboundForApp } from "../../../src/client/index.js";
 import { register } from "../../../src/test.js";
 import { api, internal } from "../_generated/api.js";
 import {
   staff,
+  supportHeld,
   supportMessages,
   supportReviews,
   supportSpam,
@@ -31,8 +37,21 @@ const schema = defineSchema({
   supportMessages,
   supportSpam,
   supportReviews,
+  supportHeld,
   staff,
 });
+
+type InComponent = {
+  runInComponent: <T>(
+    path: string,
+    fn: (ctx: {
+      db: {
+        query: (table: string) => { collect: () => Promise<unknown[]> };
+        patch: (id: string, value: object) => Promise<void>;
+      };
+    }) => Promise<T>,
+  ) => Promise<T>;
+};
 
 /** A DMARC-passing message in `threadId`, answering `parent`. */
 function inbound(
@@ -217,21 +236,130 @@ describe("support-desk guide: who may work tickets", () => {
     expect(ticket.assignee).toBe(annId);
   });
 
-  test("review and processAgain refuse non-staff and another tenant's queue", async () => {
-    const { bob, mallory } = await desk();
-    const sd = api.guides.supportDesk;
-    const review = { inboundId: "held-1", outcome: "ticket" as const };
-    await expect(mallory.mutation(sd.review, review)).rejects.toThrow(
-      "not a staff member",
-    );
+  test("an attachment that is not on the message is refused", async () => {
+    const { ann } = await desk();
     await expect(
-      mallory.action(sd.processAgain, { inboundId: "held-1" }),
-    ).rejects.toThrow("not a staff member");
-    await expect(bob.mutation(sd.review, review)).rejects.toThrow(
-      "not a held message of this tenant",
+      ann.query(api.guides.supportDesk.attachmentLink, {
+        messageId: "reply-v",
+        attachmentId: "someone-elses",
+      }),
+    ).rejects.toThrow("not an attachment of this message");
+  });
+});
+
+describe("support-desk guide: held mail", () => {
+  /**
+   * A real message held for tenant acme: received, its component rows put
+   * in acme (as a tenant route would), and filed by `fileSupportMail`
+   * without a DMARC pass. Bob works for acme, Ann has no tenant.
+   */
+  async function held() {
+    vi.useFakeTimers();
+    setAdapterForTesting("resend", createFakeAdapter());
+    const t = convexTest(schema, modules);
+    register(t);
+    const text =
+      "From: New Customer <new@example.net>\r\n" +
+      "To: support@example.com\r\n" +
+      "Subject: help\r\n" +
+      "Message-ID: <held-1@example.net>\r\n" +
+      "MIME-Version: 1.0\r\n" +
+      "Content-Type: text/plain; charset=utf-8\r\n\r\n" +
+      "Please help.\r\n";
+    await t.action(internal.readmeExamples.receiveFromRouter, {
+      mime: new TextEncoder().encode(text).buffer as ArrayBuffer,
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const inComponent = (t as unknown as InComponent).runInComponent;
+    const messageId = await inComponent("email", async (ctx) => {
+      const [message] = (await ctx.db.query("messages").collect()) as {
+        _id: string;
+      }[];
+      const [row] = (await ctx.db.query("inbound").collect()) as {
+        _id: string;
+      }[];
+      if (!message || !row) throw new Error("nothing received");
+      await ctx.db.patch(message._id, { tenant: "acme" });
+      await ctx.db.patch(row._id, { tenant: "acme" });
+      return message._id;
+    });
+    const arrival: InboundForApp = {
+      ...inbound(messageId, "new@example.net", "held-thread"),
+      tenant: "acme",
+      verdicts: {},
+    };
+    const out = await t.mutation(
+      internal.guides.supportDesk.fileSupportMail,
+      arrival,
     );
-    await expect(
-      bob.action(sd.processAgain, { inboundId: "held-1" }),
-    ).rejects.toThrow("not a held message of this tenant");
+    expect(out.handled).toBe(false);
+    const heldId = await t.run(async (ctx) => {
+      await ctx.db.insert("staff", { tokenIdentifier: "https://issuer|ann" });
+      await ctx.db.insert("staff", {
+        tokenIdentifier: "https://issuer|bob",
+        tenant: "acme",
+      });
+      const [row] = await ctx.db.query("supportHeld").collect();
+      if (!row) throw new Error("not held");
+      return row._id;
+    });
+    return {
+      t,
+      messageId,
+      heldId,
+      arrival,
+      ann: t.withIdentity({ tokenIdentifier: "https://issuer|ann" }),
+      bob: t.withIdentity({ tokenIdentifier: "https://issuer|bob" }),
+      mallory: t.withIdentity({ tokenIdentifier: "https://issuer|mallory" }),
+    };
+  }
+
+  test("only the message's tenant sees, reads, reviews and reprocesses it", async () => {
+    try {
+      const { t, messageId, heldId, arrival, ann, bob, mallory } = await held();
+      const sd = api.guides.supportDesk;
+      expect(await ann.query(sd.heldMail, {})).toHaveLength(0);
+      expect(
+        (await bob.query(sd.heldMail, {})).map((r) => r.messageId),
+      ).toEqual([messageId]);
+
+      const calls = [
+        (c: typeof ann) => c.query(sd.messageBody, { messageId }),
+        (c: typeof ann) =>
+          c.query(sd.attachmentLink, { messageId, attachmentId: "x" }),
+        (c: typeof ann) => c.mutation(sd.review, { heldId, outcome: "ticket" }),
+        (c: typeof ann) => c.action(sd.processAgain, { heldId }),
+      ];
+      for (const call of calls) {
+        await expect(call(mallory)).rejects.toThrow("not a staff member");
+        await expect(call(ann)).rejects.toThrow("not your tenant");
+      }
+
+      expect(
+        (await bob.query(sd.messageBody, { messageId })).textUrl,
+      ).not.toBeNull();
+      await expect(
+        bob.query(sd.attachmentLink, { messageId, attachmentId: "x" }),
+      ).rejects.toThrow("not an attachment of this message");
+      await bob.mutation(sd.review, { heldId, outcome: "ticket" });
+      expect(await bob.action(sd.processAgain, { heldId })).toEqual({
+        acted: true,
+        state: "unhandled",
+      });
+
+      // Filed again with the decision: a ticket, and no longer held.
+      expect(
+        await t.mutation(internal.guides.supportDesk.fileSupportMail, arrival),
+      ).toEqual({ handled: true });
+      const after = await t.run(async (ctx) => ({
+        held: await ctx.db.query("supportHeld").collect(),
+        tickets: await ctx.db.query("supportTickets").collect(),
+      }));
+      expect(after.held).toHaveLength(0);
+      expect(after.tickets.map((x) => x.tenant)).toEqual(["acme"]);
+    } finally {
+      vi.useRealTimers();
+      resetAdaptersForTesting();
+    }
   });
 });

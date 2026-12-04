@@ -12,7 +12,7 @@ Every code block here is copied from [`example/convex/guides/supportDesk.ts`](..
 
 You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [What your app writes](../../README.md#what-your-app-writes), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the five tables (the four below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server`, `internal` from `./_generated/api`, and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader`, `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the six tables (the five below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server`, `internal` from `./_generated/api`, and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader`, `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
 
 ## How it fits together
 
@@ -25,7 +25,7 @@ Two kinds of state stay apart. A ticket's `open`, `pending` or `closed` status, 
 
 ## The tables
 
-Four tables of your own: tickets, the messages on them, a spam folder, and a person's decisions on held mail.
+Five tables of your own: tickets, the messages on them, a spam folder, mail held for a person, and a person's decisions on held mail.
 
 ```ts
 const vTicketStatus = v.union(
@@ -74,6 +74,20 @@ export const supportSpam = defineTable({
   at: v.number(),
 }).index("by_tenant", ["tenant", "at"]);
 
+/**
+ * Mail held for a person, filed by your `onInbound` with its tenant. The
+ * review screen reaches held mail only through these rows.
+ */
+export const supportHeld = defineTable({
+  tenant: v.optional(v.string()),
+  messageId: v.string(), // the component's message id
+  from: v.string(),
+  subject: v.string(),
+  at: v.number(),
+})
+  .index("by_message", ["messageId"])
+  .index("by_tenant", ["tenant", "at"]);
+
 const vOutcome = v.union(v.literal("ticket"), v.literal("spam"));
 
 /** A person's decision on a held message, read when it is processed again. */
@@ -101,6 +115,12 @@ export const fileSupportMail = internalMutation({
       .withIndex("by_message", (q) => q.eq("messageId", m.messageId))
       .unique();
     if (review) await ctx.db.delete(review._id);
+    // Filed again below if it is still held; otherwise it is handled now.
+    const held = await ctx.db
+      .query("supportHeld")
+      .withIndex("by_message", (q) => q.eq("messageId", m.messageId))
+      .unique();
+    if (held) await ctx.db.delete(held._id);
 
     // Forged, or a person called it spam: keep a note and let it go. Handled,
     // so the retention purge deletes the component's copy.
@@ -127,8 +147,15 @@ export const fileSupportMail = internalMutation({
     if (ticket === null) {
       // A new ticket needs a DMARC pass, or a person who looked at it.
       if (m.verdicts.dmarc !== "pass" && review?.outcome !== "ticket") {
-        // Not handled: it waits in `listUnhandled` for a person, and the
-        // component keeps it until someone acts.
+        // Not handled: it waits for a person, and the component keeps it
+        // until someone acts. Your row is how the review screen finds it.
+        await ctx.db.insert("supportHeld", {
+          tenant: m.tenant,
+          messageId: m.messageId,
+          from: m.from.address,
+          subject: m.subject,
+          at: Date.now(),
+        });
         return { handled: false, note: "new sender without a DMARC pass" };
       }
       const ticketId = await ctx.db.insert("supportTickets", {
@@ -192,7 +219,7 @@ What it does with each message:
 
 - **DMARC failed:** forged. It goes in the spam folder and is handled.
 - **New thread, DMARC passed:** it opens a ticket.
-- **New thread, no DMARC pass** (any other verdict, such as `none` or `temperror`, or no verdict at all): it is held for a person, unhandled.
+- **New thread, no DMARC pass** (any other verdict, such as `none` or `temperror`, or no verdict at all): it is held for a person, unhandled, with a `supportHeld` row in its tenant. Each run deletes the message's `supportHeld` row first, so the row goes once the message is handled.
 - **Follow-up on an existing ticket:** it is filed on the ticket. It reopens the ticket only when it is verified; otherwise it is filed as unverified and the ticket is left as it was.
 
 `text` is stored with the message so your ticket view can show it without an action. A message whose text and HTML together are over 256 KiB arrives with `bodyByReference: true` and no `text`; read it with `messageBody` below. HTML-only mail has `text` derived from its HTML (`textFromHtml`).
@@ -214,7 +241,7 @@ A domain without a DMARC record never gets a pass. Mail from it is held before i
 
 ## Spam and held mail: handled or unhandled
 
-Returning `handled: false`, or throwing, keeps the component's copy `unhandled`. It shows in `listUnhandled` for a person to look at, `retryInbound` runs it through `onInbound` again, and `cleanup` never purges it: its body, attachments and row stay until someone acts.
+Returning `handled: false`, or throwing, keeps the component's copy `unhandled`. It shows in `listUnhandled`, `retryInbound` runs it through `onInbound` again, and `cleanup` never purges it: its body, attachments and row stay until someone acts. Your agents find it through the `supportHeld` row `fileSupportMail` writes, never through `listUnhandled`, which lists by the component's tenant. Mail that throws, or whose provider fetch failed, has no `supportHeld` row: leave it to your own operators, with the README's internal `unhandled` and `retry`.
 
 So use `handled: false` only for mail a person must look at. Here that is a new sender without a DMARC pass, which may well be a real customer.
 
@@ -268,15 +295,9 @@ function requireTenant(
   }
 }
 
-/** Actions have no `ctx.db`, so they run `requireStaff` as an internal query. */
-export const staffOfCaller = internalQuery({
-  args: {},
-  handler: async (ctx): Promise<Caller> => await requireStaff(ctx),
-});
-
 /**
  * A message the caller may read: filed on a ticket of their tenant, or held
- * in their tenant's queue for review. Returns its attachment ids.
+ * for their tenant's review. Returns its attachment ids.
  */
 async function messageOfCaller(
   ctx: GenericQueryCtx<DataModel>,
@@ -293,20 +314,21 @@ async function messageOfCaller(
     requireTenant(tenant, ticket.tenant);
     return row.attachments.map((a) => a.id);
   }
-  // Not filed: only a message in the tenant's held queue, the same check
-  // `review` makes. Spam keeps no body the app can read.
+  // Not on a ticket: only a message held for the tenant's review, through
+  // your own row, as `review` checks. Spam keeps no body the app can read.
+  const held = await ctx.db
+    .query("supportHeld")
+    .withIndex("by_message", (q) => q.eq("messageId", messageId))
+    .unique();
+  if (!held) throw new Error("no such message");
+  requireTenant(tenant, held.tenant);
   const message = await mail.get(ctx, messageId);
   if (!message) throw new Error("no such message");
-  requireTenant(tenant, message.tenant);
-  const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
-  if (!held.some((r) => r.messageId === messageId)) {
-    throw new Error("no such message");
-  }
   return message.attachments.map((a) => a.id);
 }
 ```
 
-Every public query, mutation and action below calls `requireStaff`. Being signed in is not enough: your customers can sign in too, so the caller needs a row in your `staff` table, and the tenant they work for comes from that row, never from an argument. The lists read that tenant. A function that loads a ticket then calls `requireTenant` with the ticket's own tenant, and one that reads a body or an attachment checks the tenant of the ticket the message is filed on (through `messageOfCaller`). `processAgain` is an action, which has no `ctx.db`, so it runs `requireStaff` as the internal query `staffOfCaller`.
+Every public query, mutation and action below calls `requireStaff`. Being signed in is not enough: your customers can sign in too, so the caller needs a row in your `staff` table, and the tenant they work for comes from that row, never from an argument. The lists read that tenant. A function that loads a ticket then calls `requireTenant` with the ticket's own tenant, and one that reads a body or an attachment checks the tenant of the ticket the message is filed on, or of its `supportHeld` row (through `messageOfCaller`). The held-mail functions load a `supportHeld` row with `heldOfCaller`, which checks its tenant the same way.
 
 No tenant means the `tenant` in your `Email` options, on both sides: the component stores that default on every message that has no tenant of its own, and `listUnhandled` reads it when given none. So `requireStaff` fills the default in for a staff row with no tenant, and `requireTenant` does the same for a ticket's or a message's tenant before it compares them. Without that, a staff member with no tenant would see the tickets on a list but fail the check on each one. A single-tenant app with no default has no tenant anywhere, and the check passes.
 
@@ -471,7 +493,7 @@ export const attachmentLink = query({
 });
 ```
 
-Both take a component message id and authorise it with `messageOfCaller`: a message filed on a ticket goes through your own `supportMessages` row, its ticket and the ticket's tenant; any other message must be in the tenant's held queue, the same check `review` makes. So an agent reads only mail on a ticket of their tenant or held for their review, not any message of the tenant by guessing an id. Spam-folder rows keep the sender and subject only, so their bodies are not readable from the app.
+Both take a component message id and authorise it with `messageOfCaller`: a message filed on a ticket goes through your own `supportMessages` row, its ticket and the ticket's tenant; any other message must have a `supportHeld` row in the tenant, the row `review` checks. So an agent reads only mail on a ticket of their tenant or held for their review, not any message of the tenant by guessing an id. Spam-folder rows keep the sender and subject only, so their bodies are not readable from the app.
 
 `messageBody` returns the URLs that `get` gives for the stored text and cleaned HTML, so a query can check the ticket first. Use it for a message stored with `bodyByReference: true`, or to show the HTML. Either URL is `null` when there is no such body, or after `cleanup` removed it. To read the body with `inboundBody` instead, which needs an action, have the action run an internal query that does the same check through `messageOfCaller` before it calls `inboundBody`. The HTML is cleaned with an allow-list, but remote images are kept and flagged (`data-remote-image`): block them by default.
 
@@ -482,27 +504,45 @@ Both take a component message id and authorise it with `messageOfCaller`: a mess
 A review screen for held mail: an agent decides whether a held message opens a ticket or is spam, then runs it through `onInbound` again.
 
 ```ts
-/** How much of the held queue the review screen shows and acts on. */
+/** How much held mail the review screen shows. */
 const QUEUE = 50;
 
-/** Mail held for a person: unhandled (no DMARC pass) or failed. */
+/** A held message of the caller's tenant: the only way to one. */
+async function heldOfCaller(
+  ctx: { auth: Auth; db: GenericDatabaseReader<DataModel> },
+  heldId: GenericId<"supportHeld">,
+): Promise<Doc<"supportHeld">> {
+  const { tenant } = await requireStaff(ctx);
+  const held = await ctx.db.get(heldId);
+  if (!held) throw new Error("not a held message");
+  requireTenant(tenant, held.tenant);
+  return held;
+}
+
+/** `heldOfCaller` for `processAgain`, an action. */
+export const heldForAction = internalQuery({
+  args: { heldId: v.id("supportHeld") },
+  handler: async (ctx, { heldId }): Promise<Doc<"supportHeld">> =>
+    await heldOfCaller(ctx, heldId),
+});
+
+/** Mail held for a person (a new sender without a DMARC pass), oldest first. */
 export const heldMail = query({
   args: {},
   handler: async (ctx) => {
     const { tenant } = await requireStaff(ctx);
-    return await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
+    return await ctx.db
+      .query("supportHeld")
+      .withIndex("by_tenant", (q) => q.eq("tenant", tenant))
+      .take(QUEUE);
   },
 });
 
 /** A person's decision on a held message: open a ticket, or spam. */
 export const review = mutation({
-  args: { inboundId: v.string(), outcome: vOutcome },
-  handler: async (ctx, { inboundId, outcome }): Promise<void> => {
-    const { tenant } = await requireStaff(ctx);
-    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
-    const row = held.find((r) => r.id === inboundId);
-    if (!row?.messageId) throw new Error("not a held message of this tenant");
-    const messageId = row.messageId;
+  args: { heldId: v.id("supportHeld"), outcome: vOutcome },
+  handler: async (ctx, { heldId, outcome }): Promise<void> => {
+    const { messageId } = await heldOfCaller(ctx, heldId);
     const existing = await ctx.db
       .query("supportReviews")
       .withIndex("by_message", (q) => q.eq("messageId", messageId))
@@ -514,17 +554,22 @@ export const review = mutation({
 
 /** Run a held message through `onInbound` again, after `review`. */
 export const processAgain = action({
-  args: { inboundId: v.string() },
-  handler: async (ctx, { inboundId }) => {
-    const { tenant }: Caller = await ctx.runQuery(
-      internal.guides.supportDesk.staffOfCaller,
-      {},
+  args: { heldId: v.id("supportHeld") },
+  handler: async (ctx, { heldId }) => {
+    const held: Doc<"supportHeld"> = await ctx.runQuery(
+      internal.guides.supportDesk.heldForAction,
+      { heldId },
     );
-    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
-    if (!held.some((r) => r.id === inboundId)) {
-      throw new Error("not a held message of this tenant");
-    }
-    return await mail.retryInbound(ctx, inboundId);
+    // `retryInbound` takes the component's inbound id, which `onInbound`
+    // does not get: look it up, among the oldest 100 held in the row's
+    // tenant, from the message the row names.
+    const queue = await mail.listUnhandled(ctx, {
+      tenant: held.tenant,
+      limit: 100,
+    });
+    const row = queue.find((r) => r.messageId === held.messageId);
+    if (!row) throw new Error("no longer held");
+    return await mail.retryInbound(ctx, row.id);
   },
 });
 
@@ -544,13 +589,13 @@ export const spam = query({
 
 The flow for one held message:
 
-1. `heldMail` lists the tenant's unhandled and failed mail. `listUnhandled` returns the oldest first, so only the oldest `QUEUE` held messages are reachable until they are cleared. An agent can open a held message's body and attachments with `messageBody` and `attachmentLink` to judge it.
-2. `review` records the decision, keyed by the component message id.
-3. `processAgain` calls `retryInbound`, which calls `fileSupportMail` again. It reads the decision, deletes it, and either opens a ticket (or, if one was opened for the thread in the meantime, files the message on it) or files the message as spam. Either way the message is then handled, and the retention `cleanup` can remove it.
+1. `heldMail` lists the tenant's `supportHeld` rows, oldest first, up to `QUEUE`. An agent can open a held message's body and attachments with `messageBody` and `attachmentLink` to judge it.
+2. `review` takes the `supportHeld` row's id and records the decision, keyed by the component message id the row names.
+3. `processAgain` takes the same row id. `retryInbound` needs the component's inbound id, which `onInbound` does not get, so it looks the message up among the oldest 100 held rows of the row's tenant in `listUnhandled`, then calls `retryInbound`, which calls `fileSupportMail` again. That deletes the decision and the `supportHeld` row, and either opens a ticket (or, if one was opened for the thread in the meantime, files the message on it) or files the message as spam. Either way the message is then handled, and the retention `cleanup` can remove it.
 
 Admitting a message does not authenticate its sender. The ticket opens, but the message is filed with `verified: false`, and `reply` answers its `From` only, never its `Reply-To`. Its `From` may still be forged: the real owner of that address gets the answer, not the forger, but an agent should confirm who they are talking to before sharing anything about an account.
 
-`review` and `processAgain` only act on a row they find in the tenant's own queue, so an agent can't act on another tenant's mail by guessing an id. A `failed` row (the provider fetch gave up) has no message yet, so it can't be reviewed: `processAgain` fetches it again.
+`review` and `processAgain` only act on a `supportHeld` row of the caller's tenant, so an agent can't act on another tenant's mail by guessing an id. A `failed` row (the provider fetch gave up) has no message and no `supportHeld` row, so it is for your operators, not this screen.
 
 ## Retention
 
