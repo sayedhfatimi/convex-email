@@ -27,7 +27,7 @@ Two tables of your own. `people` stands in for the users table your app already 
 ```ts
 /** Stands in for your own users table. */
 export const people = defineTable({
-  tenant: v.optional(v.string()),
+  tenant: v.optional(v.string()), // your `Email` options' `tenant`, if you set one
   tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
   email: v.string(), // where forwards go: a bare address your app has verified
   name: v.string(),
@@ -35,17 +35,17 @@ export const people = defineTable({
 
 /** Which person receives mail sent to a reserved address. */
 export const forwardRoutes = defineTable({
-  tenant: v.optional(v.string()),
+  tenant: v.optional(v.string()), // the same tenant as the person's
   address: v.string(), // the reserved address, lower-case
   personId: v.id("people"),
 }).index("by_address", ["tenant", "address"]);
 ```
 
-A route belongs to a tenant, and so does a person; a single-tenant app has neither, and the tenant comparisons below are then always equal.
+A route belongs to a tenant, and so does a person. A single-tenant app without tenants leaves both unset, and the tenant comparisons below are then equal; if your `Email` options set `tenant`, store it on routes and people too, because that is the tenant the mail arrives in.
 
 ## Forward to me
 
-The button is a public mutation, so it works out who is asking and checks the message is theirs to forward.
+The button is a public mutation, so it works out who is asking and checks the message is theirs to forward: it is in the person's tenant, and one of the addresses it was sent to is routed to them.
 
 ```ts
 /** The signed-in user, from your own users table. */
@@ -68,18 +68,33 @@ async function requireUser(ctx: {
 /** The address forwards go out from: a domain you send from. */
 const FORWARD_FROM = "Forwards <forwards@example.com>";
 
-/** The signed-in user forwards a received message to their own address. */
+/** The signed-in user forwards a message sent to one of their addresses. */
 export const forwardToMe = mutation({
   args: { messageId: v.string() },
   handler: async (ctx, { messageId }): Promise<string> => {
     const user = await requireUser(ctx);
+    const original = await mail.get(ctx, messageId);
+    if (!original) throw new Error("no such message");
+    // In the person's own tenant, whatever the route says.
+    if (original.tenant !== user.tenant) throw new Error("not your message");
+    // Theirs only if one of the addresses it went to is routed to them.
+    let theirs = false;
+    for (const a of [...original.to, ...original.cc]) {
+      const route = await ctx.db
+        .query("forwardRoutes")
+        .withIndex("by_address", (q) =>
+          q.eq("tenant", user.tenant).eq("address", a.trim().toLowerCase()),
+        )
+        .unique();
+      if (route?.personId === user._id) theirs = true;
+    }
+    if (!theirs) throw new Error("not your message");
     return await mail.forward(ctx, {
       inbound: messageId,
       from: FORWARD_FROM,
       // Their own address, from your table, never from an argument.
       to: user.email,
-      // The caller's tenant: `forward` throws for a message from another one.
-      tenant: user.tenant ?? mail.options.tenant,
+      tenant: original.tenant,
     });
   },
 });
@@ -88,8 +103,8 @@ export const forwardToMe = mutation({
 What matters here:
 
 - **The only argument is the message id.** The recipient is `user.email`, from your table, found through `ctx.auth`. If the address came from an argument, any signed-in person could send any message to anyone.
-- **The caller's tenant is passed to `forward`.** `forward` throws for a message that belongs to another tenant, so a guessed id from another tenant forwards nothing. The README sample reads the message with `mail.get` and compares its tenant first; either works, and a rule of your own (only messages in a mailbox the person belongs to, say) goes in the same place.
-- **It throws for a purged message.** After `cleanup` with `purge: true` has removed a message's body there is nothing to forward, and `forward` says so (see [Retention](#retention)).
+- **The message must be theirs.** It is read with `mail.get`, and it must be in the person's tenant and sent to an address that `forwardRoutes` routes to them (the `to` and `cc` addresses, lower-cased). Without the route check, anyone signed in could forward anything in the tenant, such as mail for someone else's `billing@`, to their own mailbox. Any other rule of your own goes in the same place. `forward` is then given the message's own tenant.
+- **It throws for a purged message.** Once `cleanup` has removed a message's body (any run past its cut-off) there is nothing to forward, and `forward` says so (see [Retention](#retention)). With `purge: true` the message itself is gone, and `forward` throws that there is no such message.
 
 `forward` only queues the message; delivery happens in the background. While the component is in test mode, only allowlisted addresses really receive it.
 
@@ -111,13 +126,18 @@ function isAutoForwarded(m: InboundForApp): boolean {
 export const forwardReserved = internalMutation({
   args: vInboundForApp,
   handler: async (ctx, m): Promise<{ handled: boolean; note?: string }> => {
-    // A forward that comes back, say between two reserved addresses.
-    if (isAutoForwarded(m)) return { handled: true, note: "auto-forwarded" };
+    // A forward that comes back, say between two reserved addresses. Kept
+    // unhandled, so a person can see it.
+    if (isAutoForwarded(m)) {
+      return { handled: false, note: "auto-forwarded: not forwarded again" };
+    }
 
-    // Who the mail was addressed to; a reserved address given only as Bcc
-    // is not in the headers, so it is not routed.
+    // The addresses the provider delivered the mail to, so a reserved
+    // address given only as Bcc is routed too. A raw hand-in has none, so it
+    // falls back to the To and Cc headers.
     const addresses = new Set(
-      [...m.to, ...m.cc].map((a) => a.address.toLowerCase()),
+      m.deliveredTo ??
+        [...m.to, ...m.cc].map((a) => a.address.trim().toLowerCase()),
     );
     const recipients = new Map<string, Doc<"people">>();
     for (const address of addresses) {
@@ -159,15 +179,15 @@ export const forwardReserved = internalMutation({
 
 The steps, and why:
 
-- **A forward that comes back.** Every forward carries `Auto-Submitted: auto-forwarded`. If one arrives at a reserved address (a person whose own address is reserved, say) it is handled and not forwarded again, so two routes cannot bounce mail between them.
-- **The recipients come from `to` and `cc`.** Those are the addresses in the headers. A reserved address that was only a Bcc is not in them, so it is not routed.
+- **A forward that comes back.** Every forward carries `Auto-Submitted: auto-forwarded`. If one arrives at a reserved address (a person whose own address is reserved, say) it is not forwarded again, so two routes cannot bounce mail between them. It is returned as not handled, so it stays in `listUnhandled` for a person to see.
+- **The recipients are the addresses the provider delivered to.** That is `deliveredTo`, so a reserved address that was only a Bcc is routed too. A raw hand-in has none, so it falls back to the `to` and `cc` headers. An empty list means the mail reached none of your domains, and nothing is routed.
 - **The route and the person come from your tables,** matched on the message's tenant. The check that the person is in the route's tenant keeps a mistaken row from sending one tenant's mail to another's staff.
 - **One forward per person,** however many of their addresses the mail was sent to.
 - **`tenant: m.tenant`.** The forward is in the tenant the mail arrived in.
 - **`idempotencyKey`** names the message and the person. If `onInbound` runs again (a retry, or `retryInbound` after a failure), the forwards already queued are returned, not queued twice.
 - **A failure keeps the mail.** If `forward` throws, say because the original alone is over the provider's size limit, the handler returns `handled: false` with the error as its note. The message stays in `listUnhandled` for a person to look at. Mail that matches no reserved address is returned the same way; return `handled: true` for it instead if another handler takes it.
 
-The note says why the person is getting the mail. Keep it to your own text: the sender's subject, name and body are in the forwarded block, which the component escapes.
+The note says why the person is getting the mail. Keep it to your own text: the sender's name and subject are in the forwarded block, which the component escapes; the body is the cleaned HTML the component stored.
 
 ## What the person receives
 
@@ -191,6 +211,6 @@ The subject is "Fwd: " plus the original's, never doubled. The attachments are t
 
 ## Retention
 
-`cleanup` with `purge: true` removes the bodies of handled inbound mail (see [Housekeeping](../../README.md#housekeeping)). A forward of a purged message throws. A forward already queued when its original is purged fails permanently, with an error saying the body was removed, and is not retried: forward from `onInbound`, or soon after the mail arrives, and keep the purge cut-off longer than people take to press the button.
+`cleanup` removes the bodies of handled inbound mail older than its cut-off, in any run (see [Housekeeping](../../README.md#housekeeping)); with `purge: true` it deletes the message too. A forward of a message whose body is gone throws, and of one that is deleted throws "no such message". A forward already queued when its original is purged fails permanently, with an error saying the body was removed, and is not retried: forward from `onInbound`, or soon after the mail arrives, and keep the purge cut-off longer than people take to press the button.
 
 A forward that has been delivered does not depend on the original any more: its body was composed and stored when it was sent.

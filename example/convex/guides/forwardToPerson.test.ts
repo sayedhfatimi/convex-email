@@ -107,6 +107,7 @@ async function setup() {
     messageId: string,
     to: string,
     headers: InboundForApp["headers"] = [],
+    deliveredTo?: string[],
   ): InboundForApp => ({
     messageId,
     provider: "raw",
@@ -121,6 +122,7 @@ async function setup() {
     verdicts: {},
     threadId: "t",
     headers,
+    ...(deliveredTo ? { deliveredTo } : {}),
   });
   return { t, fake, component, rows, ann, receive, arrival };
 }
@@ -190,24 +192,53 @@ describe("forward-to-a-person guide: forwardReserved", () => {
         { name: "Auto-Submitted", value: "auto-forwarded" },
       ]),
     );
-    expect(out.handled).toBe(true);
+    expect(out).toEqual({
+      handled: false,
+      note: "auto-forwarded: not forwarded again",
+    });
     expect(
       (await rows<{ direction: string }>("messages")).filter(
         (r) => r.direction === "outbound",
       ),
     ).toHaveLength(0);
   });
+
+  test("routes by the delivered-to addresses, not the To header", async () => {
+    const { t, rows, receive, arrival } = await setup();
+    const id = await receive("sales@example.com");
+    // Bcc: the header names sales@, the provider delivered to billing@.
+    const out = await t.mutation(
+      internal.guides.forwardToPerson.forwardReserved,
+      arrival(id, "sales@example.com", [], ["billing@example.com"]),
+    );
+    expect(out).toEqual({ handled: true });
+    expect(
+      (await rows<{ direction: string }>("messages")).filter(
+        (r) => r.direction === "outbound",
+      ),
+    ).toHaveLength(1);
+  });
+
+  test("an empty delivered-to list routes nothing, whatever To says", async () => {
+    const { t, receive, arrival } = await setup();
+    const id = await receive("billing@example.com");
+    const out = await t.mutation(
+      internal.guides.forwardToPerson.forwardReserved,
+      arrival(id, "billing@example.com", [], []),
+    );
+    expect(out.handled).toBe(false);
+  });
 });
 
 describe("forward-to-a-person guide: forwardToMe", () => {
   test("forwards to the signed-in user's own address", async () => {
     const { t, component, receive } = await setup();
-    const id = await receive("sales@example.com");
+    const id = await receive("billing@example.com");
     const forwarded = await t
       .withIdentity({ tokenIdentifier: "https://issuer|ann" })
       .mutation(api.guides.forwardToPerson.forwardToMe, {
         messageId: id,
-      } as never);
+      });
     const view = await t.run(async (ctx) =>
       ctx.runQuery(component.queries.get, { messageId: forwarded as string }),
     );
@@ -229,7 +260,7 @@ describe("forward-to-a-person guide: forwardToMe", () => {
 
   test("refuses a message from another tenant", async () => {
     const { t, rows, receive } = await setup();
-    const id = await receive("sales@example.com");
+    const id = await receive("billing@example.com");
     await (t as unknown as InComponent).runInComponent("email", (ctx) =>
       ctx.db.patch(id, { tenant: "other" }),
     );
@@ -237,11 +268,45 @@ describe("forward-to-a-person guide: forwardToMe", () => {
       t
         .withIdentity({ tokenIdentifier: "https://issuer|ann" })
         .mutation(api.guides.forwardToPerson.forwardToMe, { messageId: id }),
-    ).rejects.toThrow("another tenant");
+    ).rejects.toThrow("not your message");
     expect(
       (await rows<{ direction: string }>("messages")).filter(
         (r) => r.direction === "outbound",
       ),
     ).toHaveLength(0);
+  });
+
+  test("refuses a message that is not routed to the caller", async () => {
+    const { t, rows, receive } = await setup();
+    // Bob is in the same tenant, but billing@ goes to Ann.
+    await t.run(async (ctx) => {
+      await ctx.db.insert("people", {
+        tokenIdentifier: "https://issuer|bob",
+        email: "bob@example.org",
+        name: "Bob",
+      });
+    });
+    const billing = await receive("billing@example.com");
+    const bob = t.withIdentity({ tokenIdentifier: "https://issuer|bob" });
+    await expect(
+      bob.mutation(api.guides.forwardToPerson.forwardToMe, {
+        messageId: billing,
+      }),
+    ).rejects.toThrow("not your message");
+    expect(
+      (await rows<{ direction: string }>("messages")).filter(
+        (r) => r.direction === "outbound",
+      ),
+    ).toHaveLength(0);
+  });
+
+  test("refuses a message routed to nobody, even for a person in its tenant", async () => {
+    const { t, receive } = await setup();
+    const id = await receive("sales@example.com");
+    await expect(
+      t
+        .withIdentity({ tokenIdentifier: "https://issuer|ann" })
+        .mutation(api.guides.forwardToPerson.forwardToMe, { messageId: id }),
+    ).rejects.toThrow("not your message");
   });
 });
