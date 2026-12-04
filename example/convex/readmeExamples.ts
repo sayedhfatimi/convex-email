@@ -40,7 +40,7 @@ import {
 import { mail } from "./email";
 
 // Not in the README. This app's schema (the live-test app's) does not have the
-// `mailbox` or `notificationPreferences` tables, so the builders here are typed
+// `mailbox`, `notificationPreferences` or `staff` tables, so the builders here are typed
 // with them locally, as an app's own `./_generated/server` types them once the
 // tables are in its schema.
 type DataModel = DataModelFromSchemaDefinition<
@@ -48,6 +48,7 @@ type DataModel = DataModelFromSchemaDefinition<
     {
       mailbox: typeof mailbox;
       notificationPreferences: typeof notificationPreferences;
+      staff: typeof staff;
     },
     true
   >
@@ -433,6 +434,40 @@ export const unhandled = internalQuery({
 export const retry = internalAction({
   args: { id: v.string() },
   handler: async (ctx, { id }) => await mail.retryInbound(ctx, id),
+});
+
+// --- Forward a message ----------------------------------------------------------
+
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `staff`. */
+export const staff = defineTable({
+  tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
+  email: v.string(), // the member's own address, verified by your app
+}).index("by_token", ["tokenIdentifier"]);
+
+/** The signed-in staff member forwards a received message to themselves. */
+export const forwardToMe = mutation({
+  args: { messageId: v.string() },
+  handler: async (ctx, { messageId }): Promise<string> => {
+    const agent = await requireAgent(ctx);
+    // Who gets it comes from your own table, never from an argument.
+    const me = await ctx.db
+      .query("staff")
+      .withIndex("by_token", (q) =>
+        q.eq("tokenIdentifier", agent.tokenIdentifier),
+      )
+      .unique();
+    if (!me) throw new Error("not a staff member");
+    const original = await mail.get(ctx, messageId);
+    if (!original) throw new Error("no such message");
+    requireTenant(agent, original.tenant);
+    return await mail.forward(ctx, {
+      inbound: messageId,
+      from: "Support <support@example.com>",
+      to: me.email,
+      note: { text: "Forwarded from the support inbox." },
+      tenant: original.tenant,
+    });
+  },
 });
 
 // --- Suppressions and unsubscribes -----------------------------------------
