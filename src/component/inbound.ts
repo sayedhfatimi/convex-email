@@ -510,6 +510,8 @@ export const process = internalAction({
         inline: bodyByReference ? undefined : { text, html },
       });
     } catch (e) {
+      // Stored by this same run; no attachment row references them yet, so
+      // they cannot be shared.
       for (const id of storedIds) {
         try {
           await ctx.storage.delete(id);
@@ -853,6 +855,8 @@ export const commit = internalMutation({
         reused = true;
         continue;
       }
+      // Stored by this same run; no attachment row references them yet, so
+      // they cannot be shared.
       for (const id of [
         args.textStorageId,
         args.htmlStorageId,

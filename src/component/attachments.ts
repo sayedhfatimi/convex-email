@@ -1,6 +1,26 @@
 import { v } from "convex/values";
 import { vDisposition } from "../shared/validators.js";
-import { mutation } from "./_generated/server.js";
+import type { Doc } from "./_generated/dataModel.js";
+import { type MutationCtx, mutation } from "./_generated/server.js";
+
+/**
+ * Delete an attachment row, and its file only when no other row uses it: a
+ * forward's rows point at the same file as the original's. Returns whether
+ * the file was deleted.
+ */
+export async function deleteAttachmentRow(
+  ctx: MutationCtx,
+  row: Doc<"attachments">,
+): Promise<boolean> {
+  await ctx.db.delete(row._id);
+  const other = await ctx.db
+    .query("attachments")
+    .withIndex("by_storageId", (q) => q.eq("storageId", row.storageId))
+    .first();
+  if (other) return false;
+  await ctx.storage.delete(row.storageId);
+  return true;
+}
 
 /** Store bytes in component file storage and register them as an attachment. */
 export const store = mutation({

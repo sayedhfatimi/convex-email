@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
+import { deleteAttachmentRow } from "./attachments.js";
 
 /** Messages (and, separately, loose attachments) handled per call. */
 const BATCH = 200;
@@ -312,9 +313,9 @@ async function deleteAttachments(
   ctx: MutationCtx,
   rows: Doc<"attachments">[],
 ): Promise<number> {
+  let removed = 0;
   for (const row of rows) {
-    await ctx.storage.delete(row.storageId);
-    await ctx.db.delete(row._id);
+    if (await deleteAttachmentRow(ctx, row)) removed += 1;
   }
-  return rows.length;
+  return removed;
 }
