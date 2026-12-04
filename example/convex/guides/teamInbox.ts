@@ -36,6 +36,7 @@ type DataModel = DataModelFromSchemaDefinition<
       tenantInboxes: typeof tenantInboxes;
       inboxMessages: typeof inboxMessages;
       unroutedMail: typeof unroutedMail;
+      staff: typeof staff;
     },
     true
   >
@@ -236,15 +237,29 @@ async function threadFor(
 
 // --- Auth: the app's own rules ----------------------------------------------------
 
-/** Your app's rule for members: here, a `tenant` claim on the identity. */
-async function requireMember(ctx: { auth: Auth }): Promise<string> {
+/** Who may work a tenant's inbox. Add it to `defineSchema` as `staff`. */
+export const staff = defineTable({
+  tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
+  tenant: v.string(), // the tenant whose inbox they work
+}).index("by_token", ["tokenIdentifier"]);
+
+/** Your app's rule for members: a row in your `staff` table. */
+async function requireStaff(ctx: {
+  auth: Auth;
+  db: GenericDatabaseReader<DataModel>;
+}): Promise<{ staff: Doc<"staff">; tenant: string }> {
   const identity = await ctx.auth.getUserIdentity();
   if (!identity) throw new Error("not signed in");
-  const tenant = identity.tenant;
-  if (typeof tenant !== "string" || tenant === "") {
-    throw new Error("not a member of a tenant");
-  }
-  return tenant;
+  // Signed in is not enough: your tenants' customers can sign in too.
+  const staff = await ctx.db
+    .query("staff")
+    .withIndex("by_token", (q) =>
+      q.eq("tokenIdentifier", identity.tokenIdentifier),
+    )
+    .unique();
+  if (!staff) throw new Error("not a member of a tenant");
+  // The tenant comes from your row, never from an argument or a claim.
+  return { staff, tenant: staff.tenant };
 }
 
 /** A row of the caller's tenant: the only way to a message's contents. */
@@ -252,7 +267,7 @@ async function rowOfCaller(
   ctx: { auth: Auth; db: GenericDatabaseReader<DataModel> },
   rowId: GenericId<"inboxMessages">,
 ): Promise<Doc<"inboxMessages">> {
-  const tenant = await requireMember(ctx);
+  const { tenant } = await requireStaff(ctx);
   const row = await ctx.db.get(rowId);
   // The same error for another tenant's row as for none at all.
   if (!row || row.tenant !== tenant) throw new Error("no such message");
@@ -265,7 +280,7 @@ async function rowOfCaller(
 export const inbox = query({
   args: {},
   handler: async (ctx) => {
-    const tenant = await requireMember(ctx);
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("inboxMessages")
       .withIndex("by_tenant", (q) => q.eq("tenant", tenant))
@@ -278,7 +293,7 @@ export const inbox = query({
 export const thread = query({
   args: { threadId: v.string() },
   handler: async (ctx, { threadId }) => {
-    const tenant = await requireMember(ctx);
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("inboxMessages")
       .withIndex("by_thread", (q) =>

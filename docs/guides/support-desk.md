@@ -12,7 +12,7 @@ Every code block here is copied from [`example/convex/guides/supportDesk.ts`](..
 
 You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [What your app writes](../../README.md#what-your-app-writes), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `UserIdentity`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the four tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `DataModel` from `./_generated/dataModel` (where `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the five tables (the four below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server`, `internal` from `./_generated/api`, and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader`, `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
 
 ## How it fits together
 
@@ -41,7 +41,7 @@ export const supportTickets = defineTable({
   customer: v.string(), // the address that opened the ticket, lower-cased
   subject: v.string(),
   status: vTicketStatus,
-  assignee: v.optional(v.string()), // the agent's identity `subject`
+  assignee: v.optional(v.id("staff")), // the agent working it
   latestFromCustomer: v.string(), // the message an agent's reply answers
   lastMessageAt: v.number(),
 })
@@ -54,7 +54,7 @@ export const supportMessages = defineTable({
   messageId: v.string(), // the component's message id
   direction: v.union(v.literal("inbound"), v.literal("outbound")),
   from: v.string(),
-  agent: v.optional(v.string()), // who sent an outbound reply
+  agent: v.optional(v.id("staff")), // who sent an outbound reply
   verified: v.boolean(), // passed the trust rule (inbound) or sent by us
   text: v.optional(v.string()), // absent when the body came by reference
   bodyByReference: v.boolean(),
@@ -224,41 +224,65 @@ The README's own [`fileInbound` sample](../../README.md#build-a-mailbox) returns
 
 ## Auth and tenants
 
-The component's `get`, `inboundBody`, `attachmentUrl` and `listUnhandled` take bare ids or a tenant you pass, and the component has no notion of users. Your public functions decide who may see what. These two helpers stand in for your own rules:
+The component's `get`, `inboundBody`, `attachmentUrl` and `listUnhandled` take bare ids or a tenant you pass, and the component has no notion of users. Your public functions decide who may see what. A `staff` table of your own and these helpers stand in for your own rules:
 
 ```ts
-/** Your app's rule for who may work tickets: here, anyone signed in. */
-async function requireAgent(ctx: { auth: Auth }): Promise<UserIdentity> {
-  const agent = await ctx.auth.getUserIdentity();
-  if (!agent) throw new Error("not signed in");
-  return agent;
-}
+/** Who may work tickets, and for which tenant. Add it as `staff`. */
+export const staff = defineTable({
+  tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
+  tenant: v.optional(v.string()), // none: the `tenant` in your `Email` options
+}).index("by_token", ["tokenIdentifier"]);
+
+type Caller = { staff: Doc<"staff">; tenant: string | undefined };
 
 /**
- * Your app's rule for tenants: here, a `tenant` claim on the identity. No
- * tenant, on either side, means the `tenant` in your `Email` options, as it
- * does in the component. Returns the tenant to read.
+ * Your app's rule for who may work tickets: a row in your `staff` table.
+ * Returns the row and its tenant. No tenant on the row means the `tenant` in
+ * your `Email` options, as it does in the component.
  */
+async function requireStaff(ctx: {
+  auth: Auth;
+  db: GenericDatabaseReader<DataModel>;
+}): Promise<Caller> {
+  const identity = await ctx.auth.getUserIdentity();
+  if (!identity) throw new Error("not signed in");
+  // Signed in is not enough: your customers can sign in too.
+  const staff = await ctx.db
+    .query("staff")
+    .withIndex("by_token", (q) =>
+      q.eq("tokenIdentifier", identity.tokenIdentifier),
+    )
+    .unique();
+  if (!staff) throw new Error("not a staff member");
+  // The tenant comes from your row, never from an argument.
+  return { staff, tenant: staff.tenant ?? mail.options.tenant };
+}
+
+/** Throws unless `of` (a ticket's or a message's tenant) is the caller's. */
 function requireTenant(
-  agent: UserIdentity,
   tenant: string | undefined,
-): string | undefined {
-  const scope = tenant ?? mail.options.tenant;
-  if ((agent.tenant ?? mail.options.tenant) !== scope) {
+  of: string | undefined,
+): void {
+  if ((of ?? mail.options.tenant) !== tenant) {
     throw new Error("not your tenant");
   }
-  return scope;
 }
 
+/** Actions have no `ctx.db`, so they run `requireStaff` as an internal query. */
+export const staffOfCaller = internalQuery({
+  args: {},
+  handler: async (ctx): Promise<Caller> => await requireStaff(ctx),
+});
+
 /**
- * A message the agent may read: filed on a ticket of their tenant, or held
+ * A message the caller may read: filed on a ticket of their tenant, or held
  * in their tenant's queue for review. Returns its attachment ids.
  */
-async function messageOfAgent(
+async function messageOfCaller(
   ctx: GenericQueryCtx<DataModel>,
   messageId: string,
 ): Promise<string[]> {
-  const agent = await requireAgent(ctx);
+  const { tenant } = await requireStaff(ctx);
   const row = await ctx.db
     .query("supportMessages")
     .withIndex("by_message", (q) => q.eq("messageId", messageId))
@@ -266,15 +290,15 @@ async function messageOfAgent(
   if (row) {
     const ticket = await ctx.db.get(row.ticketId);
     if (!ticket) throw new Error("no such message");
-    requireTenant(agent, ticket.tenant);
+    requireTenant(tenant, ticket.tenant);
     return row.attachments.map((a) => a.id);
   }
   // Not filed: only a message in the tenant's held queue, the same check
   // `review` makes. Spam keeps no body the app can read.
   const message = await mail.get(ctx, messageId);
   if (!message) throw new Error("no such message");
-  const scope = requireTenant(agent, message.tenant);
-  const held = await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
+  requireTenant(tenant, message.tenant);
+  const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
   if (!held.some((r) => r.messageId === messageId)) {
     throw new Error("no such message");
   }
@@ -282,9 +306,9 @@ async function messageOfAgent(
 }
 ```
 
-Every public query, mutation and action below calls `requireAgent`, then `requireTenant`: against the ticket's own tenant when it loads a ticket, against the tenant of the ticket a message is filed on when it reads a body or an attachment (through `messageOfAgent`), and against the tenant argument when it lists.
+Every public query, mutation and action below calls `requireStaff`. Being signed in is not enough: your customers can sign in too, so the caller needs a row in your `staff` table, and the tenant they work for comes from that row, never from an argument. The lists read that tenant. A function that loads a ticket then calls `requireTenant` with the ticket's own tenant, and one that reads a body or an attachment checks the tenant of the ticket the message is filed on (through `messageOfCaller`). `processAgain` is an action, which has no `ctx.db`, so it runs `requireStaff` as the internal query `staffOfCaller`.
 
-No tenant means the `tenant` in your `Email` options, on both sides: the component stores that default on every message that has no tenant of its own, and `listUnhandled` reads it when given none. So `requireTenant` fills the default in for the identity's claim and for the row's tenant or the argument before it compares them, and the lists read the tenant it returns. Without that, a claim-less identity would pass the check on a list but fail it on the tickets the list returns. A single-tenant app with no default has no tenant anywhere, and the check passes when the identity has no `tenant` claim.
+No tenant means the `tenant` in your `Email` options, on both sides: the component stores that default on every message that has no tenant of its own, and `listUnhandled` reads it when given none. So `requireStaff` fills the default in for a staff row with no tenant, and `requireTenant` does the same for a ticket's or a message's tenant before it compares them. Without that, a staff member with no tenant would see the tickets on a list but fail the check on each one. A single-tenant app with no default has no tenant anywhere, and the check passes.
 
 The tenant here is the one the component stored. With per-tenant webhook routes, or SES, that is the route's tenant. On one shared Resend account mounted with one account-level route, inbound mail arrives with no tenant (see [Tenants](../../README.md#tenants)); an app that serves several customers from such an account works out the tenant from the recipient address in its own code instead.
 
@@ -295,12 +319,14 @@ A list of tickets by status, one ticket with its messages, and the two fields th
 ```ts
 /** The newest tickets in one status. */
 export const tickets = query({
-  args: { tenant: v.optional(v.string()), status: vTicketStatus },
-  handler: async (ctx, { tenant, status }) => {
-    const scope = requireTenant(await requireAgent(ctx), tenant);
+  args: { status: vTicketStatus },
+  handler: async (ctx, { status }) => {
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("supportTickets")
-      .withIndex("by_status", (q) => q.eq("tenant", scope).eq("status", status))
+      .withIndex("by_status", (q) =>
+        q.eq("tenant", tenant).eq("status", status),
+      )
       .order("desc")
       .take(50);
   },
@@ -310,10 +336,10 @@ export const tickets = query({
 export const ticket = query({
   args: { ticketId: v.id("supportTickets") },
   handler: async (ctx, { ticketId }) => {
-    const agent = await requireAgent(ctx);
+    const { tenant } = await requireStaff(ctx);
     const ticket = await ctx.db.get(ticketId);
     if (!ticket) throw new Error("no such ticket");
-    requireTenant(agent, ticket.tenant);
+    requireTenant(tenant, ticket.tenant);
     const messages = await ctx.db
       .query("supportMessages")
       .withIndex("by_ticket", (q) => q.eq("ticketId", ticketId))
@@ -326,12 +352,12 @@ export const ticket = query({
 export const assign = mutation({
   args: { ticketId: v.id("supportTickets"), take: v.boolean() },
   handler: async (ctx, { ticketId, take }): Promise<void> => {
-    const agent = await requireAgent(ctx);
+    const { staff, tenant } = await requireStaff(ctx);
     const ticket = await ctx.db.get(ticketId);
     if (!ticket) throw new Error("no such ticket");
-    requireTenant(agent, ticket.tenant);
+    requireTenant(tenant, ticket.tenant);
     await ctx.db.patch(ticketId, {
-      assignee: take ? agent.subject : undefined,
+      assignee: take ? staff._id : undefined,
     });
   },
 });
@@ -340,16 +366,16 @@ export const assign = mutation({
 export const setStatus = mutation({
   args: { ticketId: v.id("supportTickets"), status: vTicketStatus },
   handler: async (ctx, { ticketId, status }): Promise<void> => {
-    const agent = await requireAgent(ctx);
+    const { tenant } = await requireStaff(ctx);
     const ticket = await ctx.db.get(ticketId);
     if (!ticket) throw new Error("no such ticket");
-    requireTenant(agent, ticket.tenant);
+    requireTenant(tenant, ticket.tenant);
     await ctx.db.patch(ticketId, { status });
   },
 });
 ```
 
-`assign` takes the ticket for the signed-in agent. To assign a ticket to someone else, check in your own users table that they are an agent of the same tenant first.
+`assign` takes the ticket for the signed-in agent, and any agent of the tenant can take or give back any of its tickets. To assign a ticket to someone else, check in your `staff` table that they work for the same tenant first.
 
 ## Replying in the thread
 
@@ -358,10 +384,10 @@ export const setStatus = mutation({
 export const reply = mutation({
   args: { ticketId: v.id("supportTickets"), text: v.string() },
   handler: async (ctx, { ticketId, text }): Promise<string> => {
-    const agent = await requireAgent(ctx);
+    const { staff, tenant } = await requireStaff(ctx);
     const ticket = await ctx.db.get(ticketId);
     if (!ticket) throw new Error("no such ticket");
-    requireTenant(agent, ticket.tenant);
+    requireTenant(tenant, ticket.tenant);
     // Answer the customer's latest verified message, never an unverified
     // one: its sender could be anyone who quoted the thread's Message-ID.
     const original = await mail.get(ctx, ticket.latestFromCustomer);
@@ -391,7 +417,7 @@ export const reply = mutation({
       messageId: id,
       direction: "outbound",
       from: "support@example.com",
-      agent: agent.subject,
+      agent: staff._id,
       verified: true,
       text,
       bodyByReference: false,
@@ -425,7 +451,7 @@ export const messageBody = query({
     ctx,
     { messageId },
   ): Promise<{ textUrl: string | null; htmlUrl: string | null }> => {
-    await messageOfAgent(ctx, messageId);
+    await messageOfCaller(ctx, messageId);
     const message = await mail.get(ctx, messageId);
     if (!message) throw new Error("the message is gone");
     return { textUrl: message.textUrl, htmlUrl: message.htmlUrl };
@@ -436,7 +462,7 @@ export const messageBody = query({
 export const attachmentLink = query({
   args: { messageId: v.string(), attachmentId: v.string() },
   handler: async (ctx, { messageId, attachmentId }): Promise<string | null> => {
-    const attachments = await messageOfAgent(ctx, messageId);
+    const attachments = await messageOfCaller(ctx, messageId);
     if (!attachments.includes(attachmentId)) {
       throw new Error("not an attachment of this message");
     }
@@ -445,9 +471,9 @@ export const attachmentLink = query({
 });
 ```
 
-Both take a component message id and authorise it with `messageOfAgent`: a message filed on a ticket goes through your own `supportMessages` row, its ticket and the ticket's tenant; any other message must be in the tenant's held queue, the same check `review` makes. So an agent reads only mail on a ticket of their tenant or held for their review, not any message of the tenant by guessing an id. Spam-folder rows keep the sender and subject only, so their bodies are not readable from the app.
+Both take a component message id and authorise it with `messageOfCaller`: a message filed on a ticket goes through your own `supportMessages` row, its ticket and the ticket's tenant; any other message must be in the tenant's held queue, the same check `review` makes. So an agent reads only mail on a ticket of their tenant or held for their review, not any message of the tenant by guessing an id. Spam-folder rows keep the sender and subject only, so their bodies are not readable from the app.
 
-`messageBody` returns the URLs that `get` gives for the stored text and cleaned HTML, so a query can check the ticket first. Use it for a message stored with `bodyByReference: true`, or to show the HTML. Either URL is `null` when there is no such body, or after `cleanup` removed it. To read the body with `inboundBody` instead, which needs an action, have the action run an internal query that does the same check through `messageOfAgent` before it calls `inboundBody`. The HTML is cleaned with an allow-list, but remote images are kept and flagged (`data-remote-image`): block them by default.
+`messageBody` returns the URLs that `get` gives for the stored text and cleaned HTML, so a query can check the ticket first. Use it for a message stored with `bodyByReference: true`, or to show the HTML. Either URL is `null` when there is no such body, or after `cleanup` removed it. To read the body with `inboundBody` instead, which needs an action, have the action run an internal query that does the same check through `messageOfCaller` before it calls `inboundBody`. The HTML is cleaned with an allow-list, but remote images are kept and flagged (`data-remote-image`): block them by default.
 
 `attachmentUrl` returns a URL that serves the file while it is stored, from the deployment's storage origin with the sender's content type, and the body URLs are the same kind. Treat them as secrets: anyone with one can fetch the file until `cleanup` deletes it, so hand them only to authorised users. Link to them, or show the HTML in a sandboxed frame; never open them on an origin that holds your session.
 
@@ -461,23 +487,19 @@ const QUEUE = 50;
 
 /** Mail held for a person: unhandled (no DMARC pass) or failed. */
 export const heldMail = query({
-  args: { tenant: v.optional(v.string()) },
-  handler: async (ctx, { tenant }) => {
-    const scope = requireTenant(await requireAgent(ctx), tenant);
-    return await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
+  args: {},
+  handler: async (ctx) => {
+    const { tenant } = await requireStaff(ctx);
+    return await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
   },
 });
 
 /** A person's decision on a held message: open a ticket, or spam. */
 export const review = mutation({
-  args: {
-    tenant: v.optional(v.string()),
-    inboundId: v.string(),
-    outcome: vOutcome,
-  },
-  handler: async (ctx, { tenant, inboundId, outcome }): Promise<void> => {
-    const scope = requireTenant(await requireAgent(ctx), tenant);
-    const held = await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
+  args: { inboundId: v.string(), outcome: vOutcome },
+  handler: async (ctx, { inboundId, outcome }): Promise<void> => {
+    const { tenant } = await requireStaff(ctx);
+    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
     const row = held.find((r) => r.id === inboundId);
     if (!row?.messageId) throw new Error("not a held message of this tenant");
     const messageId = row.messageId;
@@ -492,10 +514,13 @@ export const review = mutation({
 
 /** Run a held message through `onInbound` again, after `review`. */
 export const processAgain = action({
-  args: { tenant: v.optional(v.string()), inboundId: v.string() },
-  handler: async (ctx, { tenant, inboundId }) => {
-    const scope = requireTenant(await requireAgent(ctx), tenant);
-    const held = await mail.listUnhandled(ctx, { tenant: scope, limit: QUEUE });
+  args: { inboundId: v.string() },
+  handler: async (ctx, { inboundId }) => {
+    const { tenant }: Caller = await ctx.runQuery(
+      internal.guides.supportDesk.staffOfCaller,
+      {},
+    );
+    const held = await mail.listUnhandled(ctx, { tenant, limit: QUEUE });
     if (!held.some((r) => r.id === inboundId)) {
       throw new Error("not a held message of this tenant");
     }
@@ -505,12 +530,12 @@ export const processAgain = action({
 
 /** The spam folder, newest first. */
 export const spam = query({
-  args: { tenant: v.optional(v.string()) },
-  handler: async (ctx, { tenant }) => {
-    const scope = requireTenant(await requireAgent(ctx), tenant);
+  args: {},
+  handler: async (ctx) => {
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("supportSpam")
-      .withIndex("by_tenant", (q) => q.eq("tenant", scope))
+      .withIndex("by_tenant", (q) => q.eq("tenant", tenant))
       .order("desc")
       .take(50);
   },

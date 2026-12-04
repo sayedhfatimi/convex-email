@@ -14,7 +14,7 @@ Every code block here is copied from [`example/convex/guides/teamInbox.ts`](../.
 
 You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your inbox domain (see [What your app writes](../../README.md#what-your-app-writes), [Tenants](../../README.md#tenants), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `httpRouter`, `Auth` and `GenericDatabaseReader` from `convex/server`. In your app, put the code in `convex/teamInbox.ts`, add the three tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericId<"inboxMessages">` is `Id<"inboxMessages">`).
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `httpRouter`, `Auth` and `GenericDatabaseReader` from `convex/server`. In your app, put the code in `convex/teamInbox.ts`, add the four tables (the three below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericId<"inboxMessages">` is `Id<"inboxMessages">`).
 
 ## Two set-ups
 
@@ -289,18 +289,32 @@ In set-up (a), keep `listUnhandled` and `retryInbound` for your own operators, n
 
 ## Auth and tenants
 
-The component's `get`, `inboundBody` and `attachmentUrl` take bare ids, and the component has no notion of users. Your public functions decide who may see what. These two helpers stand in for your own rules:
+The component's `get`, `inboundBody` and `attachmentUrl` take bare ids, and the component has no notion of users. Your public functions decide who may see what. A `staff` table of your own and two helpers stand in for your own rules:
 
 ```ts
-/** Your app's rule for members: here, a `tenant` claim on the identity. */
-async function requireMember(ctx: { auth: Auth }): Promise<string> {
+/** Who may work a tenant's inbox. Add it to `defineSchema` as `staff`. */
+export const staff = defineTable({
+  tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
+  tenant: v.string(), // the tenant whose inbox they work
+}).index("by_token", ["tokenIdentifier"]);
+
+/** Your app's rule for members: a row in your `staff` table. */
+async function requireStaff(ctx: {
+  auth: Auth;
+  db: GenericDatabaseReader<DataModel>;
+}): Promise<{ staff: Doc<"staff">; tenant: string }> {
   const identity = await ctx.auth.getUserIdentity();
   if (!identity) throw new Error("not signed in");
-  const tenant = identity.tenant;
-  if (typeof tenant !== "string" || tenant === "") {
-    throw new Error("not a member of a tenant");
-  }
-  return tenant;
+  // Signed in is not enough: your tenants' customers can sign in too.
+  const staff = await ctx.db
+    .query("staff")
+    .withIndex("by_token", (q) =>
+      q.eq("tokenIdentifier", identity.tokenIdentifier),
+    )
+    .unique();
+  if (!staff) throw new Error("not a member of a tenant");
+  // The tenant comes from your row, never from an argument or a claim.
+  return { staff, tenant: staff.tenant };
 }
 
 /** A row of the caller's tenant: the only way to a message's contents. */
@@ -308,7 +322,7 @@ async function rowOfCaller(
   ctx: { auth: Auth; db: GenericDatabaseReader<DataModel> },
   rowId: GenericId<"inboxMessages">,
 ): Promise<Doc<"inboxMessages">> {
-  const tenant = await requireMember(ctx);
+  const { tenant } = await requireStaff(ctx);
   const row = await ctx.db.get(rowId);
   // The same error for another tenant's row as for none at all.
   if (!row || row.tenant !== tenant) throw new Error("no such message");
@@ -316,11 +330,11 @@ async function rowOfCaller(
 }
 ```
 
-Every public query and mutation below calls `requireMember`. The lists read only the caller's tenant, from an index that starts with it. Everything else takes a row id and loads it with `rowOfCaller`, which compares the row's tenant with the caller's, and reaches the component's message only through that row's `messageId`.
+Every public query and mutation below calls `requireStaff`. Being signed in is not enough, and neither is a `tenant` claim on the identity: the caller needs a row in your `staff` table, and their tenant comes from that row, never from an argument. The lists read only the caller's tenant, from an index that starts with it. Everything else takes a row id and loads it with `rowOfCaller`, which compares the row's tenant with the caller's, and reaches the component's message only through that row's `messageId`.
 
 Never authorise a read with the `tenant` that `get` returns. In set-up (a) it is unset for most mail, and for an adopted reply it is the adopted tenant, which may not be the tenant the row was filed for. A function that passed a client's component message id straight to `get` or `attachmentUrl` would let any member read any tenant's message; one that takes a row id and checks the row's tenant does not.
 
-If your users can belong to several tenants, take the tenant as an argument and check membership in your own table instead of reading one claim.
+If a person can work for several tenants, one `staff` row per person no longer fits. Keep a row per membership, store the tenant they are working in on your own record of them when they switch (after checking the membership), and read it from there, not from an argument a client can change.
 
 ## The team's screens
 
@@ -331,7 +345,7 @@ The inbox, one thread, the body of a message and its attachments:
 export const inbox = query({
   args: {},
   handler: async (ctx) => {
-    const tenant = await requireMember(ctx);
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("inboxMessages")
       .withIndex("by_tenant", (q) => q.eq("tenant", tenant))
@@ -344,7 +358,7 @@ export const inbox = query({
 export const thread = query({
   args: { threadId: v.string() },
   handler: async (ctx, { threadId }) => {
-    const tenant = await requireMember(ctx);
+    const { tenant } = await requireStaff(ctx);
     return await ctx.db
       .query("inboxMessages")
       .withIndex("by_thread", (q) =>
