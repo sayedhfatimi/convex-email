@@ -10,11 +10,15 @@ import {
   resetAdaptersForTesting,
   setAdapterForTesting,
 } from "../adapters/registry.js";
+import type { RuntimeConfig } from "../shared/types.js";
 import { signUnsubToken } from "../shared/unsubToken.js";
 import { register } from "../test.js";
 import { Email, type EmailOptions } from "./index.js";
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
+
+const runtimeConfig = (mail: Email) =>
+  (mail as unknown as { config: () => Promise<RuntimeConfig> }).config();
 
 const credentials = makeFunctionReference<"action", Record<string, never>>(
   "credentials:get",
@@ -149,14 +153,7 @@ describe("Email", () => {
       credentials,
       inboundFetchRate,
     });
-    const config = await t.run(
-      async () =>
-        await (
-          mail as unknown as {
-            config: () => Promise<{ inboundFetchRate?: unknown }>;
-          }
-        ).config(),
-    );
+    const config = await t.run(async () => await runtimeConfig(mail));
     expect(config.inboundFetchRate).toEqual(inboundFetchRate);
   });
 
@@ -210,10 +207,7 @@ describe("Email", () => {
     const buf = readFileSync(
       new URL("../../test/fixtures/multipart-attachment.eml", import.meta.url),
     );
-    const config = await t.run(
-      async () =>
-        await (mail as unknown as { config: () => Promise<never> }).config(),
-    );
+    const config = await t.run(async () => await runtimeConfig(mail));
     await t.action(component.inbound.receiveRaw, {
       config,
       mime: buf.buffer.slice(
@@ -259,10 +253,7 @@ describe("Email", () => {
     };
     const mail = new Email(component, { ...options, tenant: "t1" });
     const other = new Email(component, { ...options, tenant: "t2" });
-    const config = await t.run(
-      async () =>
-        await (mail as unknown as { config: () => Promise<never> }).config(),
-    );
+    const config = await t.run(async () => await runtimeConfig(mail));
     const inboundId = await t.action(component.inbound.receiveRaw, {
       config,
       mime: new TextEncoder().encode(

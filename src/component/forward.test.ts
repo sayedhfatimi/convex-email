@@ -10,7 +10,7 @@ import {
   resetAdaptersForTesting,
   setAdapterForTesting,
 } from "../adapters/registry.js";
-import { FORWARD_SEPARATOR } from "../shared/forward.js";
+import { composeForward, FORWARD_SEPARATOR } from "../shared/forward.js";
 import type {
   Capabilities,
   OutboundPayload,
@@ -23,6 +23,11 @@ import type { Doc, Id } from "./_generated/dataModel.js";
 import type { MutationCtx } from "./_generated/server.js";
 import schema from "./schema.js";
 import { enqueueMessage, type ForwardPlan, type SendInput } from "./send.js";
+
+vi.mock("../shared/forward.js", async (orig) => {
+  const m = await orig<typeof import("../shared/forward.js")>();
+  return { ...m, composeForward: vi.fn(m.composeForward) };
+});
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
 const componentModules = import.meta.glob("./**/*.*s");
@@ -801,19 +806,14 @@ describe("delivery composes a forward's body", () => {
     const s = await setup({}, [{ ok: false, retryable: true, error: "429" }]);
     const inbound = await s.receive();
     const baseline = (await s.blobs()).length;
-    // Reading a file's text is how a composition reads the original and the
-    // note, and how a send reads the body. Compose once (original + note) and
-    // send twice is 2 + 2 reads; composing again on the retry would add 2.
-    const reads = vi.spyOn(Blob.prototype, "text");
+    vi.mocked(composeForward).mockClear();
     const r = await s.forward({ inbound, note: { text: "hello" } });
     await s.drain();
-    const textReads = reads.mock.calls.length;
-    reads.mockRestore();
     expect(s.fake.sent).toHaveLength(2);
     expect(s.fake.sent[1]?.text).toBe(s.fake.sent[0]?.text);
     const m = await s.get(r.messageId);
     expect(m.status).toBe("sent");
-    expect(textReads).toBe(4);
+    expect(vi.mocked(composeForward)).toHaveBeenCalledTimes(1);
     // Only the composed text is new: the note blob is gone, nothing leaked.
     expect((await s.blobs()).length).toBe(baseline + 1);
     expect(await s.blobExists(m.textStorageId as string)).toBe(true);
