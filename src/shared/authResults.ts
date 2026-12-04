@@ -24,7 +24,13 @@ export function toVerdict(value: unknown): Verdict | undefined {
   return VERDICTS.has(v) ? (v as Verdict) : undefined;
 }
 
-const RESULT = /^(spf|dkim|dmarc)(?:\/\d+)?\s*=\s*([A-Za-z]+)(?![^\s])/i;
+/**
+ * Whitespace is ASCII space, tab, CR and LF only (RFC 5322 folding), never
+ * `\s`: that also matches NBSP and other Unicode spaces, which a sender could
+ * use to make a clause look different to us than to the verifying server.
+ */
+const RESULT =
+  /^(spf|dkim|dmarc)(?:\/\d+)?[ \t\r\n]*=[ \t\r\n]*([A-Za-z]+)(?![^ \t\r\n])/i;
 
 /**
  * Parse an Authentication-Results header (RFC 8601). The header is tokenised
@@ -40,7 +46,7 @@ export function parseAuthenticationResults(header: string | undefined): {
   const out: { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict } = {};
   if (!header) return out;
   for (const clause of splitClauses(header).slice(1)) {
-    const match = RESULT.exec(clause.trim());
+    const match = RESULT.exec(clause.replace(/^[ \t\r\n]+/, ""));
     if (!match) continue;
     const method = (match[1] as string).toLowerCase() as
       | "spf"
@@ -54,8 +60,9 @@ export function parseAuthenticationResults(header: string | undefined): {
 
 /**
  * Split on `;` outside quotes and comments. Comments become a space; a quoted
- * string becomes a single opaque placeholder. An unterminated quote or comment
- * ends the scan there: nothing after the opener is trusted (fail closed).
+ * string becomes a single opaque placeholder. A clause cut off by an
+ * unterminated quote or comment is dropped whole (not even its leading part is
+ * trusted); clauses completed before it still count.
  */
 function splitClauses(s: string): string[] {
   const clauses: string[] = [];
@@ -89,6 +96,6 @@ function splitClauses(s: string): string[] {
       cur = "";
     } else cur += c;
   }
-  clauses.push(cur);
+  if (!inQuote && depth === 0) clauses.push(cur);
   return clauses;
 }
