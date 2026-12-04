@@ -584,6 +584,34 @@ describe("hardening", () => {
     expect(m.providerId).toBe("p-late");
   });
 
+  test("finish with a null result leaves a requeued message queued", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "x" },
+      { ok: true, providerId: "p2" },
+    ]);
+    const r = await send();
+    await drain();
+    expect((await get(r.messageId)).status).toBe("failed");
+    await t.mutation(email.send.retry, { messageId: r.messageId as never });
+    expect((await get(r.messageId)).status).toBe("queued");
+    await t.run(async (ctx) => {
+      await ctx.runMutation(
+        (email as unknown as { deliver: { finish: never } }).deliver.finish,
+        {
+          workId: "w",
+          context: { messageId: r.messageId },
+          result: { kind: "success", returnValue: null },
+        } as never,
+      );
+    });
+    expect((await get(r.messageId)).status).toBe("queued");
+    await drain();
+    expect(await get(r.messageId)).toMatchObject({
+      status: "sent",
+      providerId: "p2",
+    });
+  });
+
   test("a run that ends with no recordable result leaves the message failed and ambiguous, never sending", async () => {
     // A number, so every `record` call fails argument validation.
     const { t, email, fake, send, get, drain } = await setup([
