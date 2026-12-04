@@ -42,12 +42,12 @@ describe("generated component API", () => {
     const stale: string[] = [];
     let entries = 0;
     for (const blockMatch of generated.matchAll(
-      /\n    (\w+): \{([\s\S]*?)\n    \};/g,
+      /\n {4}(\w+): \{([\s\S]*?)\n {4}\};/g,
     )) {
       const [, module, body] = blockMatch;
       const source = sources[`./${module}.ts`];
       for (const m of (body as string).matchAll(
-        /\n      (\w+): FunctionReference<\s*"(query|mutation|action)"/g,
+        /\n {6}(\w+): FunctionReference<\s*"(query|mutation|action)"/g,
       )) {
         entries++;
         const [, name, kind] = m;
