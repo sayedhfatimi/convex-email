@@ -88,7 +88,10 @@ export type ForwardInput = {
   to: string | string[];
   cc?: string | string[];
   bcc?: string | string[];
-  /** Defaults to the original's Reply-To, else its From. */
+  /**
+   * Defaults to the original's Reply-To, else its From; invalid addresses
+   * are dropped, and it is left unset when none is valid.
+   */
   replyTo?: string | string[];
   /** Defaults to "Fwd: " + the original subject. */
   subject?: string;
@@ -250,7 +253,8 @@ export class Email {
    * leaves them off); files that would push the message past the provider's
    * size limits are left off and listed in the body. The default subject is
    * "Fwd: " plus the original subject, and the default Reply-To is the
-   * original sender.
+   * original's Reply-To, else its From (invalid addresses are dropped; unset
+   * when none is valid).
    *
    * Throws for a non-inbound message, a message from another tenant, a
    * message whose body `cleanup` already removed, or an original too large
