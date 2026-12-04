@@ -5,6 +5,7 @@ import {
   normalizeAddress,
   parseAddressList,
 } from "../shared/address.js";
+import { hasControl, noControl } from "../shared/control.js";
 import { oneLine } from "../shared/forward.js";
 import { buildReferences, generateMessageId } from "../shared/threading.js";
 import type { MessageStatus, RuntimeConfig } from "../shared/types.js";
@@ -68,21 +69,6 @@ const MAX_LINE = 998;
 const MAX_HEADERS = 50;
 const MAX_TAGS = 50;
 const MAX_RECIPIENTS = 100;
-
-/** CR, LF and other control characters (tab only where `allowTab`). */
-function hasControl(value: string, allowTab = false): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if ((c < 32 && !(allowTab && c === 9)) || c === 127) return true;
-  }
-  return false;
-}
-
-function noControl(label: string, value: string, allowTab = false) {
-  if (hasControl(value, allowTab)) {
-    throw new Error(`${label} must not contain control characters`);
-  }
-}
 
 /**
  * One `@` with a non-empty local part and domain; no control character,
@@ -466,7 +452,8 @@ export async function enqueueMessage(
       messageId,
       tenant,
       storageId: copy.storageId,
-      // Copied from a stranger's MIME: made one line, as `send` does.
+      // Copied from a stranger's MIME, so made one line here; `store` and
+      // `register` refuse such metadata from the app instead.
       filename: oneLine(copy.filename),
       contentType: oneLine(copy.contentType),
       size: copy.size,

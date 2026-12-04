@@ -1,7 +1,21 @@
 import { v } from "convex/values";
+import { noControl } from "../shared/control.js";
 import { vDisposition } from "../shared/validators.js";
 import type { Doc } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
+
+/** The metadata becomes MIME header values: one line, no tabs. */
+function checkMetadata(m: {
+  filename: string;
+  contentType: string;
+  contentId?: string;
+}) {
+  noControl("attachment: filename", m.filename);
+  noControl("attachment: contentType", m.contentType);
+  if (m.contentId !== undefined) {
+    noControl("attachment: contentId", m.contentId);
+  }
+}
 
 /**
  * Delete an attachment row, and its file only when no other row uses it: a
@@ -34,6 +48,8 @@ export const store = mutation({
   },
   returns: v.id("attachments"),
   handler: async (ctx, args) => {
+    // Before the bytes are stored, so a refusal leaves no file behind.
+    checkMetadata(args);
     const storageId = await ctx.storage.store(
       new Blob([args.bytes], { type: args.contentType }),
     );
@@ -70,6 +86,10 @@ export const register = mutation({
   handler: async (ctx, args) => {
     const meta = await ctx.db.system.get("_storage", args.storageId);
     if (!meta) throw new Error("attachment: no such stored file");
+    // The upload request set `meta.contentType`, so the resolved type is checked.
+    const contentType =
+      args.contentType ?? meta.contentType ?? "application/octet-stream";
+    checkMetadata({ ...args, contentType });
     const taken = await ctx.db
       .query("attachments")
       .withIndex("by_storageId", (q) => q.eq("storageId", args.storageId))
@@ -78,8 +98,7 @@ export const register = mutation({
     return await ctx.db.insert("attachments", {
       storageId: args.storageId,
       filename: args.filename,
-      contentType:
-        args.contentType ?? meta.contentType ?? "application/octet-stream",
+      contentType,
       size: meta.size,
       tenant: args.tenant,
       contentId: args.contentId,
