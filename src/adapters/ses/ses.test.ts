@@ -980,6 +980,20 @@ describe("fetchInbound", () => {
     );
   });
 
+  test("a failed inbound fetch cancels its body", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    fetchMock.mockResolvedValue(new Response(body, { status: 403 }));
+    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+      "SES inbound fetch failed (403)",
+    );
+    expect(cancelled).toBe(true);
+  });
+
   test("a network error is a fixed message", async () => {
     fetchMock.mockRejectedValue(new Error(creds.secretAccessKey));
     await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(

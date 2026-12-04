@@ -883,34 +883,37 @@ describe("fetchInbound", () => {
     ).rejects.toThrow(/^Resend receiving fetch failed$/);
   });
 
-  test("a hex or exponent size string counts as unknown", async () => {
-    route({
-      "https://api.resend.com/emails/receiving/7f80fedd-dca4-4a01-a8c2-565f10d6cfc4":
-        () =>
+  test.each(["1e9", "0xFFFFFFFF"])(
+    "a size string %s counts as unknown",
+    async (size) => {
+      route({
+        "https://api.resend.com/emails/receiving/7f80fedd-dca4-4a01-a8c2-565f10d6cfc4":
+          () =>
+            jsonResponse({
+              ...receivingEmail,
+              attachments: [
+                {
+                  id: "a1",
+                  filename: "a1.bin",
+                  content_type: "application/octet-stream",
+                  size,
+                },
+              ],
+            }),
+        [attUrl("a1")]: () =>
           jsonResponse({
-            ...receivingEmail,
-            attachments: [
-              {
-                id: "a1",
-                filename: "a1.bin",
-                content_type: "application/octet-stream",
-                size: "1e9",
-              },
-            ],
+            ...receivingAttachment,
+            id: "a1",
+            size: 1,
+            download_url: cdn("a1"),
           }),
-      [attUrl("a1")]: () =>
-        jsonResponse({
-          ...receivingAttachment,
-          id: "a1",
-          size: 1,
-          download_url: cdn("a1"),
-        }),
-      [cdn("a1")]: () => new Response("x"),
-    });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
-    expect(parsed.attachments).toHaveLength(1);
-    expect(parsed.truncated).toBeUndefined();
-  });
+        [cdn("a1")]: () => new Response("x"),
+      });
+      const parsed = await resendAdapter.fetchInbound(creds, notification);
+      expect(parsed.attachments).toHaveLength(1);
+      expect(parsed.truncated).toBeUndefined();
+    },
+  );
 
   test("stops after 100 attachments and flags truncated", async () => {
     const ids = Array.from({ length: 101 }, (_, i) => `a${i}`);

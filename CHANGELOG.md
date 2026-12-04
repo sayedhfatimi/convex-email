@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Stored error text also redacts lower-case percent-encoded, doubly JSON-escaped and mid-value base64 or base64url echoes of a credential (for example inside a Basic auth header) for credentials of 8 or more characters (shorter ones are redacted only verbatim), and hides signed URLs whatever their scheme's case or when JSON-escaped.
+- `Authentication-Results` (read only with `trustedAuthServIds`) no longer treats a non-breaking space as a separator, and a clause cut off by an unterminated comment or quote can no longer report `pass` (before, a pass ahead of the opener counted); a failure there still counts. CRLF-folded headers still parse.
+
+### Fixed
+
+- Plain text derived from HTML keeps a link's URL on the line of a block the link wraps.
+- A declared-length inbound download (an SES message, a Resend attachment) is read into one buffer, about halving peak memory, and attachments parsed from MIME are no longer copied a second time.
+- An oversize download whose stream cancel fails is now treated as too big rather than as a fetch error: a Resend attachment is skipped and the message marked truncated, and an oversize SNS signing certificate is rejected instead of answered with a retryable error.
+- A `Content-Length` that is not plain digits is ignored rather than trusted, and an all-digit value beyond the safe integer range counts as over the cap.
+
 ## 0.1.5 — 2026-12-04
 
 Upgrade note: `vInboundForApp` gains `deliveredTo` and `parent.threadId`, so an `onInbound` declared with `args: vInboundForApp` needs no change. If your `onInbound` uses a hand-written validator instead, add both fields before you upgrade: Convex rejects the unknown fields, so every Resend and SES message fails the handler's argument validation and stays unhandled until the validator is updated. Then run `retryInbound` on those messages.

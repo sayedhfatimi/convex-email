@@ -93,14 +93,43 @@ describe("parseAuthenticationResults", () => {
         dmarc: "pass",
       });
     });
-    it("fails closed on an unterminated quote or comment", () => {
-      expect(
-        parseAuthenticationResults('mx; spf=fail smtp.mailfrom="x; dmarc=pass'),
-      ).toEqual({ spf: "fail" });
-      expect(parseAuthenticationResults("mx; spf=fail (x; dmarc=pass")).toEqual(
-        { spf: "fail" },
+    it("a non-breaking space does not separate method and verdict", () => {
+      expect(parseAuthenticationResults("mx; spf\u00a0=\u00a0pass")).toEqual(
+        {},
       );
-      expect(parseAuthenticationResults('mx; "dmarc=pass')).toEqual({});
+      expect(parseAuthenticationResults("mx; spf=pass\u00a0x")).toEqual({});
+      expect(parseAuthenticationResults("mx;\u00a0spf=pass")).toEqual({});
+    });
+    it("a clause cut off by an unterminated quote or comment can fail but never pass", () => {
+      const parse = parseAuthenticationResults;
+      expect(parse('mx; spf=fail smtp.mailfrom="x; dmarc=pass')).toEqual({
+        spf: "fail",
+      });
+      expect(parse("mx; spf=fail (x; dmarc=pass")).toEqual({ spf: "fail" });
+      expect(parse('mx; "dmarc=pass')).toEqual({});
+      expect(parse("mx; dkim=pass; spf=fail (x")).toEqual({
+        dkim: "pass",
+        spf: "fail",
+      });
+      expect(parse("mx; spf=pass (unterminated")).toEqual({});
+      expect(parse('mx; dmarc=pass header.from="a')).toEqual({});
+      expect(
+        parse("mx; spf=fail smtp.mailfrom=a(b@x; dkim=pass; dmarc=pass"),
+      ).toEqual({ spf: "fail" });
+    });
+    it("parses a CRLF-folded header", () => {
+      expect(
+        parseAuthenticationResults(
+          "mx.example.com;\r\n\tspf=pass smtp.mailfrom=a.example;\r\n dkim=pass\r\n header.d=a.example; dmarc=\r\n pass",
+        ),
+      ).toEqual({ spf: "pass", dkim: "pass", dmarc: "pass" });
+    });
+    it("keeps an escaped quote inside a quoted value opaque", () => {
+      expect(
+        parseAuthenticationResults(
+          'mx; spf=fail smtp.mailfrom="a\\"; dmarc=pass"; dkim=pass',
+        ),
+      ).toEqual({ spf: "fail", dkim: "pass" });
     });
     it("yields nothing for a none clause and ignores the authserv-id clause", () => {
       expect(parseAuthenticationResults("mx.example.com; none")).toEqual({});

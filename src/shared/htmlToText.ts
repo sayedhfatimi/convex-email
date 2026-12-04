@@ -193,7 +193,11 @@ export function htmlToText(html: string): string {
           if (done && LINK_HREF.test(done.href)) {
             const text = flat(done.text);
             if (text && (done.over || bare(text) !== bare(done.href))) {
+              // Stay on the line of the link's last text, then owe the break again.
+              const pending = owed;
+              owed = 0;
               write(` [${done.href}]`);
+              owe(pending);
             }
           }
         }
