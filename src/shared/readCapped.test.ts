@@ -80,6 +80,13 @@ describe("readCapped", () => {
     expect(state.pulls).toBeLessThanOrEqual(1);
   });
 
+  it("a declared length beyond the safe integer range is null without reading", async () => {
+    const { res, state } = respond(three(), "99999999999999999999");
+    expect(await readCapped(res, 100)).toBeNull();
+    expect(state.cancelled).toBe(true);
+    expect(state.pulls).toBeLessThanOrEqual(1);
+  });
+
   it("a stream that passes the cap is null and cancelled", async () => {
     const { res, state } = respond(three());
     expect(await readCapped(res, 10)).toBeNull();

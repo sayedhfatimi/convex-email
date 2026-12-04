@@ -1,9 +1,12 @@
-/** Content-Length as a byte count; undefined unless it is plain decimal digits. */
+/**
+ * Content-Length as a byte count; undefined unless it is plain decimal digits.
+ * Digits beyond the safe integer range are infinitely over any cap.
+ */
 function declaredLength(res: Response): number | undefined {
   const raw = res.headers.get("content-length")?.trim();
   if (raw === undefined || !/^\d+$/.test(raw)) return undefined;
   const n = Number(raw);
-  return Number.isSafeInteger(n) ? n : undefined;
+  return Number.isSafeInteger(n) ? n : Number.POSITIVE_INFINITY;
 }
 
 /**
