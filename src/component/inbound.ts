@@ -34,6 +34,7 @@ import {
 } from "./_generated/server.js";
 import { getConfig } from "./config.js";
 import { cleanError, fetchCredentials, secretStrings } from "./credentials.js";
+import { fetchRate, reserve } from "./rateLimit.js";
 import { vInboundProvider, vInboundState } from "./schema.js";
 
 /** Its own lane: a slow or failing app handler never delays a send. */
@@ -240,18 +241,32 @@ async function contentHash(p: ParsedInbound): Promise<string> {
   return hex(await crypto.subtle.digest("SHA-256", data));
 }
 
-function enqueueProcess(
+/**
+ * Queue `process` for a row. A provider fetch first takes a slot from that
+ * provider's budget, no earlier than `wait`, and is queued to start at it:
+ * deferred, never dropped, and not counted as an attempt.
+ */
+async function enqueueProcess(
   ctx: MutationCtx,
-  inboundId: Id<"inbound">,
-  runAfter?: number,
+  row: Pick<Doc<"inbound">, "_id" | "provider">,
+  wait?: number,
 ): Promise<unknown> {
-  return callbacks.enqueueAction(
+  let runAfter = wait;
+  if (row.provider !== "raw") {
+    const rate = fetchRate(await getConfig(ctx), row.provider);
+    if (rate) {
+      const now = Date.now();
+      const start = await reserve(ctx, row.provider, rate, now + (wait ?? 0));
+      runAfter = start > now ? start - now : undefined;
+    }
+  }
+  return await callbacks.enqueueAction(
     ctx,
     internal.inbound.process,
-    { inboundId },
+    { inboundId: row._id },
     {
       onComplete: internal.inbound.processed,
-      context: { inboundId },
+      context: { inboundId: row._id },
       ...(runAfter === undefined ? {} : { runAfter }),
     },
   );
@@ -286,7 +301,7 @@ export const accept = internalMutation({
       notification,
       state: "received",
     });
-    await enqueueProcess(ctx, inboundId);
+    await enqueueProcess(ctx, { _id: inboundId, provider });
     return { created: true };
   },
 });
@@ -308,7 +323,7 @@ export const acceptRaw = internalMutation({
       verdicts,
       state: "received",
     });
-    await enqueueProcess(ctx, inboundId);
+    await enqueueProcess(ctx, { _id: inboundId, provider: "raw" });
     return inboundId;
   },
 });
@@ -548,7 +563,7 @@ export const fetchFailed = internalMutation({
     }
     await ctx.db.patch(inboundId, { attempts: attempts + 1 });
     // Through the pool, so its onComplete covers a run that dies outside try.
-    await enqueueProcess(ctx, inboundId, wait);
+    await enqueueProcess(ctx, row, wait);
     return null;
   },
 });
@@ -1079,7 +1094,7 @@ export const requeue = internalMutation({
       failure: undefined,
       attempts: 0,
     });
-    await enqueueProcess(ctx, id);
+    await enqueueProcess(ctx, row);
     return null;
   },
 });

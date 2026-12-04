@@ -255,6 +255,12 @@ export type MessageStatus =
   | "rejected";
 
 /**
+ * A provider fetch budget: `perSecond` fetches a second on average, with up to
+ * `burst` (default 1) at once.
+ */
+export type FetchRate = { perSecond: number; burst?: number };
+
+/**
  * Per-call runtime configuration the client passes to the component. It never
  * carries credentials: those come from the `credentialsHandle` callback.
  * Function handles are strings.
@@ -278,4 +284,9 @@ export type RuntimeConfig = {
    * that added the header). Without a match no header verdicts are recorded.
    */
   trustedAuthServIds?: string[];
+  /** Inbound fetch budget per provider; `false` turns it off. */
+  inboundFetchRate?: {
+    resend?: FetchRate | false;
+    ses?: FetchRate | false;
+  };
 };

@@ -9,6 +9,7 @@ import type {
   CredentialPurpose,
   EventForApp,
   EventType,
+  FetchRate,
   InboundForApp,
   InboundNotification,
   MessageStatus,
@@ -34,6 +35,7 @@ import {
   type vCredentialPurpose,
   type vEventForApp,
   type vEventType,
+  type vFetchRate,
   type vInboundForApp,
   vInboundNotification,
   type vMessageStatus,
@@ -86,6 +88,7 @@ type _TypeChecks = [
   Expect<Equal<Infer<typeof vAdapterOptions>, AdapterOptions>>,
   Expect<Equal<Infer<typeof vMessageStatus>, MessageStatus>>,
   Expect<Equal<Infer<typeof vRuntimeConfig>, RuntimeConfig>>,
+  Expect<Equal<Infer<typeof vFetchRate>, FetchRate | false>>,
 ];
 
 const outbound = {

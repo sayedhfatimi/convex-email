@@ -77,6 +77,68 @@ describe("Email", () => {
     ).not.toThrow();
   });
 
+  test("constructor rejects an invalid inboundFetchRate", () => {
+    const component = register(convexTest(appSchema, appModules));
+    const base = {
+      providers: ["resend" as const, "ses" as const],
+      sendVia: "resend" as const,
+      credentials,
+    };
+    for (const resend of [
+      { perSecond: 0 },
+      { perSecond: -1 },
+      { perSecond: Number.NaN },
+      { perSecond: Number.POSITIVE_INFINITY },
+      { perSecond: 1, burst: 1.5 },
+      { perSecond: 1, burst: 0 },
+    ]) {
+      expect(
+        () => new Email(component, { ...base, inboundFetchRate: { resend } }),
+      ).toThrow(/inboundFetchRate\.resend/);
+    }
+    expect(
+      () =>
+        new Email(component, {
+          ...base,
+          inboundFetchRate: { ses: { perSecond: 0 } },
+        }),
+    ).toThrow(/inboundFetchRate\.ses/);
+    expect(
+      () =>
+        new Email(component, { ...base, inboundFetchRate: { resend: false } }),
+    ).not.toThrow();
+    expect(
+      () =>
+        new Email(component, {
+          ...base,
+          inboundFetchRate: { ses: { perSecond: 10, burst: 5 } },
+        }),
+    ).not.toThrow();
+  });
+
+  test("config() carries inboundFetchRate through unchanged", async () => {
+    const t = convexTest(appSchema, appModules);
+    const inboundFetchRate = {
+      resend: { perSecond: 2, burst: 3 },
+      ses: false as const,
+    };
+    const mail = new Email(register(t), {
+      providers: ["resend", "ses"],
+      sendVia: "resend",
+      credentials,
+      inboundFetchRate,
+    });
+    const config = await t.run(
+      async () =>
+        await (
+          mail as unknown as {
+            config: () => Promise<{ inboundFetchRate?: unknown }>;
+          }
+        ).config(),
+    );
+    expect(config.inboundFetchRate).toEqual(inboundFetchRate);
+  });
+
   test("testMode defaults to true: a send with no options is `test`", async () => {
     vi.useFakeTimers();
     resetScript();

@@ -72,6 +72,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             adapterOptions: { resend?: { ownDomains: Array<string> } };
             credentialsHandle: string;
             defaultTenant?: string;
+            inboundFetchRate?: {
+              resend?: { burst?: number; perSecond: number } | false;
+              ses?: { burst?: number; perSecond: number } | false;
+            };
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;
@@ -150,6 +154,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             adapterOptions: { resend?: { ownDomains: Array<string> } };
             credentialsHandle: string;
             defaultTenant?: string;
+            inboundFetchRate?: {
+              resend?: { burst?: number; perSecond: number } | false;
+              ses?: { burst?: number; perSecond: number } | false;
+            };
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;
@@ -355,6 +363,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             adapterOptions: { resend?: { ownDomains: Array<string> } };
             credentialsHandle: string;
             defaultTenant?: string;
+            inboundFetchRate?: {
+              resend?: { burst?: number; perSecond: number } | false;
+              ses?: { burst?: number; perSecond: number } | false;
+            };
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;
@@ -469,6 +481,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             adapterOptions: { resend?: { ownDomains: Array<string> } };
             credentialsHandle: string;
             defaultTenant?: string;
+            inboundFetchRate?: {
+              resend?: { burst?: number; perSecond: number } | false;
+              ses?: { burst?: number; perSecond: number } | false;
+            };
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;
@@ -521,6 +537,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             adapterOptions: { resend?: { ownDomains: Array<string> } };
             credentialsHandle: string;
             defaultTenant?: string;
+            inboundFetchRate?: {
+              resend?: { burst?: number; perSecond: number } | false;
+              ses?: { burst?: number; perSecond: number } | false;
+            };
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;

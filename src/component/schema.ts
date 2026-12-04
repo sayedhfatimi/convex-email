@@ -5,6 +5,7 @@ import {
   vAddr,
   vDisposition,
   vEventType,
+  vInboundFetchRate,
   vInboundNotification,
   vMessageStatus,
   vProviderName,
@@ -47,6 +48,7 @@ export default defineSchema({
     keepRawMime: v.boolean(),
     messageIdDomain: v.optional(v.string()),
     trustedAuthServIds: v.optional(v.array(v.string())),
+    inboundFetchRate: v.optional(vInboundFetchRate),
   }),
 
   messages: defineTable({
@@ -249,6 +251,15 @@ export default defineSchema({
     sourceMessageId: v.optional(v.id("messages")),
     createdAt: v.number(),
   }).index("by_tenant_address", ["tenant", "address"]),
+
+  /**
+   * One GCRA "theoretical arrival time" per budget, keyed by provider name:
+   * the earliest a fetch could start if the budget had no burst left.
+   */
+  rateLimits: defineTable({ key: v.string(), tat: v.number() }).index(
+    "by_key",
+    ["key"],
+  ),
 
   unsubscribes: defineTable({
     tenant: v.optional(v.string()),

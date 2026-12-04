@@ -29,6 +29,7 @@ export type {
   CredentialPurpose,
   EventForApp,
   EventType,
+  FetchRate,
   InboundForApp,
   MessageStatus,
   ProviderName,
@@ -155,6 +156,12 @@ export type EmailOptions = {
   messageIdDomain?: string;
   /** `Authentication-Results` authserv-ids to trust for inbound verdicts. */
   trustedAuthServIds?: string[];
+  /**
+   * How fast inbound mail is fetched from each provider; `false` turns the
+   * limit off. Defaults: Resend `{ perSecond: 1 }`, SES none. Fetches past
+   * the budget wait for their slot; none are dropped.
+   */
+  inboundFetchRate?: RuntimeConfig["inboundFetchRate"];
 };
 
 type QueryCtx = Pick<GenericQueryCtx<GenericDataModel>, "runQuery">;
@@ -201,6 +208,22 @@ export class Email {
         'resend.ownDomains is required when "resend" is a provider and onInbound is set: without it every Resend inbound message is ignored',
       );
     }
+    for (const [provider, rate] of Object.entries(
+      options.inboundFetchRate ?? {},
+    )) {
+      if (rate === false || rate === undefined) continue;
+      if (!(Number.isFinite(rate.perSecond) && rate.perSecond > 0)) {
+        throw new Error(
+          `inboundFetchRate.${provider}.perSecond must be a finite number above 0`,
+        );
+      }
+      const burst = rate.burst ?? 1;
+      if (!(Number.isInteger(burst) && burst >= 1)) {
+        throw new Error(
+          `inboundFetchRate.${provider}.burst must be a whole number of at least 1`,
+        );
+      }
+    }
   }
 
   /** The per-call config the component stores; it never carries credentials. */
@@ -228,6 +251,7 @@ export class Email {
       keepRawMime: o.keepRawMime ?? false,
       messageIdDomain: o.messageIdDomain,
       trustedAuthServIds: o.trustedAuthServIds,
+      inboundFetchRate: o.inboundFetchRate,
     };
   }
 

@@ -80,6 +80,7 @@ async function setup(
     keepRawMime?: boolean;
     defaultTenant?: string;
     trustedAuthServIds?: string[];
+    inboundFetchRate?: RuntimeConfig["inboundFetchRate"];
   } = {},
 ) {
   vi.useFakeTimers();
@@ -123,6 +124,7 @@ async function setup(
     testAllowlist: [],
     adapterOptions: {},
     keepRawMime: opts.keepRawMime ?? false,
+    inboundFetchRate: opts.inboundFetchRate,
   };
   const inComponent = async <R>(fn: (ctx: { db: Db; storage: unknown }) => R) =>
     await (
@@ -147,6 +149,18 @@ async function setup(
   };
   const notify = (...notifications: InboundNotification[]) =>
     notifyIn(undefined, ...notifications);
+  /** Like `notify`, without draining: the caller decides how time moves. */
+  const ingest = async (
+    provider: "resend" | "ses",
+    ...notifications: InboundNotification[]
+  ): Promise<void> => {
+    parsed = notifications;
+    await t.action(makeFunctionReference<"action">("webhook:hit"), {
+      config: { ...config, providers: ["resend", "ses"] },
+      provider,
+      request: { headers: {}, body: "{}" },
+    });
+  };
   const sendMessage = async (message: Record<string, unknown> = {}) => {
     const r = await t.run(async (ctx) =>
       ctx.runMutation(email.send.enqueue, {
@@ -182,6 +196,7 @@ async function setup(
     fetches,
     notify,
     notifyIn,
+    ingest,
     drain,
     sendMessage,
     rows,
@@ -1164,6 +1179,127 @@ describe("hardening", () => {
       id: row?._id as string,
     });
     expect(r).toEqual({ acted: false, state: "handled" });
+  });
+});
+
+describe("fetch rate", () => {
+  type S = Awaited<ReturnType<typeof setup>>;
+  /** A whole second, so the pool's 100 ms segments line up with slots. */
+  const T0 = 1_800_000_000_000;
+  /** The pool polls for due work every 200 ms, so a start can lag its slot. */
+  const LAG = 250;
+  /** Records when each fetch starts, on the fake clock. */
+  const timed = (s: S) => {
+    const times: number[] = [];
+    s.setFetch(async (_creds, n) => {
+      times.push(Date.now());
+      return mail({ messageId: `<${n.providerId}@example.com>` });
+    });
+    return times;
+  };
+  /**
+   * Moves the clock one timer at a time, each run finishing before the next
+   * timer, so a fetch sees the time it was started at.
+   */
+  const runUntil = async (s: S, ms: number) => {
+    while (vi.getTimerCount() > 0 && Date.now() < T0 + ms) {
+      vi.advanceTimersToNextTimer();
+      await s.t.finishInProgressScheduledFunctions();
+    }
+  };
+  /** Each fetch started at its slot (ms after T0), not before, within LAG. */
+  const expectSlots = (times: number[], slots: number[]) => {
+    expect(times).toHaveLength(slots.length);
+    times.forEach((t, i) => {
+      const slot = T0 + (slots[i] as number);
+      expect(t).toBeGreaterThanOrEqual(slot);
+      expect(t).toBeLessThan(slot + LAG);
+    });
+  };
+  const limits = (s: S) =>
+    s.inComponent((ctx) => ctx.db.query("rateLimits").collect());
+
+  test("Resend fetches are spaced a second apart by default", async () => {
+    const s = await setup({ onInbound: true });
+    vi.setSystemTime(T0);
+    const times = timed(s);
+    await s.ingest("resend", note("a"), note("b"), note("c"));
+    await runUntil(s, 5000);
+    expectSlots(times, [0, 1000, 2000]);
+    expect(await limits(s)).toMatchObject([{ key: "resend", tat: T0 + 3000 }]);
+    await s.drain();
+    expect(times).toHaveLength(3);
+    expect(receivedInbound).toHaveLength(3);
+    // Waiting for a slot is not a fetch attempt.
+    expect((await s.rows()).map((r) => r.attempts ?? 0)).toEqual([0, 0, 0]);
+  });
+
+  test("resend: false fetches all at once", async () => {
+    const s = await setup({
+      onInbound: true,
+      inboundFetchRate: { resend: false },
+    });
+    vi.setSystemTime(T0);
+    const times = timed(s);
+    await s.ingest("resend", note("a"), note("b"), note("c"));
+    await runUntil(s, 5000);
+    expectSlots(times, [0, 0, 0]);
+    expect(await limits(s)).toEqual([]);
+  });
+
+  test("SES is not limited by default", async () => {
+    const s = await setup({ onInbound: true });
+    vi.setSystemTime(T0);
+    const times = timed(s);
+    setAdapterForTesting("ses", s.fake);
+    script.respond = (call) =>
+      call.provider === "ses" ? { provider: "ses" } : RESEND;
+    await s.ingest(
+      "ses",
+      ...["a", "b", "c"].map((id) =>
+        note(id, { location: { kind: "s3", bucket: "b", key: id } }),
+      ),
+    );
+    await runUntil(s, 5000);
+    expectSlots(times, [0, 0, 0]);
+    expect(await limits(s)).toEqual([]);
+    await s.drain();
+    expect(receivedInbound).toHaveLength(3);
+  });
+
+  test("receiveRaw never takes from a budget", async () => {
+    const s = await setup({ onInbound: true });
+    for (const id of ["a", "b", "c"]) {
+      await s.t.action(s.email.inbound.receiveRaw, {
+        config: s.config,
+        mime: new TextEncoder().encode(
+          `From: a@example.com\r\nTo: b@example.com\r\nMessage-ID: <${id}@example.com>\r\nSubject: s\r\n\r\nhi\r\n`,
+        ).buffer as ArrayBuffer,
+        source: "router",
+      });
+    }
+    await s.drain();
+    expect(receivedInbound).toHaveLength(3);
+    expect(await limits(s)).toEqual([]);
+  });
+
+  test("a failed fetch's retry waits for its retry delay, and only that is an attempt", async () => {
+    const s = await setup({ onInbound: true });
+    vi.setSystemTime(T0);
+    const times: number[] = [];
+    s.setFetch(async () => {
+      times.push(Date.now());
+      if (times.length === 1) throw new Error("temporary");
+      return mail();
+    });
+    await s.ingest("resend", note());
+    await runUntil(s, 35_000);
+    expectSlots(times, [0, 30_000]);
+    await s.drain();
+    expect((await s.rows())[0]).toMatchObject({
+      state: "handled",
+      attempts: 1,
+    });
   });
 });
 
