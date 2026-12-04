@@ -701,6 +701,13 @@ async function buildForApp(
   const recipients = outbound
     ? [...outbound.to, ...outbound.cc, ...outbound.bcc].map(normalizeAddress)
     : [];
+  const delivered = row.notification
+    ? [
+        ...new Set(
+          row.notification.recipients.map(normalizeAddress).filter(Boolean),
+        ),
+      ]
+    : undefined;
   return {
     messageId: message._id,
     ...(message.tenant === undefined ? {} : { tenant: message.tenant }),
@@ -708,6 +715,7 @@ async function buildForApp(
     from: addrs.from,
     to: addrs.to,
     cc: addrs.cc,
+    ...(delivered ? { deliveredTo: delivered } : {}),
     subject: message.subject,
     ...(body.byReference || body.text === undefined ? {} : { text: body.text }),
     ...(message.textFromHtml ? { textFromHtml: true as const } : {}),

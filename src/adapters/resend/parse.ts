@@ -69,13 +69,21 @@ export function parseResendWebhook(
   const emailId = typeof data.email_id === "string" ? data.email_id : "";
 
   if (payload.type === "email.received") {
-    const recipients = addresses(data.to, data.cc, data.bcc);
+    // `received_for` is Resend's delivery-recipient list (from the `for`
+    // clause of the message's `Received` headers). Bcc'd mail names our
+    // address only there, so it counts for the own-domain check and, when
+    // present, is what `recipients` reports; else the headers stand in.
+    const deliveredFor = addresses(data.received_for);
+    const headers = addresses(data.to, data.cc, data.bcc);
+    const recipients = deliveredFor.length > 0 ? deliveredFor : headers;
     const own = new Set(
       (options.resend?.ownDomains ?? []).map((d) => d.toLowerCase()),
     );
     // Resend delivers every domain on the account to every webhook: only mail
     // for a domain this deployment owns is ours.
-    const ours = recipients.some((r) => own.has(domainOf(r)));
+    const ours = [...deliveredFor, ...headers].some((r) =>
+      own.has(domainOf(r)),
+    );
     if (!emailId || !ours) {
       result.ignored = 1;
       return result;

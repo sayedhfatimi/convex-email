@@ -516,6 +516,40 @@ describe("inbound pipeline", () => {
     expect(last().parent?.threadId).toBe(p2?.threadId);
   });
 
+  test("a nearer cited outbound message in another thread is skipped", async () => {
+    const s = await setup({ onInbound: true });
+    const p1Id = await s.sendMessage({ to: "bob@example.com" });
+    s.setMail(mail({ messageId: "<a@y>", from: { address: "alice@y.io" } }));
+    await s.notify(note("in1"));
+    const aId = last().messageId;
+    const aThread = last().threadId;
+    const p2Id = await s.sendMessage({
+      to: "bob@example.com",
+      inReplyTo: aId,
+    });
+    const all = await s.messages();
+    const p1 = all.find((m) => m._id === p1Id);
+    const p2 = all.find((m) => m._id === p2Id);
+    expect(p2?.threadId).toBe(aThread);
+    expect(p1?.threadId).not.toBe(aThread);
+    // Candidate order is In-Reply-To, then References last-first: P1 is nearer
+    // than P2 here, but sits in another thread and must be skipped.
+    s.setMail(
+      mail({
+        messageId: "<r@x>",
+        inReplyTo: "<a@y>",
+        references: [
+          "<a@y>",
+          p2?.rfcMessageId as string,
+          p1?.rfcMessageId as string,
+        ],
+      }),
+    );
+    await s.notify(note("in2"));
+    expect(last().threadId).toBe(aThread);
+    expect(last().parent?.messageId).toBe(p2Id);
+  });
+
   test("a reply to its own follow-up still names our message as parent", async () => {
     const s = await setup({ onInbound: true });
     const pId = await s.sendMessage({ to: "bob@example.com" });
@@ -595,6 +629,17 @@ describe("inbound pipeline", () => {
     });
   });
 
+  test("onInbound gets the stored delivery recipients, lower-cased and de-duplicated", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ to: [{ address: "someone@else.io" }] }));
+    await s.notify(
+      note("in1", {
+        recipients: ["Team@Example.com", "team@example.com", "bcc@example.com"],
+      }),
+    );
+    expect(last().deliveredTo).toEqual(["team@example.com", "bcc@example.com"]);
+  });
+
   test("unhandled is kept: a throwing handler, then retry calls it again", async () => {
     const s = await setup({ onInbound: true });
     script.onInbound = () => {
@@ -611,6 +656,7 @@ describe("inbound pipeline", () => {
     await s.t.action(s.email.inbound.retry, { id: row?._id as string });
     await s.drain();
     expect(receivedInbound).toHaveLength(2);
+    expect(last().deliveredTo).toEqual(["support@example.com"]);
     // The message was not fetched or stored again.
     expect(s.fetches).toHaveLength(1);
     expect(await s.messages()).toHaveLength(1);
@@ -1129,6 +1175,7 @@ describe("receiveRaw", () => {
     });
     expect(m.verdicts).toEqual({ spf: "pass", dkim: "pass" });
     expect(m.text?.trim()).toBe("See attached.");
+    expect(m.deliveredTo).toBeUndefined();
     const [row] = await s.rows();
     expect(row?._id).toBe(id);
     expect(row).toMatchObject({

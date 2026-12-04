@@ -792,6 +792,14 @@ describe("parseWebhook", () => {
     ]);
   });
 
+  test("a Bcc'd receipt names the envelope recipient, not the headers", () => {
+    const p = structuredClone(receivedFixture);
+    p.mail.commonHeaders.to = ["someone@else.io"];
+    p.mail.destination = ["someone@else.io"];
+    p.receipt.recipients = ["bcc@example.com"];
+    expect(parse(p).inbound[0]?.recipients).toEqual(["bcc@example.com"]);
+  });
+
   test("PROCESSING_FAILED -> temperror; unknown statuses are omitted", () => {
     const p = structuredClone(receivedFixture);
     p.receipt.spfVerdict.status = "PROCESSING_FAILED";
