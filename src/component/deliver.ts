@@ -107,7 +107,11 @@ export const setForwardBodies = internalMutation({
   returns: v.boolean(),
   handler: async (ctx, { messageId, textStorageId, htmlStorageId }) => {
     const message = await ctx.db.get(messageId);
-    if (!message?.forward || message.textStorageId !== undefined) {
+    if (
+      !message?.forward ||
+      message.textStorageId !== undefined ||
+      message.bodiesPurgedAt !== undefined
+    ) {
       await ctx.storage.delete(textStorageId);
       if (htmlStorageId !== undefined) await ctx.storage.delete(htmlStorageId);
       return false;
@@ -378,6 +382,8 @@ async function ensureForwardBodies(
   const { message, original } = loaded;
   const forward = message.forward;
   if (!forward || message.textStorageId !== undefined) return "ok";
+  // Cleanup removed this forward's bodies and note: nothing to compose from.
+  if (message.bodiesPurgedAt !== undefined) return "purged";
   if (!original || original.bodiesPurgedAt !== undefined) return "purged";
   const originalText = await readBlob(ctx, original.textStorageId);
   const originalHtml = await readBlob(ctx, original.htmlStorageId);
@@ -404,11 +410,23 @@ async function ensureForwardBodies(
           new Blob([composed.html], { type: "text/html" }),
         );
   // False when another attempt composed first: it deleted these files.
-  await ctx.runMutation(internal.deliver.setForwardBodies, {
-    messageId,
-    textStorageId,
-    htmlStorageId,
-  });
+  try {
+    await ctx.runMutation(internal.deliver.setForwardBodies, {
+      messageId,
+      textStorageId,
+      htmlStorageId,
+    });
+  } catch (e) {
+    for (const id of [textStorageId, htmlStorageId]) {
+      if (id === undefined) continue;
+      try {
+        await ctx.storage.delete(id);
+      } catch {
+        // best effort: the original error matters
+      }
+    }
+    throw e;
+  }
   return "ok";
 }
 

@@ -736,13 +736,76 @@ describe("delivery composes a forward's body", () => {
     const s = await setup({}, [{ ok: false, retryable: true, error: "429" }]);
     const inbound = await s.receive();
     const baseline = (await s.blobs()).length;
+    // Reading a file's text is how a composition reads the original and the
+    // note, and how a send reads the body. Compose once (original + note) and
+    // send twice is 2 + 2 reads; composing again on the retry would add 2.
+    const reads = vi.spyOn(Blob.prototype, "text");
     const r = await s.forward({ inbound, note: { text: "hello" } });
     await s.drain();
+    const textReads = reads.mock.calls.length;
+    reads.mockRestore();
     expect(s.fake.sent).toHaveLength(2);
     expect(s.fake.sent[1]?.text).toBe(s.fake.sent[0]?.text);
-    expect((await s.get(r.messageId)).status).toBe("sent");
+    const m = await s.get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(textReads).toBe(4);
     // Only the composed text is new: the note blob is gone, nothing leaked.
     expect((await s.blobs()).length).toBe(baseline + 1);
+    expect(await s.blobExists(m.textStorageId as string)).toBe(true);
+  });
+
+  test("a retry after a purge does not recompose onto the purged row", async () => {
+    const s = await setup({}, [{ ok: false, retryable: false, error: "no" }]);
+    const inbound = await s.receive();
+    const r = await s.forward({ inbound, note: { text: "hello" } });
+    await s.drain();
+    expect((await s.get(r.messageId)).status).toBe("failed");
+    expect((await s.get(r.messageId)).textStorageId).toBeDefined();
+    vi.setSystemTime(Date.now() + 1000);
+    await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.cleanup.run, { olderThanMs: 0 }),
+    );
+    const purged = await s.get(r.messageId);
+    expect(purged.bodiesPurgedAt).toEqual(expect.any(Number));
+    expect(purged.textStorageId).toBeUndefined();
+    const blobsBefore = await s.blobs();
+    await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.send.retry, { messageId: r.messageId }),
+    );
+    await s.drain();
+    const m = await s.get(r.messageId);
+    expect(m.status).toBe("failed");
+    expect(m.error).toBe("the forwarded message's body was removed by cleanup");
+    expect(m.textStorageId).toBeUndefined();
+    expect(await s.blobs()).toEqual(blobsBefore);
+    expect(s.fake.sent).toHaveLength(1);
+  });
+
+  test("a failed forward retried in test mode is composed and ends test", async () => {
+    const s = await setup({}, [{ ok: false, retryable: false, error: "no" }]);
+    const inbound = await s.receive();
+    const r = await s.forward({ inbound });
+    await s.drain();
+    expect((await s.get(r.messageId)).status).toBe("failed");
+    // Compose happened on the failed attempt; clear it to model a forward that
+    // failed before composing.
+    await s.inComponent(async (ctx) => {
+      await ctx.db.patch(r.messageId, { textStorageId: undefined });
+    });
+    // Another forward under test mode stores the test-mode config.
+    await s.forward(
+      { inbound },
+      { ...s.config, testMode: true, testAllowlist: [] },
+    );
+    const status = await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.send.retry, { messageId: r.messageId }),
+    );
+    expect(status).toBe("test");
+    await s.drain();
+    const m = await s.get(r.messageId);
+    expect(m.status).toBe("test");
+    expect(m.textStorageId).toBeDefined();
+    expect(s.fake.sent).toHaveLength(1);
   });
 
   test("a test-mode forward still gets its composed body", async () => {
@@ -799,11 +862,65 @@ describe("delivery composes a forward's body", () => {
   });
 });
 
+describe("cleanup of forward notes", () => {
+  const suppressedForward = async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    await s.inComponent(async (ctx) => {
+      await ctx.db.insert("suppressions", {
+        address: "ann@x.io",
+        reason: "hard_bounce",
+        createdAt: 1,
+      });
+    });
+    const r = await s.forward({
+      inbound,
+      note: { text: "n", html: "<p>n</p>" },
+    });
+    expect(r.status).toBe("suppressed");
+    await s.drain();
+    const m = await s.get(r.messageId);
+    const noteIds = [
+      m.forward?.noteTextStorageId,
+      m.forward?.noteHtmlStorageId,
+    ] as string[];
+    return { s, r, noteIds };
+  };
+
+  test("full deletion of a never-composed forward removes its note blobs", async () => {
+    const { s, r, noteIds } = await suppressedForward();
+    vi.setSystemTime(Date.now() + DAY + 1000);
+    await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.cleanup.run, { olderThanMs: DAY, purge: true }),
+    );
+    for (const id of noteIds) expect(await s.blobExists(id)).toBe(false);
+    expect((await s.messages()).some((m) => m._id === r.messageId)).toBe(false);
+  });
+
+  test("a note blob that is already missing does not stop cleanup", async () => {
+    const { s, r, noteIds } = await suppressedForward();
+    await s.inComponent(async (ctx) => {
+      await (
+        ctx as unknown as { storage: { delete: (id: string) => Promise<void> } }
+      ).storage.delete(noteIds[0] as string);
+    });
+    vi.setSystemTime(Date.now() + DAY + 1000);
+    const out = await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.cleanup.run, { olderThanMs: DAY }),
+    );
+    expect(out.removed).toBeGreaterThanOrEqual(1);
+    expect(await s.blobExists(noteIds[1] as string)).toBe(false);
+    const after = await s.get(r.messageId);
+    expect(after.bodiesPurgedAt).toEqual(expect.any(Number));
+    expect(after.forward?.noteTextStorageId).toBeUndefined();
+  });
+});
+
 describe("setForwardBodies", () => {
   test("the second of two compositions loses and leaves no extra blobs", async () => {
     setAdapterForTesting("resend", createFakeAdapter());
     const t = convexTest(schema, componentModules);
-    const { id, noteId, a, b } = await t.run(async (ctx) => {
+    const { id, noteId, a, b, bHtml } = await t.run(async (ctx) => {
       const store = (text: string) =>
         ctx.storage.store(new Blob([text], { type: "text/plain" }));
       const of = await ctx.db.insert("messages", {
@@ -848,7 +965,13 @@ describe("setForwardBodies", () => {
         createdAt: 0,
         updatedAt: 0,
       });
-      return { id, noteId, a: await store("a"), b: await store("b") };
+      return {
+        id,
+        noteId,
+        a: await store("a"),
+        b: await store("b"),
+        bHtml: await store("<b>"),
+      };
     });
     const first = await t.mutation(internal.deliver.setForwardBodies, {
       messageId: id,
@@ -858,6 +981,7 @@ describe("setForwardBodies", () => {
     const second = await t.mutation(internal.deliver.setForwardBodies, {
       messageId: id,
       textStorageId: b,
+      htmlStorageId: bHtml,
     });
     expect(second).toBe(false);
     await t.run(async (ctx) => {
@@ -865,6 +989,7 @@ describe("setForwardBodies", () => {
       expect(m?.textStorageId).toBe(a);
       expect(m?.forward?.noteTextStorageId).toBeUndefined();
       expect(await ctx.db.system.get(b)).toBeNull();
+      expect(await ctx.db.system.get(bHtml)).toBeNull();
       expect(await ctx.db.system.get(noteId)).toBeNull();
       expect(await ctx.db.system.get(a)).not.toBeNull();
       expect(await ctx.db.system.query("_storage").collect()).toHaveLength(1);

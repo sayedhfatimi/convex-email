@@ -318,6 +318,8 @@ async function deleteFiles(
     message.forward?.noteHtmlStorageId,
   ]) {
     if (id === undefined) continue;
+    // A file already gone must not wedge cleanup.
+    if ((await ctx.db.system.get(id)) === null) continue;
     await ctx.storage.delete(id);
     removed += 1;
   }
