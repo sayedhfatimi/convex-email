@@ -129,7 +129,8 @@ export const fileTeamMail = internalMutation({
 
     // The addresses the provider delivered the mail to. A raw hand-in has
     // none, so it falls back to the To and Cc headers. An empty list means
-    // it was delivered to none of your domains: unrouted, not a fallback.
+    // it was delivered to none of your domains: no header fallback, so it
+    // is unrouted on the account-level route.
     const recipients =
       m.deliveredTo ??
       [...m.to, ...m.cc].map((a) => a.address.trim().toLowerCase());
@@ -145,7 +146,8 @@ export const fileTeamMail = internalMutation({
     if (routeTenant !== undefined && inboxFor.size === 0) {
       // Mail that came through a tenant's own account is that tenant's,
       // even when it reached none of its inboxes (an address not in
-      // `tenantInboxes`, or a raw hand-in whose headers name none).
+      // `tenantInboxes`, delivered to none of your domains, or a raw hand-in
+      // whose headers name none).
       const first = await ctx.db
         .query("tenantInboxes")
         .withIndex("by_tenant", (q) => q.eq("tenant", routeTenant))

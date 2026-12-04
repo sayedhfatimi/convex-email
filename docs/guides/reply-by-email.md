@@ -305,7 +305,7 @@ function isAutomatic(m: InboundForApp): boolean {
 
 The checks, in order, and why each one is there:
 
-- **`parent` with both tags.** `parent` is set only when the mail cites one of your outbound messages in `In-Reply-To` or `References`, and always one in the thread the reply is filed under, and its `tags` are the ones you stored when you sent it. Mail that answers no notification is not a comment.
+- **`parent` with both tags.** `parent` is set only when the mail cites one of your outbound messages in `In-Reply-To` or `References`, always one in the thread the reply is filed under; its `tags` are the ones you stored when you sent it. Mail that answers no notification is not a comment.
 - **`parent.senderWasRecipient`.** A notification's Message-ID is not a secret: it is in every copy of the notification, and anyone who sees a forwarded copy, or guesses it, can cite it. `senderWasRecipient` is `true` only when the reply's `From` is one of the notification's recipients, so a stranger citing the Message-ID is ignored. The component also gives a stranger no tenant from it.
 - **`verdicts.dmarc === "pass"`.** `From` is just a header the sender writes; `senderWasRecipient` compares addresses and authenticates nothing. A DMARC pass means the sender's domain vouches for the `From` address. Without it, anyone who knows a member's address could post as them.
 - **Not an automatic reply.** An out-of-office reply passes every other check. Posted, it would notify the other members, whose own out-of-office replies would be posted in turn.

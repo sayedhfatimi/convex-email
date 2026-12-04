@@ -6,7 +6,7 @@
 
 ### Added
 
-- `deliveredTo` on `onInbound` messages (`InboundForApp`): the addresses the provider delivered the message to, lower-cased and de-duplicated. SES: the envelope recipients. Resend: `received_for`, or `to`, `cc` and `bcc` when Resend sends none, keeping only addresses at your `ownDomains` (so it can be empty). Absent for `receiveRaw`. It can name Bcc'd addresses: show a tenant only its own. Filled from the stored notification, so mail received before the upgrade and run through `onInbound` again (`retryInbound`) gets it too. The team-inbox guide now routes by it, so Bcc'd and mailing-list mail reaches its inbox.
+- `deliveredTo` on `onInbound` messages (`InboundForApp`): the addresses the provider delivered the message to, lower-cased and de-duplicated. SES: the envelope recipients. Resend: `received_for`, or `to`, `cc` and `bcc` when Resend sends none, keeping only addresses at your `ownDomains` (so it can be empty). Absent for `receiveRaw`. It can name Bcc'd addresses: show a tenant only its own. At most 500 addresses. Filled from the stored notification, so mail received before the upgrade and run through `onInbound` again (`retryInbound`) gets it too, from what was stored then: on Resend, the unfiltered `to`, `cc` and `bcc`, other domains included. The team-inbox guide now routes by it, so Bcc'd and mailing-list mail reaches its inbox.
 - `parent.threadId` on `onInbound` messages, always the message's own `threadId`.
 
 ### Fixed

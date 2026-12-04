@@ -27,7 +27,7 @@ In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInbo
 
 **(b) Per-tenant provider accounts, or per-tenant SES SNS subscriptions.** Each tenant's webhooks arrive on their own route, mounted with `tenantPathPrefix`, and your `credentials` callback returns each tenant's own secrets (the callback receives `tenant`). The component verifies each request with the tenant's credentials and stores its inbound mail and events in that tenant, so the component's tenant is authoritative.
 
-The `onInbound` mutation below serves both, and both can run in one deployment: an account-level route for the tenants on the shared account, and tenant routes for the tenants with their own. Mixing them has one catch: a message that names a shared-account inbox and a set-up (b) tenant's address reaches both accounts, so that tenant gets it twice, once from each route. If that matters, mark the set-up (b) tenants in your own table and skip them in `fileTeamMail` when `routeTenant` is undefined.
+The `onInbound` mutation below serves both, and both can run in one deployment: an account-level route for the tenants on the shared account, and tenant routes for the tenants with their own. Mixing them has one catch: a message that names a shared-account inbox and a set-up (b) tenant's address reaches both accounts, and that tenant can get it twice, once from each route. On the shared account that needs Resend's header fallback (no `received_for`) and the set-up (b) tenant's domain in `ownDomains`. If that matters, mark the set-up (b) tenants in your own table and skip them in `fileTeamMail` when `routeTenant` is undefined.
 
 ## Choosing the addresses
 
@@ -129,7 +129,8 @@ export const fileTeamMail = internalMutation({
 
     // The addresses the provider delivered the mail to. A raw hand-in has
     // none, so it falls back to the To and Cc headers. An empty list means
-    // it was delivered to none of your domains: unrouted, not a fallback.
+    // it was delivered to none of your domains: no header fallback, so it
+    // is unrouted on the account-level route.
     const recipients =
       m.deliveredTo ??
       [...m.to, ...m.cc].map((a) => a.address.trim().toLowerCase());
@@ -145,7 +146,8 @@ export const fileTeamMail = internalMutation({
     if (routeTenant !== undefined && inboxFor.size === 0) {
       // Mail that came through a tenant's own account is that tenant's,
       // even when it reached none of its inboxes (an address not in
-      // `tenantInboxes`, or a raw hand-in whose headers name none).
+      // `tenantInboxes`, delivered to none of your domains, or a raw hand-in
+      // whose headers name none).
       const first = await ctx.db
         .query("tenantInboxes")
         .withIndex("by_tenant", (q) => q.eq("tenant", routeTenant))
@@ -243,7 +245,7 @@ What it does with each message:
 
 ### Which address decides the tenant
 
-`fileTeamMail` routes by `m.deliveredTo`: the addresses the provider delivered the message to, lower-cased. On SES these are the envelope recipients. On Resend they are `received_for`, which Resend takes from the `for` clause of the message's `Received` headers, or the `To`, `Cc` and `Bcc` headers when Resend sends no `received_for`. On Resend the list keeps only addresses at your `ownDomains`, so on a shared account it never names another product's addresses.
+`fileTeamMail` routes by `m.deliveredTo`: the addresses the provider delivered the message to, lower-cased. On SES these are the envelope recipients. On Resend they are `received_for`, which Resend takes from the `for` clause of the message's `Received` headers, or the `To`, `Cc` and `Bcc` headers when Resend sends no `received_for`. On Resend the list keeps only addresses at your `ownDomains`, so on a shared account it does not name another product's addresses. Mail stored before that filter, and run through `onInbound` again, gets `deliveredTo` from what was stored then: on Resend, its unfiltered `to`, `cc` and `bcc`, other domains included.
 
 So mail reaches the inbox it was delivered to even when its headers name none of your inboxes: a Bcc, a mailing list, a forwarder. In set-up (b) it is filed at the inbox it reached, not at the tenant's first inbox.
 
@@ -255,7 +257,7 @@ Routing by `deliveredTo` is safe for tenants: a tenant gets a message only when 
 
 A message can reach the inboxes of several tenants, for example a customer who writes to two of your tenants at once. It is filed once for each of them, at the first of each tenant's inboxes it was delivered to. Each of those tenants was a recipient the sender chose, so each gets only what was sent to it. Holding the message for a person instead would make them decide what the delivery already says. The rows all point at the same component message, which is handled once.
 
-`deliveredTo` is the provider's recipient list for one delivery, and the component keeps at most 500 addresses in each of `To` and `Cc` (see Limits in [Inbound mail](../../README.md#inbound-mail)), so the lookups are bounded. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
+The component keeps at most 500 addresses in each of `to`, `cc` and `deliveredTo` (see [Inbound mail](../../README.md#inbound-mail)), so the lookups are bounded. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
 
 ### What `tenantAdopted` means here
 
