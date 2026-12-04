@@ -783,6 +783,30 @@ describe("inbound pipeline", () => {
     expect(receivedInbound).toHaveLength(1);
   });
 
+  test("a body of exactly 256 KiB stays inline, also on retry", async () => {
+    const s = await setup({ onInbound: true });
+    const text = "a".repeat(256 * 1024);
+    script.onInbound = () => ({ handled: false });
+    s.setMail(mail({ text }));
+    await s.notify(note());
+    expect(last().bodyByReference).toBe(false);
+    expect(last().text).toBe(text);
+    const [row] = await s.rows();
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    await s.drain();
+    expect(receivedInbound).toHaveLength(2);
+    expect(last().bodyByReference).toBe(false);
+    expect(last().text).toBe(text);
+  });
+
+  test("one byte over 256 KiB goes by reference", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ text: "a".repeat(256 * 1024 + 1) }));
+    await s.notify(note());
+    expect(last().bodyByReference).toBe(true);
+    expect(last().text).toBeUndefined();
+  });
+
   test("small bodies stay inline on retry", async () => {
     const s = await setup({ onInbound: true });
     script.onInbound = () => ({ handled: false });
