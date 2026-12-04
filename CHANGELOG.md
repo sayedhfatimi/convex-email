@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.7 — 2026-12-04
+
+Upgrade note: errors that said a message or attachment "belongs to another tenant" now use the same text as a missing one. If you match error text, match `forward: no such message`, `inReplyTo: no such message` and `attachment: no such attachment` instead.
+
+### Security
+
+- `forward`, `send`'s `inReplyTo` (by component id) and `send`'s `attachments` give another tenant's id the same error as an id with no row, so a caller can no longer tell that another tenant's message or attachment exists. `forward` now checks the tenant before the direction, so another tenant's outbound id no longer gets "only an inbound message can be forwarded". The forward-to-a-person guide sample does the same.
+
+### Fixed
+
+- The `forward` size check counts the original's From/Date/Subject/To/Cc block as HTML-escaped when the forward has an HTML part, so a forward with a long, escape-heavy recipient list is refused up front instead of failing at send. It counts the block only once when there is no HTML part. The check is a worst-case estimate, so a forward within a few percent of the provider's limit can be refused although it would have fit.
+- `attachments.store` and `attachments.register` refuse control characters (C0, tab, DEL) in `filename`, `contentType` and `contentId`. `register` checks the content type it would store, including the one taken from the uploaded file. A refused `store` writes no file.
+- When an `onInbound` handler fails, its note on the inbound row is cut to one line with URLs hidden, as other stored errors already are.
+
 ## 0.1.6 — 2026-12-04
 
 ### Security
