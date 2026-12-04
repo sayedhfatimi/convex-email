@@ -123,11 +123,24 @@ export const enqueue = mutation({
       (n, f) => n + 2 * (6 * bytes(f.filename) + OMITTED_LINE),
       0,
     );
+    const textBytes = await blobSize(ctx, row.textStorageId);
+    const originalHtml = row.htmlStorageId !== undefined;
+    const noteText = forward.note?.text;
+    const noteHtml = forward.note?.html;
+    // `composeForward` builds an HTML part when the note or the original has
+    // HTML. Then a text original with no HTML of its own appears again, in a
+    // `<pre>`, and a text note with no HTML note appears again in a `<p>`,
+    // each escaped (at most 6 bytes per byte).
+    const hasHtmlPart = originalHtml || !!noteHtml;
+    const escapedCopies = hasHtmlPart && !originalHtml ? 6 * textBytes : 0;
+    const escapedNote = hasHtmlPart && !noteHtml ? 6 * bytes(noteText) : 0;
     const bodyBytes =
-      (await blobSize(ctx, row.textStorageId)) +
+      textBytes +
       (await blobSize(ctx, row.htmlStorageId)) +
-      bytes(forward.note?.text) +
-      bytes(forward.note?.html) +
+      bytes(noteText) +
+      bytes(noteHtml) +
+      escapedCopies +
+      escapedNote +
       2 * bytes(block) +
       listBytes +
       MARKUP_ALLOWANCE;

@@ -45,7 +45,10 @@ const fixture = (name: string): ArrayBuffer =>
   );
 
 /** A multipart message with one attachment per entry, of exactly `size` bytes. */
-const withAttachments = (files: { name: string; size: number }[]) => {
+const withAttachments = (
+  files: { name: string; size: number }[],
+  text = "Files.",
+) => {
   const parts = files.map(
     (f) =>
       `--BND\r\nContent-Type: application/octet-stream; name="${f.name}"\r\n` +
@@ -60,7 +63,7 @@ const withAttachments = (files: { name: string; size: number }[]) => {
     "Message-ID: <many-1@example.com>\r\n" +
     "MIME-Version: 1.0\r\n" +
     'Content-Type: multipart/mixed; boundary="BND"\r\n\r\n' +
-    "--BND\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nFiles.\r\n" +
+    `--BND\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${text}\r\n` +
     parts.join("") +
     "--BND--\r\n";
   return toBuffer(new TextEncoder().encode(mime));
@@ -305,6 +308,47 @@ describe("forward.enqueue", () => {
       { filename: "b.bin", size: 30_000 },
       { filename: "c.bin", size: 25_000 },
     ]);
+  });
+
+  test("an HTML note counts the text original's escaped copy", async () => {
+    // With an HTML part, a text-only original is placed again in a `<pre>`,
+    // escaped (up to 6 bytes per byte), so the 3000-byte file no longer fits.
+    const s = await setup({ maxMessageBytes: 19_000 });
+    const inbound = await s.receive(
+      withAttachments([{ name: "a.bin", size: 3000 }], "x".repeat(2000)),
+    );
+    const plain = await s.forward({ inbound, idempotencyKey: "plain" });
+    expect((await s.get(plain.messageId)).forward?.omitted).toEqual([]);
+    const withHtml = await s.forward({
+      inbound,
+      note: { html: "<p>Hi</p>" },
+      idempotencyKey: "html",
+    });
+    expect((await s.get(withHtml.messageId)).forward?.omitted).toEqual([
+      { filename: "a.bin", size: 3000 },
+    ]);
+  });
+
+  test("copied attachment metadata is one line", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    await s.inComponent(async (ctx) => {
+      const [att] = (await ctx.db
+        .query("attachments")
+        .collect()) as Doc<"attachments">[];
+      await ctx.db.patch((att as Doc<"attachments">)._id, {
+        filename: "a\r\nBcc: x@y.z.pdf",
+        contentType: "text/plain\r\nX: y",
+        contentId: "cid\nx",
+      });
+    });
+    const r = await s.forward({ inbound });
+    const [copy] = (await s.attachments()).filter(
+      (a) => a.messageId === r.messageId,
+    );
+    expect(copy?.filename).toBe("a  Bcc: x@y.z.pdf");
+    expect(copy?.contentType).toBe("text/plain  X: y");
+    expect(copy?.contentId).toBe("cid x");
   });
 
   test("keeps scanning past a file that does not fit", async () => {

@@ -5,6 +5,7 @@ import {
   normalizeAddress,
   parseAddressList,
 } from "../shared/address.js";
+import { oneLine } from "../shared/forward.js";
 import { buildReferences, generateMessageId } from "../shared/threading.js";
 import type { MessageStatus, RuntimeConfig } from "../shared/types.js";
 import {
@@ -465,10 +466,12 @@ export async function enqueueMessage(
       messageId,
       tenant,
       storageId: copy.storageId,
-      filename: copy.filename,
-      contentType: copy.contentType,
+      // Copied from a stranger's MIME: made one line, as `send` does.
+      filename: oneLine(copy.filename),
+      contentType: oneLine(copy.contentType),
       size: copy.size,
-      contentId: copy.contentId,
+      contentId:
+        copy.contentId === undefined ? undefined : oneLine(copy.contentId),
       disposition: copy.disposition,
     });
   }
