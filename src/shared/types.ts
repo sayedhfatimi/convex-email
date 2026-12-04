@@ -123,7 +123,11 @@ export type VerifyResult =
 
 export type InboundNotification = {
   providerId: string;
-  /** Delivery recipients: SES envelope recipients, Resend `received_for` (else the headers). */
+  /**
+   * Delivery recipients: SES envelope recipients; on Resend, `received_for`
+   * (else the headers), only addresses at your `ownDomains`, so it can be
+   * empty when the mail was delivered to none of them.
+   */
   recipients: string[];
   from?: string;
   location:
@@ -184,9 +188,10 @@ export type InboundForApp = {
   cc: Addr[];
   /**
    * The addresses the provider delivered this message to (SES: the envelope
-   * recipients; Resend: `received_for`, or the headers when it has none),
-   * lower-cased. Can name Bcc'd addresses: show a tenant only its own.
-   * Absent for `receiveRaw`.
+   * recipients; Resend: `received_for`, or the headers when it has none,
+   * only addresses at your `ownDomains`, so it can be empty when the mail
+   * was delivered to none of them), lower-cased. Can name Bcc'd addresses:
+   * show a tenant only its own. Absent for `receiveRaw`.
    */
   deliveredTo?: string[];
   subject: string;

@@ -459,14 +459,13 @@ describe("parseWebhook", () => {
   test("ownDomains matching folds case and is exact", () => {
     const folded = structuredClone(received);
     folded.data.to = ["Probe@RESEND-TEST.Convex-Email.dev"];
+    folded.data.received_for = folded.data.to;
     expect(parse(folded).inbound).toHaveLength(1);
     for (const to of [
       "a@evilresend-test.convex-email.dev",
       "a@sub.resend-test.convex-email.dev",
     ]) {
-      const other = structuredClone(received) as typeof received & {
-        data: { received_for?: unknown };
-      };
+      const other = structuredClone(received);
       other.data.to = [to];
       other.data.received_for = [to];
       expect(parse(other)).toEqual({ events: [], inbound: [], ignored: 1 });
@@ -481,6 +480,41 @@ describe("parseWebhook", () => {
     expect(out.inbound).toHaveLength(1);
     expect(out.inbound[0]?.recipients).toEqual([
       "probe@resend-test.convex-email.dev",
+    ]);
+  });
+
+  test("recipients keep only own-domain addresses", () => {
+    const p = structuredClone(received) as unknown as {
+      data: Record<string, unknown>;
+    };
+    p.data.to = ["someone@other.example"];
+    p.data.received_for = [
+      "probe@resend-test.convex-email.dev",
+      "x@another-product.example",
+    ];
+    expect(parse(p).inbound[0]?.recipients).toEqual([
+      "probe@resend-test.convex-email.dev",
+    ]);
+    delete p.data.received_for;
+    p.data.to = ["a@resend-test.convex-email.dev", "alice@gmail.example"];
+    expect(parse(p).inbound[0]?.recipients).toEqual([
+      "a@resend-test.convex-email.dev",
+    ]);
+    p.data.received_for = ["x@other.example"];
+    p.data.to = ["b@resend-test.convex-email.dev"];
+    const out = parse(p);
+    expect(out.inbound).toHaveLength(1);
+    expect(out.inbound[0]?.recipients).toEqual([]);
+  });
+
+  test("an empty received_for falls back to the headers", () => {
+    const p = structuredClone(received) as unknown as {
+      data: Record<string, unknown>;
+    };
+    p.data.received_for = [];
+    p.data.to = ["b@resend-test.convex-email.dev"];
+    expect(parse(p).inbound[0]?.recipients).toEqual([
+      "b@resend-test.convex-email.dev",
     ]);
   });
 
