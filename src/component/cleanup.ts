@@ -249,6 +249,16 @@ async function purgeMessage(
   await ctx.db.patch(message._id, {
     htmlStorageId: undefined,
     textStorageId: undefined,
+    // A row never keeps the id of a deleted file.
+    ...(message.forward
+      ? {
+          forward: {
+            ...message.forward,
+            noteTextStorageId: undefined,
+            noteHtmlStorageId: undefined,
+          },
+        }
+      : {}),
     bodiesPurgedAt: now,
   });
   budget.messages -= 1;
@@ -301,7 +311,12 @@ async function deleteFiles(
   if (attachments.length > budget.attachments) return null;
   budget.attachments -= attachments.length;
   let removed = await deleteAttachments(ctx, attachments);
-  for (const id of [message.htmlStorageId, message.textStorageId]) {
+  for (const id of [
+    message.htmlStorageId,
+    message.textStorageId,
+    message.forward?.noteTextStorageId,
+    message.forward?.noteHtmlStorageId,
+  ]) {
     if (id === undefined) continue;
     await ctx.storage.delete(id);
     removed += 1;

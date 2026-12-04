@@ -1,6 +1,7 @@
 import { vOnCompleteArgs, Workpool } from "@convex-dev/workpool";
 import { v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
+import { composeForward, originalFromRow } from "../shared/forward.js";
 import type { OutboundPayload, SendResult, Stream } from "../shared/types.js";
 import { signUnsubToken } from "../shared/unsubToken.js";
 import { components, internal } from "./_generated/api.js";
@@ -71,6 +72,8 @@ type Loaded = {
   message: Doc<"messages">;
   config: Doc<"config"> | null;
   attachments: Doc<"attachments">[];
+  /** The inbound message a forward is of (null when it is gone); else null. */
+  original: Doc<"messages"> | null;
 };
 
 export const load = internalQuery({
@@ -83,7 +86,48 @@ export const load = internalQuery({
       .query("attachments")
       .withIndex("by_message", (q) => q.eq("messageId", messageId))
       .collect();
-    return { message, config, attachments };
+    const original = message.forward
+      ? await ctx.db.get(message.forward.of)
+      : null;
+    return { message, config, attachments, original };
+  },
+});
+
+/**
+ * Record a forward's composed bodies, once. When an earlier attempt already
+ * did, the passed files are deleted and this returns false. Otherwise the row
+ * takes them, and the note files, now part of the bodies, go.
+ */
+export const setForwardBodies = internalMutation({
+  args: {
+    messageId: v.id("messages"),
+    textStorageId: v.id("_storage"),
+    htmlStorageId: v.optional(v.id("_storage")),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, { messageId, textStorageId, htmlStorageId }) => {
+    const message = await ctx.db.get(messageId);
+    if (!message?.forward || message.textStorageId !== undefined) {
+      await ctx.storage.delete(textStorageId);
+      if (htmlStorageId !== undefined) await ctx.storage.delete(htmlStorageId);
+      return false;
+    }
+    const { noteTextStorageId, noteHtmlStorageId } = message.forward;
+    await ctx.db.patch(messageId, {
+      textStorageId,
+      htmlStorageId,
+      forward: {
+        ...message.forward,
+        noteTextStorageId: undefined,
+        noteHtmlStorageId: undefined,
+      },
+    });
+    for (const id of [noteTextStorageId, noteHtmlStorageId]) {
+      if (id !== undefined && (await ctx.db.system.get(id)) !== null) {
+        await ctx.storage.delete(id);
+      }
+    }
+    return true;
   },
 });
 
@@ -306,6 +350,78 @@ async function readText(ctx: ActionCtx, id: Id<"_storage"> | undefined) {
   return await blob.text();
 }
 
+/** The text of a stored file, or null when the file is gone. */
+async function readBlob(
+  ctx: ActionCtx,
+  id: Id<"_storage"> | undefined,
+): Promise<string | undefined | null> {
+  if (id === undefined) return undefined;
+  const blob = await ctx.storage.get(id);
+  return blob ? await blob.text() : null;
+}
+
+/**
+ * Compose a forward's bodies from the original and the note, once, and store
+ * them on the row. A row with bodies already (an earlier attempt, a retry)
+ * is left alone. `"purged"`: the original (or one of its body files) is gone,
+ * so there is nothing to forward. A missing note file is an empty note: notes
+ * are ours, not the original's.
+ */
+async function ensureForwardBodies(
+  ctx: ActionCtx,
+  messageId: Id<"messages">,
+): Promise<"ok" | "purged"> {
+  const loaded: Loaded | null = await ctx.runQuery(internal.deliver.load, {
+    messageId,
+  });
+  if (!loaded) return "ok";
+  const { message, original } = loaded;
+  const forward = message.forward;
+  if (!forward || message.textStorageId !== undefined) return "ok";
+  if (!original || original.bodiesPurgedAt !== undefined) return "purged";
+  const originalText = await readBlob(ctx, original.textStorageId);
+  const originalHtml = await readBlob(ctx, original.htmlStorageId);
+  if (originalText === null || originalHtml === null) return "purged";
+  const noteText = await readBlob(ctx, forward.noteTextStorageId);
+  const noteHtml = await readBlob(ctx, forward.noteHtmlStorageId);
+  const composed = composeForward({
+    note: {
+      text: noteText ?? undefined,
+      html: noteHtml ?? undefined,
+    },
+    original: originalFromRow(original),
+    text: originalText,
+    html: originalHtml,
+    omitted: forward.omitted,
+  });
+  const textStorageId = await ctx.storage.store(
+    new Blob([composed.text], { type: "text/plain" }),
+  );
+  const htmlStorageId =
+    composed.html === undefined
+      ? undefined
+      : await ctx.storage.store(
+          new Blob([composed.html], { type: "text/html" }),
+        );
+  // False when another attempt composed first: it deleted these files.
+  await ctx.runMutation(internal.deliver.setForwardBodies, {
+    messageId,
+    textStorageId,
+    htmlStorageId,
+  });
+  return "ok";
+}
+
+/** Compose a forward that is never sent (test mode), so it can be inspected. */
+export const composeOnly = internalAction({
+  args: { messageId: v.id("messages") },
+  returns: v.null(),
+  handler: async (ctx, { messageId }) => {
+    await ensureForwardBodies(ctx, messageId);
+    return null;
+  },
+});
+
 export const run = internalAction({
   args: { messageId: v.id("messages") },
   handler: async (ctx, { messageId }): Promise<Accepted | null> => {
@@ -313,7 +429,8 @@ export const run = internalAction({
       messageId,
     });
     if (!loaded) return null;
-    const { message, config, attachments } = loaded;
+    let { message, attachments } = loaded;
+    const { config } = loaded;
     const proceed: boolean = await ctx.runMutation(
       internal.deliver.markSending,
       { messageId },
@@ -331,6 +448,21 @@ export const run = internalAction({
     // Only outbound rows are ever queued, so this is a guard for the types.
     const providerName = message.provider;
     if (providerName === "raw") return await fail("not an outbound message");
+
+    if (message.forward && message.textStorageId === undefined) {
+      if ((await ensureForwardBodies(ctx, messageId)) === "purged") {
+        return await fail(
+          "the forwarded message's body was removed by cleanup",
+        );
+      }
+      // The payload takes the bodies as recorded, whoever composed them.
+      const composed: Loaded | null = await ctx.runQuery(
+        internal.deliver.load,
+        { messageId },
+      );
+      if (!composed) return null;
+      ({ message, attachments } = composed);
+    }
 
     const creds = await fetchCredentials(ctx, config, {
       provider: providerName,

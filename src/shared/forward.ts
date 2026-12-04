@@ -144,7 +144,10 @@ export function composeForward(a: {
   if (a.omitted.length > 0) {
     parts.push(
       `<p>Not attached (too large):</p><ul>${a.omitted
-        .map((o) => `<li>${escapeHtml(`${oneLine(o.filename)} (${o.size} bytes)`)}</li>`)
+        .map(
+          (o) =>
+            `<li>${escapeHtml(`${oneLine(o.filename)} (${o.size} bytes)`)}</li>`,
+        )
         .join("")}</ul>`,
     );
   }

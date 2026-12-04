@@ -12,6 +12,7 @@ import {
   vRuntimeConfig,
   vStream,
 } from "../shared/validators.js";
+import { internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
 import { getConfig, upsertConfig } from "./config.js";
@@ -472,6 +473,12 @@ export async function enqueueMessage(
     });
   }
   if (status === "queued") await enqueueDelivery(ctx, messageId, stream);
+  // A forward in test mode is never sent, but still gets its composed body.
+  if (forward && status === "test") {
+    await ctx.scheduler.runAfter(0, internal.deliver.composeOnly, {
+      messageId,
+    });
+  }
   return { messageId, status, deduplicated: false };
 }
 
@@ -577,6 +584,11 @@ export const retry = mutation({
     });
     if (status === "queued") {
       await enqueueDelivery(ctx, messageId, message.stream);
+    }
+    if (message.forward && status === "test") {
+      await ctx.scheduler.runAfter(0, internal.deliver.composeOnly, {
+        messageId,
+      });
     }
     return status;
   },
