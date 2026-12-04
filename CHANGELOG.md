@@ -13,6 +13,7 @@
 - A declared-length inbound download (an SES message, a Resend attachment) is read into one buffer, about halving peak memory, and attachments parsed from MIME are no longer copied a second time.
 - An oversize download whose stream cancel fails is now treated as too big rather than as a fetch error: a Resend attachment is skipped and the message marked truncated, and an oversize SNS signing certificate is rejected instead of answered with a retryable error.
 - A `Content-Length` that is not plain digits is ignored rather than trusted, and an all-digit value beyond the safe integer range counts as over the cap.
+- Files stored by an inbound fetch that lost a race to another run (or whose row was purged mid-fetch) are deleted instead of left in storage.
 
 ## 0.1.5 — 2026-12-04
 

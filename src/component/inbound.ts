@@ -400,6 +400,17 @@ export const process = internalAction({
     const { row, config } = loaded;
     const secrets: string[] = [];
     const storedIds: Id<"_storage">[] = [];
+    // Stored by this same run; no attachment row references them yet, so
+    // they cannot be shared.
+    const discard = async () => {
+      for (const id of storedIds) {
+        try {
+          await ctx.storage.delete(id);
+        } catch {
+          // Already gone.
+        }
+      }
+    };
     let fetching = false;
     try {
       if (!config) throw new Error("inbound config missing");
@@ -487,7 +498,7 @@ export const process = internalAction({
       }
 
       const bodyByReference = bytes(text) + bytes(html) > BODY_INLINE_LIMIT;
-      await ctx.runMutation(internal.inbound.commit, {
+      const took: boolean = await ctx.runMutation(internal.inbound.commit, {
         inboundId,
         rfcMessageId: b.rfcMessageId,
         inReplyTo: b.inReplyTo,
@@ -509,16 +520,10 @@ export const process = internalAction({
         attachments,
         inline: bodyByReference ? undefined : { text, html },
       });
+      // Another run took the row, or it was purged mid-fetch.
+      if (!took) await discard();
     } catch (e) {
-      // Stored by this same run; no attachment row references them yet, so
-      // they cannot be shared.
-      for (const id of storedIds) {
-        try {
-          await ctx.storage.delete(id);
-        } catch {
-          // Already gone.
-        }
-      }
+      await discard();
       const failure = truncate(cleanError(errorText(e), secrets), MAX_FAILURE);
       // A provider fetch may fail for a moment only: try again on a schedule.
       await ctx.runMutation(
@@ -783,6 +788,11 @@ async function route(
   });
 }
 
+/**
+ * Store the message (or record a duplicate) and route it. Returns whether it
+ * took the row: `false` when the row is no longer `received` (another run
+ * took it, or it was purged), and the caller deletes the files it stored.
+ */
 export const commit = internalMutation({
   args: {
     inboundId: v.id("inbound"),
@@ -809,9 +819,9 @@ export const commit = internalMutation({
       v.object({ text: v.optional(v.string()), html: v.optional(v.string()) }),
     ),
   },
-  handler: async (ctx, args): Promise<null> => {
+  handler: async (ctx, args): Promise<boolean> => {
     const row = await ctx.db.get(args.inboundId);
-    if (row?.state !== "received") return null;
+    if (row?.state !== "received") return false;
     const config = await getConfig(ctx);
     const adopted =
       row.tenant === undefined
@@ -873,7 +883,7 @@ export const commit = internalMutation({
         appNote: "duplicate of a stored message with the same Message-ID",
         ...rawPatch,
       });
-      return null;
+      return true;
     }
     const note = reused ? REUSED_NOTE : undefined;
 
@@ -941,7 +951,7 @@ export const commit = internalMutation({
       byReference: args.inline === undefined,
     });
     await route(ctx, row._id, forApp, config, note);
-    return null;
+    return true;
   },
 });
 
