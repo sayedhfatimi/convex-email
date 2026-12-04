@@ -11,6 +11,8 @@
 
 # @sayedhfatimi/convex-email
 
+<!-- START: Include on https://convex.dev/components -->
+
 Send **and receive** email in [Convex](https://convex.dev), on Resend or Amazon SES, so you can build inboxes, support desks and reply-by-email into your app. One client class, `Email`, stores every message and delivery event and keeps suppressions, unsubscribes and threads in one place, so you can move from one provider to the other without losing any of it.
 
 Live demo: [convex-email.dev](https://convex-email.dev) is a public inbox: email it and watch your message arrive, parsed and verified, grouped into tickets by thread. It also sends to Resend's test addresses. Its source is [convex-email-demo](https://github.com/sayedhfatimi/convex-email-demo).
@@ -1131,6 +1133,8 @@ Not yet verified live:
 - A send for a tenant on SES (SES `TenantName`).
 - A late Resend event arriving after switching to SES.
 - How large a message the default runtime can send and receive. The 10 MiB cap is deliberately conservative until then.
+
+<!-- END: Include on https://convex.dev/components -->
 
 ## Development
 
