@@ -631,8 +631,11 @@ export class Email {
    * true })` deletes them later. A forward of it that has not been composed
    * yet fails. The provider's own copy is untouched (the SES object in your
    * S3 bucket, Resend's stored email), and a forward of it, sent or not,
-   * keeps its own copy (subject, its default Reply-To, which is the original
-   * sender, and its attachment files) until `cleanup` removes it.
+   * keeps its own copy (subject, its default Reply-To, which is the
+   * original's Reply-To, else its From, and its attachment files; once
+   * composed, also its body: the note, then the original's
+   * From/Date/Subject/To/Cc block and its full body) until `cleanup` removes
+   * it.
    * `purged: false` covers every case with nothing to purge: unknown,
    * malformed, already purged, outbound, or another tenant's. The component
    * cannot tell who is asking: authorize the caller before calling this.

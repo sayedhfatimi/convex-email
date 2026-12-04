@@ -63,9 +63,10 @@ export async function reserve(
   earliest: number,
   now: number,
 ): Promise<number> {
-  // Every limited accept reads and writes this one document per provider,
-  // so concurrent accepts serialize on it: Convex retries the OCC conflicts,
-  // and a webhook that still fails is retried by the provider.
+  // Every limited enqueue (accept, automatic retries, `retryInbound`) reads
+  // and writes this one document per provider, so they serialize on it:
+  // Convex retries the OCC conflicts, and a webhook that still fails is
+  // retried by the provider.
   const row = await ctx.db
     .query("rateLimits")
     .withIndex("by_key", (q) => q.eq("key", key))

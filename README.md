@@ -951,9 +951,9 @@ export const purgeMessage = internalMutation({
 ```
 
 - **What goes.** The message, its attachments and its stored bodies. Each inbound row for it becomes a tombstone: `handled`, `appNote: "purged"`, keeping only the provider, provider id and the tenant the notification came with, so the same notification delivered again is still a no-op. `cleanup({ purge: true })` deletes tombstones after its cut-off. `mail.get` then returns `null`, and a later reply citing it starts a new thread.
-- **What stays.** The provider's own copy is untouched: the SES object in your S3 bucket, or the email Resend stores. A forward of the message, sent or not, keeps its own copy (its subject, its default Reply-To, which is the original's Reply-To or sender, and its attachment files) until `cleanup` removes it.
+- **What stays.** The provider's own copy is untouched: the SES object in your S3 bucket, or the email Resend stores. A forward of the message, sent or not, keeps its own copy (its subject, its default Reply-To, which is the original's Reply-To, else its From, and its attachment files; once composed, also its body: your note, then the original's From/Date/Subject/To/Cc block and its full body) until `cleanup` removes it.
 - **Forwards.** A file a forward shares stays with the forward. A queued forward that has not been composed yet fails permanently.
-- **A queued `onInbound` call still runs** with the message's content when you purge from elsewhere; `mail.get(messageId)` returns `null` after the purge.
+- **A queued `onInbound` call still runs** with the message's content when you purge from elsewhere, but a `bodyByReference` body and the attachments can no longer be read; `mail.get(messageId)` returns `null` after the purge.
 - **Rows without a message** (`failed`, still being fetched, or a duplicate) become tombstones. A duplicate's id never removes the stored message.
 - **`{ purged: false }`** means nothing was left to purge in this tenant: an unknown, malformed or already purged id, an outbound message, or another tenant's.
 - **You authorize the caller.** The component cannot tell who is asking.
