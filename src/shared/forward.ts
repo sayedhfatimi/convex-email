@@ -2,7 +2,7 @@
 export const FORWARD_SEPARATOR = "---------- Forwarded message ---------";
 
 const MAX_SUBJECT = 998;
-const HAS_PREFIX = /^\s*(fwd?|fw)\s*:/i;
+const HAS_PREFIX = /^\s*fwd?\s*:/i;
 
 /** Cut to `max` UTF-16 units without leaving half a surrogate pair. */
 function cut(s: string, max: number): string {
@@ -14,13 +14,13 @@ function cut(s: string, max: number): string {
 /**
  * The default subject of a forward: `Fwd: <original>`, or the original as it
  * is when it already starts with a forward prefix (`Fwd:`, `FW:`, `fwd :`),
- * so a forward of a forward never reads `Fwd: Fwd:`. Cut to 998 characters.
+ * so a forward of a forward never reads `Fwd: Fwd:`. Control characters (a
+ * folded subject keeps its tab) become spaces, so a stranger's subject always
+ * passes `send`'s rules. Cut to 998 characters.
  */
 export function forwardSubject(original: string): string {
-  return cut(
-    HAS_PREFIX.test(original) ? original : `Fwd: ${original}`,
-    MAX_SUBJECT,
-  );
+  const s = oneLine(original);
+  return cut(HAS_PREFIX.test(s) ? s : `Fwd: ${s}`, MAX_SUBJECT);
 }
 
 /** The original's headers as shown in the forwarded block, already formatted. */
@@ -33,7 +33,7 @@ export type ForwardOriginal = {
 };
 
 /** Every control character (CR, LF, tab, DEL, …) becomes a space. */
-function oneLine(value: string): string {
+export function oneLine(value: string): string {
   let out = "";
   for (const ch of value) {
     const c = ch.charCodeAt(0);

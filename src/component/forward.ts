@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
+import { parseAddressList } from "../shared/address.js";
 import {
   forwardHeaderBlock,
   forwardSubject,
@@ -14,6 +15,7 @@ import {
   type ForwardPlan,
   findIdempotent,
   type SendInput,
+  validAddress,
   vEnqueueResult,
 } from "./send.js";
 
@@ -39,8 +41,29 @@ export const vForwardInput = v.object({
   stream: v.optional(vStream),
 });
 
-/** Room for the omitted-files list and the HTML markup around the block. */
-const COMPOSE_ALLOWANCE = 16 * 1024;
+/** Room for the HTML markup around the block and the note. */
+const MARKUP_ALLOWANCE = 4 * 1024;
+/** Per omitted file, beyond its escaped name: the size and the list markup. */
+const OMITTED_LINE = 64;
+
+/**
+ * The original's stored address that a default Reply-To may use: parsed as
+ * `send` will parse it, and only when it passes `send`'s address rule (a
+ * stranger's header may hold anything).
+ */
+function usable(stored: string): string | undefined {
+  const parsed = parseAddressList(stored);
+  const only = parsed.length === 1 ? parsed[0]?.address : undefined;
+  return only !== undefined && validAddress(only) ? only : undefined;
+}
+
+/** Reply-To when the caller gives none: the original's, else its From. */
+function defaultReplyTo(row: Doc<"messages">): string[] {
+  const replyTo = row.replyTo.flatMap((a) => usable(a) ?? []);
+  if (replyTo.length > 0) return replyTo;
+  const from = usable(row.from);
+  return from === undefined ? [] : [from];
+}
 
 const bytes = (s: string | undefined) =>
   s === undefined ? 0 : new TextEncoder().encode(s).byteLength;
@@ -85,35 +108,48 @@ export const enqueue = mutation({
       throw new Error("forward: the original's body was removed by cleanup");
     }
 
+    const caps = getAdapter(config.sendVia).capabilities;
+    const files =
+      forward.attachments === false
+        ? []
+        : await ctx.db
+            .query("attachments")
+            .withIndex("by_message", (q) => q.eq("messageId", row._id))
+            .collect();
     const block = forwardHeaderBlock(originalFromRow(row));
+    // Every file could end up in the omitted list, in both parts, with its
+    // name escaped for HTML (at most 6 bytes per byte, as in `&quot;`).
+    const listBytes = files.reduce(
+      (n, f) => n + 2 * (6 * bytes(f.filename) + OMITTED_LINE),
+      0,
+    );
     const bodyBytes =
       (await blobSize(ctx, row.textStorageId)) +
       (await blobSize(ctx, row.htmlStorageId)) +
       bytes(forward.note?.text) +
       bytes(forward.note?.html) +
       2 * bytes(block) +
-      COMPOSE_ALLOWANCE;
+      listBytes +
+      MARKUP_ALLOWANCE;
+    if (bodyBytes > caps.maxMessageBytes) {
+      throw new Error(
+        `forward: the original message is too large to forward (${bodyBytes} bytes; ${config.sendVia} allows ${caps.maxMessageBytes})`,
+      );
+    }
 
     const copies: Doc<"attachments">[] = [];
     const omitted: { filename: string; size: number }[] = [];
-    if (forward.attachments !== false) {
-      const caps = getAdapter(config.sendVia).capabilities;
-      const files = await ctx.db
-        .query("attachments")
-        .withIndex("by_message", (q) => q.eq("messageId", row._id))
-        .collect();
-      let total = bodyBytes;
-      // Keep scanning past a file that does not fit: a later one may.
-      for (const file of files) {
-        if (
-          file.size <= caps.maxAttachmentBytes &&
-          total + file.size <= caps.maxMessageBytes
-        ) {
-          copies.push(file);
-          total += file.size;
-        } else {
-          omitted.push({ filename: file.filename, size: file.size });
-        }
+    let total = bodyBytes;
+    // Keep scanning past a file that does not fit: a later one may.
+    for (const file of files) {
+      if (
+        file.size <= caps.maxAttachmentBytes &&
+        total + file.size <= caps.maxMessageBytes
+      ) {
+        copies.push(file);
+        total += file.size;
+      } else {
+        omitted.push({ filename: file.filename, size: file.size });
       }
     }
 
@@ -122,8 +158,9 @@ export const enqueue = mutation({
       to: forward.to,
       cc: forward.cc,
       bcc: forward.bcc,
-      replyTo:
-        forward.replyTo ?? (row.replyTo.length > 0 ? row.replyTo : [row.from]),
+      // Defaults come from a stranger's message, so they are made safe;
+      // what the caller passes is validated as strictly as `send`.
+      replyTo: forward.replyTo ?? defaultReplyTo(row),
       subject: forward.subject ?? forwardSubject(row.subject),
       category: forward.category,
       tags: forward.tags,

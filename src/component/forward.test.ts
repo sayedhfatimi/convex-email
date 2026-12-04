@@ -13,8 +13,12 @@ import {
 import type { Capabilities, RuntimeConfig } from "../shared/types.js";
 import { register } from "../test.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
+import type { MutationCtx } from "./_generated/server.js";
+import schema from "./schema.js";
+import { enqueueMessage, type ForwardPlan, type SendInput } from "./send.js";
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
+const componentModules = import.meta.glob("./**/*.*s");
 
 const RESEND = {
   provider: "resend",
@@ -54,6 +58,20 @@ const withAttachments = (files: { name: string; size: number }[]) => {
     "--BND--\r\n";
   return toBuffer(new TextEncoder().encode(mime));
 };
+
+/** A plain text message with the given extra header lines. */
+const raw = (headers: string[]) =>
+  toBuffer(
+    new TextEncoder().encode(
+      "From: Sender <sender@example.com>\r\n" +
+        "To: recipient@example.com\r\n" +
+        "Message-ID: <raw-1@example.com>\r\n" +
+        headers.map((h) => `${h}\r\n`).join("") +
+        "MIME-Version: 1.0\r\n" +
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n" +
+        "Body.\r\n",
+    ),
+  );
 
 type Db = {
   query: (table: string) => {
@@ -248,8 +266,8 @@ describe("forward.enqueue", () => {
     const inbound = await s.receive(
       withAttachments([
         { name: "a.bin", size: 1000 },
-        { name: "b.bin", size: 20_000 },
-        { name: "c.bin", size: 15_000 },
+        { name: "b.bin", size: 30_000 },
+        { name: "c.bin", size: 25_000 },
       ]),
     );
     const r = await s.forward({ inbound });
@@ -259,8 +277,8 @@ describe("forward.enqueue", () => {
     );
     expect(copies.map((a) => a.filename)).toEqual(["a.bin"]);
     expect((await s.get(r.messageId)).forward?.omitted).toEqual([
-      { filename: "b.bin", size: 20_000 },
-      { filename: "c.bin", size: 15_000 },
+      { filename: "b.bin", size: 30_000 },
+      { filename: "c.bin", size: 25_000 },
     ]);
   });
 
@@ -333,13 +351,80 @@ describe("forward.enqueue", () => {
     );
   });
 
-  test("refuses attachments passed as ids", async () => {
+  test("the validator takes attachments as a boolean only", async () => {
     const s = await setup();
     const inbound = await s.receive();
     const [att] = await s.attachments();
     await expect(
       s.forward({ inbound, attachments: [att?._id] }),
     ).rejects.toThrow(/attachments/);
+  });
+
+  test("refuses an original whose bodies alone are over the limit", async () => {
+    const s = await setup({ maxMessageBytes: 1000 });
+    const inbound = await s.receive();
+    await expect(s.forward({ inbound })).rejects.toThrow(
+      /^forward: the original message is too large to forward \(\d+ bytes; resend allows 1000\)$/,
+    );
+  });
+
+  test("copies keep the content id and inline disposition", async () => {
+    const s = await setup();
+    const inbound = await s.receive(fixture("inline-group.eml"));
+    const r = await s.forward({ inbound });
+    const all = await s.attachments();
+    const [original] = all.filter((a) => a.messageId === inbound);
+    const [copy] = all.filter((a) => a.messageId === r.messageId);
+    expect(original?.disposition).toBe("inline");
+    expect(original?.contentId).toBeDefined();
+    expect(copy?.disposition).toBe("inline");
+    expect(copy?.contentId).toBe(original?.contentId);
+    expect(copy?.storageId).toBe(original?.storageId);
+  });
+
+  test("a folded subject with a tab forwards with a clean default subject", async () => {
+    const s = await setup();
+    const inbound = await s.receive(
+      raw(["Subject: a long\r\n\tfolded subject"]),
+    );
+    const original = await s.get(inbound);
+    expect(original.subject).toContain("\t");
+    const r = await s.forward({ inbound });
+    expect(r.status).toBe("queued");
+    expect((await s.get(r.messageId)).subject).toBe(
+      `Fwd: ${original.subject.replaceAll("\t", " ")}`,
+    );
+    // A caller's own subject is still checked as strictly as send's.
+    await expect(s.forward({ inbound, subject: "a\tb" })).rejects.toThrow(
+      "subject must not contain control characters",
+    );
+  });
+
+  test("a default Reply-To keeps only valid addresses, else From, else none", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const patch = (fields: object) =>
+      s.inComponent(async (ctx) => {
+        await ctx.db.patch(inbound, fields);
+      });
+
+    await patch({ replyTo: ["a@b@c.io", '"weird;"@z.io', "ok@x.io"] });
+    let r = await s.forward({ inbound });
+    expect((await s.get(r.messageId)).replyTo).toEqual(["ok@x.io"]);
+
+    await patch({ replyTo: ["a@b@c.io", '"weird;"@z.io'] });
+    r = await s.forward({ inbound });
+    expect((await s.get(r.messageId)).replyTo).toEqual(["sender@example.com"]);
+
+    await patch({ from: "x@y@z.io" });
+    r = await s.forward({ inbound });
+    expect(r.status).toBe("queued");
+    expect((await s.get(r.messageId)).replyTo).toEqual([]);
+
+    // A caller's own replyTo is still checked as strictly as send's.
+    await expect(s.forward({ inbound, replyTo: "a@b@c.io" })).rejects.toThrow(
+      '"a@b@c.io" is not a valid address',
+    );
   });
 
   test("test mode and suppression apply", async () => {
@@ -393,5 +478,70 @@ describe("forward.enqueue", () => {
     ).rejects.toThrow(
       "a message with a category needs exactly one recipient across to, cc and bcc",
     );
+  });
+});
+
+describe("enqueueMessage with a forward plan", () => {
+  const config: RuntimeConfig = {
+    providers: ["resend"],
+    sendVia: "resend",
+    credentialsHandle: "handle",
+    testMode: false,
+    testAllowlist: [],
+    adapterOptions: {},
+    keepRawMime: false,
+  };
+  const plan = (of: Id<"messages">): ForwardPlan => ({
+    of,
+    bodyBytes: 0,
+    copies: [],
+    omitted: [],
+  });
+  const run = async (message: Partial<SendInput>) => {
+    setAdapterForTesting("resend", createFakeAdapter());
+    const t = convexTest(schema, componentModules);
+    return await t.run(async (ctx) => {
+      const of = await ctx.db.insert("messages", {
+        direction: "inbound",
+        provider: "raw",
+        stream: "transactional",
+        from: "sender@example.com",
+        to: [],
+        cc: [],
+        bcc: [],
+        replyTo: [],
+        subject: "s",
+        headers: [],
+        rfcMessageId: "<r@x.io>",
+        references: [],
+        threadId: "<r@x.io>",
+        status: "received",
+        tags: {},
+        suppressedRecipients: [],
+        createdAt: 0,
+        updatedAt: 0,
+      });
+      await enqueueMessage(
+        ctx as unknown as MutationCtx,
+        config,
+        { from: "support@example.com", to: "a@x.io", subject: "s", ...message },
+        plan(of),
+      );
+    });
+  };
+
+  test("refuses a body: delivery composes it from the original", async () => {
+    await expect(run({ text: "t" })).rejects.toThrow(
+      "forward: the body is composed from the original",
+    );
+    await expect(run({ html: "<p>t</p>" })).rejects.toThrow(
+      "forward: the body is composed from the original",
+    );
+  });
+
+  test("refuses attachment ids", async () => {
+    await expect(
+      run({ attachments: ["x" as unknown as Id<"attachments">] }),
+    ).rejects.toThrow("forward: pass attachments as a boolean");
   });
 });

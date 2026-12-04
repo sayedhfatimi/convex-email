@@ -86,7 +86,7 @@ function noControl(label: string, value: string, allowTab = false) {
  * One `@` with a non-empty local part and domain; no control character,
  * whitespace, `<`, `>`, `,`, `"` or `;`.
  */
-function validAddress(a: string): boolean {
+export function validAddress(a: string): boolean {
   if (hasControl(a) || /[\s<>,";]/.test(a)) return false;
   const at = a.indexOf("@");
   return at > 0 && at === a.lastIndexOf("@") && at < a.length - 1;
@@ -212,6 +212,10 @@ export async function enqueueMessage(
   if (forward) {
     if ((message.attachments ?? []).length > 0) {
       throw new Error("forward: pass attachments as a boolean");
+    }
+    // Delivery composes a forward's bodies; until then the row has none.
+    if (message.html !== undefined || message.text !== undefined) {
+      throw new Error("forward: the body is composed from the original");
     }
   } else if (message.html === undefined && message.text === undefined) {
     throw new Error("a message needs html or text");

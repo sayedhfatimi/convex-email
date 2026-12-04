@@ -17,6 +17,13 @@ describe("forwardSubject", () => {
     }
   });
 
+  it("turns control characters into spaces", () => {
+    expect(forwardSubject("a long\tfolded\r\nsubject")).toBe(
+      "Fwd: a long folded  subject",
+    );
+    expect(forwardSubject("FW:\tHi")).toBe("FW: Hi");
+  });
+
   it("cuts to 998 characters", () => {
     const out = forwardSubject("x".repeat(998));
     expect(out).toHaveLength(998);
