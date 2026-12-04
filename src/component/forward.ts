@@ -144,7 +144,7 @@ export const enqueue = mutation({
       escapedCopies +
       escapedNote +
       bytes(block) +
-      (hasHtmlPart ? 6 : 1) * bytes(block) +
+      (hasHtmlPart ? 6 * bytes(block) : 0) +
       listBytes +
       MARKUP_ALLOWANCE;
     if (bodyBytes > caps.maxMessageBytes) {

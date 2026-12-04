@@ -454,7 +454,7 @@ describe("forward.enqueue", () => {
     await expect(
       s.forward({ inbound, note: { html: "<p>FYI</p>" } }),
     ).rejects.toThrow(/too large to forward/);
-    // With no HTML part the block appears once more, as plain text only.
+    // With no HTML part the block appears once, as plain text only.
     expect((await s.forward({ inbound })).status).toBe("queued");
   });
 
