@@ -212,6 +212,12 @@ export class Email {
     for (const [provider, rate] of Object.entries(
       options.inboundFetchRate ?? {},
     )) {
+      // Past the types (plain JS), an unknown key would fail every call.
+      if (provider !== "resend" && provider !== "ses") {
+        throw new Error(
+          `inboundFetchRate: unknown provider "${provider}" (expected "resend" or "ses")`,
+        );
+      }
       if (rate === false || rate === undefined) continue;
       const field = fetchRateError(rate);
       if (field === "perSecond") {

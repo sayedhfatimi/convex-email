@@ -116,6 +116,27 @@ describe("Email", () => {
     ).not.toThrow();
   });
 
+  test("constructor rejects an inboundFetchRate key that is not a provider", () => {
+    const component = register(convexTest(appSchema, appModules));
+    // A plain-JS caller, past the types: the component validator would
+    // otherwise refuse every call.
+    for (const inboundFetchRate of [
+      { postmark: { perSecond: 1 } },
+      { postmark: false },
+      { resend: { perSecond: 1 }, Resend: { perSecond: 1 } },
+    ]) {
+      expect(
+        () =>
+          new Email(component, {
+            providers: ["resend"],
+            sendVia: "resend",
+            credentials,
+            inboundFetchRate,
+          } as never),
+      ).toThrow(/inboundFetchRate: unknown provider "(postmark|Resend)"/);
+    }
+  });
+
   test("config() carries inboundFetchRate through unchanged", async () => {
     const t = convexTest(appSchema, appModules);
     const inboundFetchRate = {
