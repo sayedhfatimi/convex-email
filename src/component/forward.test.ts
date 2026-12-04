@@ -1,0 +1,397 @@
+/// <reference types="vite/client" />
+import { readFileSync } from "node:fs";
+import { createFunctionHandle, makeFunctionReference } from "convex/server";
+import { convexTest } from "convex-test";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import appSchema from "../../test/app/schema.js";
+import { resetScript, script } from "../../test/app/script.js";
+import { createFakeAdapter } from "../adapters/fake.js";
+import {
+  resetAdaptersForTesting,
+  setAdapterForTesting,
+} from "../adapters/registry.js";
+import type { Capabilities, RuntimeConfig } from "../shared/types.js";
+import { register } from "../test.js";
+import type { Doc, Id } from "./_generated/dataModel.js";
+
+const appModules = import.meta.glob("../../test/app/**/*.*s");
+
+const RESEND = {
+  provider: "resend",
+  apiKey: "re_secret_key",
+  webhookSecret: "whsec",
+};
+
+const toBuffer = (buf: Uint8Array): ArrayBuffer =>
+  buf.buffer.slice(
+    buf.byteOffset,
+    buf.byteOffset + buf.byteLength,
+  ) as ArrayBuffer;
+
+const fixture = (name: string): ArrayBuffer =>
+  toBuffer(
+    readFileSync(new URL(`../../test/fixtures/${name}`, import.meta.url)),
+  );
+
+/** A multipart message with one attachment per entry, of exactly `size` bytes. */
+const withAttachments = (files: { name: string; size: number }[]) => {
+  const parts = files.map(
+    (f) =>
+      `--BND\r\nContent-Type: application/octet-stream; name="${f.name}"\r\n` +
+      `Content-Disposition: attachment; filename="${f.name}"\r\n` +
+      "Content-Transfer-Encoding: base64\r\n\r\n" +
+      `${Buffer.alloc(f.size, 120).toString("base64")}\r\n`,
+  );
+  const mime =
+    "From: Sender <sender@example.com>\r\n" +
+    "To: recipient@example.com\r\n" +
+    "Subject: Many files\r\n" +
+    "Message-ID: <many-1@example.com>\r\n" +
+    "MIME-Version: 1.0\r\n" +
+    'Content-Type: multipart/mixed; boundary="BND"\r\n\r\n' +
+    "--BND\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nFiles.\r\n" +
+    parts.join("") +
+    "--BND--\r\n";
+  return toBuffer(new TextEncoder().encode(mime));
+};
+
+type Db = {
+  query: (table: string) => {
+    collect: () => Promise<unknown[]>;
+    first: () => Promise<unknown>;
+  };
+  get: (id: string) => Promise<unknown>;
+  insert: (table: string, doc: object) => Promise<string>;
+  patch: (id: string, v: object) => Promise<void>;
+};
+
+async function setup(capabilities: Partial<Capabilities> = {}) {
+  vi.useFakeTimers();
+  resetScript();
+  script.respond = () => RESEND;
+  const fake = createFakeAdapter({ capabilities });
+  setAdapterForTesting("resend", fake);
+  const t = convexTest(appSchema, appModules);
+  const email = register(t);
+  const handle = await t.run(
+    async () =>
+      await createFunctionHandle(
+        makeFunctionReference<"action">("credentials:get"),
+      ),
+  );
+  const config: RuntimeConfig = {
+    providers: ["resend"],
+    sendVia: "resend",
+    credentialsHandle: handle,
+    testMode: false,
+    testAllowlist: [],
+    adapterOptions: {},
+    keepRawMime: false,
+    unsubscribe: { url: "https://app.example/email/unsubscribe" },
+  };
+  const drain = () => t.finishAllScheduledFunctions(vi.runAllTimers);
+  const inComponent = async <R>(fn: (ctx: { db: Db }) => Promise<R>) =>
+    await (
+      t as unknown as {
+        runInComponent: (path: string, f: typeof fn) => Promise<R>;
+      }
+    ).runInComponent("email", fn);
+  const messages = async () =>
+    (await inComponent((ctx) =>
+      ctx.db.query("messages").collect(),
+    )) as Doc<"messages">[];
+  const attachments = async () =>
+    (await inComponent((ctx) =>
+      ctx.db.query("attachments").collect(),
+    )) as Doc<"attachments">[];
+  const get = async (id: Id<"messages">) => {
+    const m = (await inComponent((ctx) => ctx.db.get(id))) as Doc<"messages">;
+    if (!m) throw new Error("no such message");
+    return m;
+  };
+
+  /** Hand in raw MIME, drain, and return the inbound message's id. */
+  const receive = async (
+    mime: ArrayBuffer = fixture("multipart-attachment.eml"),
+  ) => {
+    const inboundId = await t.action(email.inbound.receiveRaw, {
+      config,
+      mime,
+      source: "mailbox-router",
+    });
+    await drain();
+    const row = (await inComponent((ctx) =>
+      ctx.db.get(inboundId),
+    )) as Doc<"inbound">;
+    if (!row.messageId) throw new Error("no inbound message");
+    return row.messageId as Id<"messages">;
+  };
+
+  const forward = async (
+    args: Record<string, unknown>,
+    cfg: RuntimeConfig = config,
+  ) =>
+    await t.run(async (ctx) => {
+      const r = await ctx.runMutation(email.forward.enqueue, {
+        config: cfg,
+        forward: {
+          from: "Support <support@example.com>",
+          to: "ann@x.io",
+          ...args,
+        },
+      } as never);
+      return {
+        messageId: r.messageId as unknown as Id<"messages">,
+        status: r.status,
+        deduplicated: r.deduplicated,
+      };
+    });
+
+  return {
+    t,
+    email,
+    fake,
+    config,
+    drain,
+    inComponent,
+    messages,
+    attachments,
+    get,
+    receive,
+    forward,
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  resetAdaptersForTesting();
+  resetScript();
+});
+
+describe("forward.enqueue", () => {
+  test("queues a forward with forwardOf, default subject and Reply-To", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const original = await s.get(inbound);
+    const r = await s.forward({ inbound });
+    expect(r.status).toBe("queued");
+    expect(r.deduplicated).toBe(false);
+    const m = await s.get(r.messageId);
+    expect(m.direction).toBe("outbound");
+    expect(m.forward?.of).toBe(inbound);
+    expect(m.forward?.omitted).toEqual([]);
+    expect(m.subject).toBe(`Fwd: ${original.subject}`);
+    expect(m.subject).toBe("Fwd: With attachment");
+    expect(m.replyTo).toEqual(["sender@example.com"]);
+    expect(m.headers).toContainEqual({
+      name: "Auto-Submitted",
+      value: "auto-forwarded",
+    });
+    expect(m.inReplyTo).toBeUndefined();
+    expect(m.references).toEqual([]);
+    expect(m.threadId).toBe(m.rfcMessageId);
+    expect(m.htmlStorageId).toBeUndefined();
+    expect(m.textStorageId).toBeUndefined();
+  });
+
+  test("an explicit subject and replyTo win, and a note is stored", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const r = await s.forward({
+      inbound,
+      subject: "FYI",
+      replyTo: "desk@example.com",
+      note: { text: "See below", html: "<p>See below</p>" },
+    });
+    const m = await s.get(r.messageId);
+    expect(m.subject).toBe("FYI");
+    expect(m.replyTo).toEqual(["desk@example.com"]);
+    expect(m.forward?.noteTextStorageId).toBeDefined();
+    expect(m.forward?.noteHtmlStorageId).toBeDefined();
+  });
+
+  test("copies attachment rows onto the same blobs", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const r = await s.forward({ inbound });
+    const all = await s.attachments();
+    const original = all.filter((a) => a.messageId === inbound);
+    const copies = all.filter((a) => a.messageId === r.messageId);
+    expect(original).toHaveLength(1);
+    expect(copies).toHaveLength(original.length);
+    for (const [i, copy] of copies.entries()) {
+      const o = original[i] as Doc<"attachments">;
+      expect(copy._id).not.toBe(o._id);
+      expect(copy).toMatchObject({
+        storageId: o.storageId,
+        filename: o.filename,
+        contentType: o.contentType,
+        size: o.size,
+        disposition: o.disposition,
+      });
+    }
+  });
+
+  test("attachments: false attaches none", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const r = await s.forward({ inbound, attachments: false });
+    const copies = (await s.attachments()).filter(
+      (a) => a.messageId === r.messageId,
+    );
+    expect(copies).toEqual([]);
+    expect((await s.get(r.messageId)).forward?.omitted).toEqual([]);
+  });
+
+  test("over the limit, attaches in order and lists the rest", async () => {
+    const s = await setup({ maxMessageBytes: 30_000 });
+    const inbound = await s.receive(
+      withAttachments([
+        { name: "a.bin", size: 1000 },
+        { name: "b.bin", size: 20_000 },
+        { name: "c.bin", size: 15_000 },
+      ]),
+    );
+    const r = await s.forward({ inbound });
+    expect(r.status).toBe("queued");
+    const copies = (await s.attachments()).filter(
+      (a) => a.messageId === r.messageId,
+    );
+    expect(copies.map((a) => a.filename)).toEqual(["a.bin"]);
+    expect((await s.get(r.messageId)).forward?.omitted).toEqual([
+      { filename: "b.bin", size: 20_000 },
+      { filename: "c.bin", size: 15_000 },
+    ]);
+  });
+
+  test("keeps scanning past a file that does not fit", async () => {
+    const s = await setup({ maxAttachmentBytes: 5000 });
+    const inbound = await s.receive(
+      withAttachments([
+        { name: "a.bin", size: 1000 },
+        { name: "big.bin", size: 6000 },
+        { name: "c.bin", size: 1000 },
+      ]),
+    );
+    const r = await s.forward({ inbound });
+    const copies = (await s.attachments()).filter(
+      (a) => a.messageId === r.messageId,
+    );
+    expect(copies.map((a) => a.filename)).toEqual(["a.bin", "c.bin"]);
+    expect((await s.get(r.messageId)).forward?.omitted).toEqual([
+      { filename: "big.bin", size: 6000 },
+    ]);
+  });
+
+  test("refuses an outbound message, another tenant, and a purged original", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const outbound = await s.t.run(async (ctx) => {
+      const r = await ctx.runMutation(s.email.send.enqueue, {
+        config: s.config,
+        message: {
+          from: "Support <support@example.com>",
+          to: "a@x.io",
+          subject: "s",
+          text: "t",
+        },
+      });
+      return r.messageId;
+    });
+    await expect(s.forward({ inbound: outbound })).rejects.toThrow(
+      "forward: only an inbound message can be forwarded",
+    );
+    await expect(s.forward({ inbound, tenant: "other" })).rejects.toThrow(
+      "forward: message belongs to another tenant",
+    );
+
+    // Mark it handled, then let cleanup purge its bodies.
+    await s.inComponent(async (ctx) => {
+      const m = (await ctx.db.get(inbound)) as Doc<"messages">;
+      await ctx.db.patch(m.inboundId as string, { state: "handled" });
+    });
+    vi.advanceTimersByTime(1000);
+    await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.cleanup.run, { olderThanMs: 0 }),
+    );
+    expect((await s.get(inbound)).bodiesPurgedAt).toEqual(expect.any(Number));
+    await expect(s.forward({ inbound })).rejects.toThrow(
+      "forward: the original's body was removed by cleanup",
+    );
+  });
+
+  test("refuses an unknown message", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    await s.inComponent(async (ctx) => {
+      await (
+        ctx.db as unknown as { delete: (id: string) => Promise<void> }
+      ).delete(inbound);
+    });
+    await expect(s.forward({ inbound })).rejects.toThrow(
+      "forward: no such message",
+    );
+  });
+
+  test("refuses attachments passed as ids", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const [att] = await s.attachments();
+    await expect(
+      s.forward({ inbound, attachments: [att?._id] }),
+    ).rejects.toThrow(/attachments/);
+  });
+
+  test("test mode and suppression apply", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const test = await s.forward(
+      { inbound },
+      { ...s.config, testMode: true, testAllowlist: [] },
+    );
+    expect(test.status).toBe("test");
+
+    await s.inComponent(async (ctx) => {
+      await ctx.db.insert("suppressions", {
+        address: "ann@x.io",
+        reason: "hard_bounce",
+        createdAt: 1,
+      });
+    });
+    const suppressed = await s.forward({ inbound });
+    expect(suppressed.status).toBe("suppressed");
+    expect((await s.get(suppressed.messageId)).suppressedRecipients).toEqual([
+      "ann@x.io",
+    ]);
+  });
+
+  test("a replay with the same idempotencyKey returns the first forward", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const first = await s.forward({ inbound, idempotencyKey: "k1" });
+    const again = await s.forward({ inbound, idempotencyKey: "k1" });
+    expect(again).toEqual({
+      messageId: first.messageId,
+      status: first.status,
+      deduplicated: true,
+    });
+    const outbound = (await s.messages()).filter(
+      (m) => m.direction === "outbound",
+    );
+    expect(outbound).toHaveLength(1);
+    const copies = (await s.attachments()).filter(
+      (a) => a.messageId === first.messageId,
+    );
+    expect(copies).toHaveLength(1);
+  });
+
+  test("a category needs exactly one recipient", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    await expect(
+      s.forward({ inbound, to: ["ann@x.io", "bob@x.io"], category: "news" }),
+    ).rejects.toThrow(
+      "a message with a category needs exactly one recipient across to, cc and bcc",
+    );
+  });
+});

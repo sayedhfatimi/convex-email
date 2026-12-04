@@ -130,6 +130,19 @@ export default defineSchema({
     messageIdReused: v.optional(v.boolean()),
     /** Set by `cleanup` once the bodies and attachments have been removed. */
     bodiesPurgedAt: v.optional(v.number()),
+    /**
+     * Outbound only: a forward of the inbound message `of`. Its bodies are
+     * composed at delivery (from the original and the stored note); `omitted`
+     * lists the original's files left off to fit the provider's limits.
+     */
+    forward: v.optional(
+      v.object({
+        of: v.id("messages"),
+        omitted: v.array(v.object({ filename: v.string(), size: v.number() })),
+        noteTextStorageId: v.optional(v.id("_storage")),
+        noteHtmlStorageId: v.optional(v.id("_storage")),
+      }),
+    ),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
