@@ -16,6 +16,7 @@ import type * as deliver from "../deliver.js";
 import type * as events from "../events.js";
 import type * as forward from "../forward.js";
 import type * as inbound from "../inbound.js";
+import type * as purge from "../purge.js";
 import type * as queries from "../queries.js";
 import type * as send from "../send.js";
 import type * as status from "../status.js";
@@ -39,6 +40,7 @@ const fullApi: ApiFromModules<{
   events: typeof events;
   forward: typeof forward;
   inbound: typeof inbound;
+  purge: typeof purge;
   queries: typeof queries;
   send: typeof send;
   status: typeof status;

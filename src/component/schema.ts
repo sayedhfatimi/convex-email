@@ -224,7 +224,10 @@ export default defineSchema({
     /** Scheduled fetch re-attempts used so far. */
     attempts: v.optional(v.number()),
     appNote: v.optional(v.string()),
-    /** Set by `cleanup` once the message bodies and raw MIME are gone. */
+    /**
+     * Set by `cleanup` once the message bodies and raw MIME are gone, and by
+     * `purge.inbound` on the tombstone it leaves (`appNote: "purged"`).
+     */
     purgedAt: v.optional(v.number()),
   })
     .index("by_state_purged", ["state", "purgedAt"])
@@ -235,7 +238,9 @@ export default defineSchema({
       "provider",
       "providerId",
     ])
-    .index("by_tenant_state", ["tenant", "state"]),
+    .index("by_tenant_state", ["tenant", "state"])
+    /** `purge.inbound`: every row that points at a message. */
+    .index("by_messageId", ["messageId"]),
 
   suppressions: defineTable({
     tenant: v.optional(v.string()),

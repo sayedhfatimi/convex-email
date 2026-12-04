@@ -591,6 +591,28 @@ export class Email {
   }
 
   /**
+   * Remove one inbound message now, by its message id or its inbound row id
+   * (`listUnhandled`'s `id`). The message goes with its attachments and
+   * stored bodies (a file a forward shares stays), and its inbound rows
+   * become tombstones: `handled`, `appNote: "purged"`, keeping only the
+   * provider, provider id and tenant, so a redelivery of the same
+   * notification stays a no-op. `cleanup({ purge: true })` deletes them
+   * later. A forward of it that has not been composed yet fails.
+   * `purged: false` covers every case with nothing to purge: unknown,
+   * malformed, already purged, outbound, or another tenant's. The component
+   * cannot tell who is asking: authorize the caller before calling this.
+   */
+  async purgeInbound(
+    ctx: RunMutationCtx,
+    a: { id: MessageId | InboundId; tenant?: string },
+  ): Promise<{ purged: boolean }> {
+    return await asMutation(ctx).runMutation(this.component.purge.inbound, {
+      id: a.id,
+      tenant: a.tenant ?? this.options.tenant,
+    });
+  }
+
+  /**
    * Remove bodies and attachment files older than `olderThanMs`, keeping
    * message rows and events. With `purge: true`, also delete the rows:
    * outbound messages in a final status not updated since the cut-off (with

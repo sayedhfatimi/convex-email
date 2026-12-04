@@ -933,6 +933,28 @@ export const receiveFromRouter = internalAction({
 
 Without `verdicts`, the component reads a trusted Authentication-Results header (see `trustedAuthServIds`) and otherwise records none. Verdicts you pass are recorded with `source` as their origin, never as the provider's, and are authoritative: no header is read, even when you pass `{}`. The `keepRawMime` option applies to `receiveRaw` only: the raw bytes are stored for it and deleted after parsing unless `keepRawMime` is `true`. Provider-delivered mail is never kept raw by the component.
 
+### Purge one inbound message
+
+`mail.purgeInbound` removes one inbound message now, without waiting for `cleanup`. Pass the message id or the inbound row's `id` from `listUnhandled`.
+
+```ts
+/**
+ * Remove one inbound message now (abuse, a privacy request). Internal: call
+ * it from your own functions, after checking who is asking.
+ */
+export const purgeMessage = internalMutation({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<boolean> =>
+    (await mail.purgeInbound(ctx, { id })).purged,
+});
+```
+
+- **What goes.** The message, its attachments and its stored bodies. Each inbound row for it becomes a tombstone: `handled`, `appNote: "purged"`, keeping only the provider, provider id and tenant, so the same notification delivered again is still a no-op. `cleanup({ purge: true })` deletes tombstones after its cut-off. `mail.get` then returns `null`, and a later reply citing it starts a new thread.
+- **Forwards.** A file a forward shares stays with the forward. A queued forward that has not been composed yet fails permanently.
+- **Rows without a message** (`failed`, still being fetched, or a duplicate) become tombstones. A duplicate's id never removes the stored message.
+- **`{ purged: false }`** means nothing was left to purge in this tenant: an unknown or already purged id, an outbound message, or another tenant's.
+- **You authorize the caller.** The component cannot tell who is asking.
+
 ### Forward a message
 
 `mail.forward` sends a received message on to a person. It returns at once with the new message's id; delivery happens in the background, as for `send`. The sample uses the `staff` table and `requireStaff` from [Build a mailbox](#build-a-mailbox).

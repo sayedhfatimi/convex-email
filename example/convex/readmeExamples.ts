@@ -488,6 +488,16 @@ export const receiveFromRouter = internalAction({
     await mail.receiveRaw(ctx, { mime, source: "console-router" }),
 });
 
+/**
+ * Remove one inbound message now (abuse, a privacy request). Internal: call
+ * it from your own functions, after checking who is asking.
+ */
+export const purgeMessage = internalMutation({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<boolean> =>
+    (await mail.purgeInbound(ctx, { id })).purged,
+});
+
 // --- Forward a message ----------------------------------------------------------
 
 /** The signed-in staff member forwards a received message to themselves. */

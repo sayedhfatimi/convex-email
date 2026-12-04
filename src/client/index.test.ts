@@ -163,6 +163,41 @@ describe("Email", () => {
     expect(view).toMatchObject({ direction: "outbound", forwardOf: inboundId });
   });
 
+  test("purgeInbound passes the default tenant", async () => {
+    vi.useFakeTimers();
+    resetScript();
+    setAdapterForTesting("resend", createFakeAdapter());
+    const t = convexTest(appSchema, appModules);
+    const component = register(t);
+    const options = {
+      providers: ["resend" as const],
+      sendVia: "resend" as const,
+      credentials,
+    };
+    const mail = new Email(component, { ...options, tenant: "t1" });
+    const other = new Email(component, { ...options, tenant: "t2" });
+    const config = await t.run(
+      async () =>
+        await (mail as unknown as { config: () => Promise<never> }).config(),
+    );
+    const inboundId = await t.action(component.inbound.receiveRaw, {
+      config,
+      mime: new TextEncoder().encode(
+        "From: a@example.com\r\nTo: b@example.com\r\nSubject: s\r\n\r\nhi\r\n",
+      ).buffer as ArrayBuffer,
+      source: "router",
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    // The component would fall back to its stored default, `t1`: only the
+    // client's own tenant can make this miss.
+    expect(
+      await t.run(async (ctx) => other.purgeInbound(ctx, { id: inboundId })),
+    ).toEqual({ purged: false });
+    expect(
+      await t.run(async (ctx) => mail.purgeInbound(ctx, { id: inboundId })),
+    ).toEqual({ purged: true });
+  });
+
   test("testMode: false sends for real", async () => {
     vi.useFakeTimers();
     resetScript();

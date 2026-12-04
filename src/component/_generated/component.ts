@@ -206,6 +206,15 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    purge: {
+      inbound: FunctionReference<
+        "mutation",
+        "internal",
+        { id: string; tenant?: string },
+        { purged: boolean },
+        Name
+      >;
+    };
     queries: {
       attachmentUrl: FunctionReference<
         "query",

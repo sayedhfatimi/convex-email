@@ -7,6 +7,10 @@
 - Stored error text also redacts lower-case percent-encoded, doubly JSON-escaped and mid-value base64 or base64url echoes of a credential (for example inside a Basic auth header) for credentials of 8 or more characters (shorter ones are redacted only verbatim), and hides signed URLs whatever their scheme's case or when JSON-escaped.
 - `Authentication-Results` (read only with `trustedAuthServIds`) no longer treats a non-breaking space as a separator, and a clause cut off by an unterminated comment or quote can no longer report `pass` (before, a pass ahead of the opener counted); a failure there still counts. CRLF-folded headers still parse.
 
+### Added
+
+- `mail.purgeInbound(ctx, { id, tenant? })`: remove one inbound message now, by its message id or its inbound row id. The message, its attachments (a file a forward shares stays) and its stored bodies are deleted, and its inbound rows become tombstones (`handled`, `appNote: "purged"`) that keep only the provider, provider id and tenant, so a redelivered notification is still a no-op; `cleanup({ purge: true })` deletes them later. A `failed`, in-flight or duplicate row becomes a tombstone on its own. Returns `{ purged: false }` for an unknown, already purged, outbound or other tenant's id. A queued forward of the message that has not been composed yet fails. The schema gains an index, `inbound.by_messageId` (additive: no migration).
+
 ### Fixed
 
 - Plain text derived from HTML keeps a link's URL on the line of a block the link wraps.

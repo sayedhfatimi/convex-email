@@ -1,4 +1,4 @@
-import { internalMutationGeneric } from "convex/server";
+import { componentsGeneric, internalMutationGeneric } from "convex/server";
 import { v } from "convex/values";
 import {
   vInboundForApp,
@@ -32,6 +32,22 @@ export const inbound = internalMutationGeneric({
   handler: async (_ctx, args) => {
     receivedInbound.push(args);
     return script.onInbound(args);
+  },
+});
+
+/** An `onInbound` handler that purges the message it was handed. */
+export const inboundThenPurge = internalMutationGeneric({
+  args: vInboundForApp,
+  handler: async (ctx, args) => {
+    // The test app has no generated component bindings.
+    const components = componentsGeneric() as unknown as {
+      email: { purge: { inbound: never } };
+    };
+    await ctx.runMutation(components.email.purge.inbound, {
+      id: args.messageId,
+      tenant: args.tenant,
+    } as never);
+    return { handled: true };
   },
 });
 
