@@ -347,18 +347,7 @@ export async function enqueueMessage(
   }
 
   // 2 and 3. Suppression, then unsubscribes for the category.
-  const dropped: string[] = [];
-  const keep = async (list: string[]) => {
-    const kept: string[] = [];
-    for (const address of list) {
-      const out =
-        (await isSuppressed(ctx, tenant, address)) ||
-        (message.category !== undefined &&
-          (await isUnsubscribed(ctx, tenant, address, message.category)));
-      (out ? dropped : kept).push(address);
-    }
-    return kept;
-  };
+  const { keep, dropped } = recipientFilter(ctx, tenant, message.category);
   const to = await keep(toList);
   const cc = await keep(ccList);
   const bcc = await keep(bccList);
@@ -473,8 +462,35 @@ export async function enqueueMessage(
 }
 
 /**
+ * Drops suppressed recipients, and unsubscribed ones when the message has a
+ * category. `keep` filters one list; `dropped` collects every address it
+ * removed, across all the lists passed through it.
+ */
+function recipientFilter(
+  ctx: MutationCtx,
+  tenant: string | undefined,
+  category: string | undefined,
+): { keep: (list: string[]) => Promise<string[]>; dropped: string[] } {
+  const dropped: string[] = [];
+  const keep = async (list: string[]) => {
+    const kept: string[] = [];
+    for (const address of list) {
+      const out =
+        (await isSuppressed(ctx, tenant, address)) ||
+        (category !== undefined &&
+          (await isUnsubscribed(ctx, tenant, address, category)));
+      (out ? dropped : kept).push(address);
+    }
+    return kept;
+  };
+  return { keep, dropped };
+}
+
+/**
  * Test mode: true when it is on and any recipient is outside the allowlist,
  * so nothing may leave. No config means test mode was never set: not blocked.
+ * Recipients are already bare and lower-cased (`addresses()` at enqueue, the
+ * stored row at retry); only the allowlist needs normalising.
  */
 function blockedByTestMode(
   config: { testMode: boolean; testAllowlist: string[] } | null,
@@ -482,7 +498,7 @@ function blockedByTestMode(
 ): boolean {
   if (!config?.testMode) return false;
   const allow = new Set(config.testAllowlist.map(normalizeAddress));
-  return !recipients.every((a) => allow.has(normalizeAddress(a)));
+  return !recipients.every((a) => allow.has(a));
 }
 
 /**
@@ -523,23 +539,11 @@ export const retry = mutation({
         "this message may already have been delivered: an attempt got no answer from the provider (a network error or timeout). Pass { force: true } to send it again anyway",
       );
     }
-    const dropped: string[] = [];
-    const keep = async (list: string[]) => {
-      const kept: string[] = [];
-      for (const address of list) {
-        const out =
-          (await isSuppressed(ctx, message.tenant, address)) ||
-          (message.category !== undefined &&
-            (await isUnsubscribed(
-              ctx,
-              message.tenant,
-              address,
-              message.category,
-            )));
-        (out ? dropped : kept).push(address);
-      }
-      return kept;
-    };
+    const { keep, dropped } = recipientFilter(
+      ctx,
+      message.tenant,
+      message.category,
+    );
     const to = await keep(message.to);
     const cc = await keep(message.cc);
     const bcc = await keep(message.bcc);
