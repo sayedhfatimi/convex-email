@@ -251,7 +251,7 @@ So mail reaches the inbox it was delivered to even when its headers name none of
 
 A message handed in with `receiveRaw` has no `deliveredTo`: your own code received it and knows its envelope. Only then does `fileTeamMail` fall back to `m.to` and `m.cc`, the `To` and `Cc` headers as the sender wrote them, so a raw message that Bcc'd your inbox names none of your inboxes and is unrouted. An empty `deliveredTo` is different: the mail was delivered to none of your inboxes' domains. `fileTeamMail` does not fall back to the headers for it, because a header can name an address the mail was never delivered to; on the account-level route it is unrouted.
 
-Routing by `deliveredTo` is safe for tenants: a tenant gets a message only when it was delivered to one of the tenant's addresses, and everything in the message came from its sender, who could have mailed the tenant directly. No one else's mail is moved into a tenant's inbox. Routing a raw hand-in by its headers is safe in the same way: its sender named the tenant's address.
+Routing by `deliveredTo` is safe for tenants: a tenant gets a message only when it was delivered to one of the tenant's addresses (or, on Resend without `received_for`, named one in its headers), and everything in the message came from its sender, who could have mailed the tenant directly. No one else's mail is moved into a tenant's inbox. Routing a raw hand-in by its headers is safe in the same way: its sender named the tenant's address.
 
 `deliveredTo` can name Bcc'd addresses. Each tenant's row stores only the one inbox of its own that the mail reached, never the list: copying `deliveredTo` into a row would show a tenant who else got the message by Bcc. Only your operators' `unroutedMail` keeps the list, and only for mail no tenant gets.
 
@@ -266,7 +266,7 @@ On the account-level route, a reply to a message you sent with a `tenant` takes 
 The adopted tenant still matters in two places:
 
 - **The component's message** is stored in the adopted tenant, so `get` returns that tenant, and `send` accepts the message's component id in `inReplyTo` only for that tenant (see [Replying](#replying)).
-- **`parent`** is the adopted tenant's outbound message, with the `tags` you sent it with. `threadFor` looks it up only among the rows of the tenant it is filing for, so a parent from another tenant finds nothing. Do not copy `parent` or its `tags` into another tenant's row.
+- **`parent`** is the adopted tenant's outbound message, with the `tags` you sent it with. `threadFor` looks it up only among the rows of the tenant it is filing for, so a parent from another tenant finds nothing. Do not copy `parent` or its `tags` into another tenant's row. An adopted reply filed in another of that tenant's threads has no `parent`; don't assume one.
 
 A stranger who quotes your Message-ID gets neither a tenant nor a `parent`, and is routed by the inboxes their mail was delivered to, like anyone else.
 

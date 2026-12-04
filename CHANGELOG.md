@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-`vInboundForApp` gains `deliveredTo` and `parent.threadId`, so an `onInbound` declared with `args: vInboundForApp` keeps type-checking; one declared with a hand-written validator must add them.
+Upgrade note: `vInboundForApp` gains `deliveredTo` and `parent.threadId`, so an `onInbound` declared with `args: vInboundForApp` needs no change. If your `onInbound` uses a hand-written validator instead, add both fields before you upgrade: Convex rejects the unknown fields, so every Resend and SES message fails the handler's argument validation and stays unhandled until the validator is updated. Then run `retryInbound` on those messages.
 
 ### Added
 
-- `deliveredTo` on `onInbound` messages (`InboundForApp`): the addresses the provider delivered the message to, lower-cased and de-duplicated. SES: the envelope recipients. Resend: `received_for`, or `to`, `cc` and `bcc` when Resend sends none, keeping only addresses at your `ownDomains` (so it can be empty). Absent for `receiveRaw`. It can name Bcc'd addresses: show a tenant only its own. At most 500 addresses. Filled from the stored notification, so mail received before the upgrade and run through `onInbound` again (`retryInbound`) gets it too, from what was stored then: on Resend, the unfiltered `to`, `cc` and `bcc`, other domains included. The team-inbox guide now routes by it, so Bcc'd and mailing-list mail reaches its inbox.
+- `deliveredTo` on `onInbound` messages (`InboundForApp`): the addresses the provider delivered the message to, lower-cased and de-duplicated. SES: the envelope recipients. Resend: `received_for`, or `to`, `cc` and `bcc` when Resend sends none, keeping only addresses at your `ownDomains` (so it can be empty). Absent for `receiveRaw`. It can name Bcc'd addresses: show a tenant only its own. At most 500 addresses. Filled from the stored notification, so mail received before the upgrade and run through `onInbound` again (`retryInbound`) gets it too, from what was stored then: on Resend, the unfiltered `to`, `cc` and `bcc`, other domains included. The team-inbox guide now routes by it, so Bcc'd and mailing-list mail reaches its inbox; its `unroutedMail.named` field is now `recipients`, so rename it if you copied the table.
 - `parent.threadId` on `onInbound` messages, always the message's own `threadId`.
 
 ### Fixed
