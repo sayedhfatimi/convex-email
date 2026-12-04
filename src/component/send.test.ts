@@ -306,6 +306,21 @@ describe("send.enqueue", () => {
     expect(c.messageId).not.toBe(a.messageId);
   });
 
+  test("an idempotent replay with inReplyTo returns the first message, even after the parent is gone", async () => {
+    const t = setup();
+    const parent = await send(t, {});
+    const call = { idempotencyKey: "k", inReplyTo: parent.messageId };
+    const first = await send(t, call);
+    await t.run((ctx) => ctx.db.delete(parent.messageId as never));
+    const replay = await send(t, call);
+    expect(replay.messageId).toBe(first.messageId);
+    expect(replay.deduplicated).toBe(true);
+    // one parent deleted, one reply: the replay wrote nothing and did not throw "inReplyTo: no such message"
+    expect(
+      await t.run((ctx) => ctx.db.query("messages").collect()),
+    ).toHaveLength(1);
+  });
+
   test("test mode marks test unless all recipients allowlisted", async () => {
     const t = setup();
     const config = {

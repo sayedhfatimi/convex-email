@@ -845,6 +845,43 @@ describe("retrySend", () => {
     expect(fake.sent).toHaveLength(9);
   });
 
+  test("a forced retry of an ambiguous message under test mode becomes test and stays ambiguous", async () => {
+    const { t, email, fake, send, get, drain } = await setup([
+      {
+        ok: false,
+        retryable: true,
+        ambiguous: true,
+        error: "Resend request failed",
+      },
+      ...Array.from({ length: 7 }, () => ({
+        ok: false as const,
+        retryable: true,
+        error: "503 down",
+      })),
+    ]);
+    const r = await send();
+    await drain();
+    const messageId = r.messageId as never;
+    expect(await get(messageId)).toMatchObject({
+      status: "failed",
+      deliveryAmbiguous: true,
+    });
+    await patchComponent(t, async (db) => {
+      const row = await db.query("config").first();
+      if (!row) throw new Error("no config");
+      await db.patch(row._id, { testMode: true, testAllowlist: [] });
+    });
+    expect(await t.mutation(email.send.retry, { messageId, force: true })).toBe(
+      "test",
+    );
+    expect(await get(messageId)).toMatchObject({
+      status: "test",
+      deliveryAmbiguous: true,
+    });
+    await drain();
+    expect(fake.sent).toHaveLength(8);
+  });
+
   test("a forced retry clears deliveryAmbiguous, so a later definite failure retries without force", async () => {
     const { t, email, send, get, drain } = await setup([
       {
