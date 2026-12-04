@@ -626,9 +626,13 @@ export class Email {
    * (`listUnhandled`'s `id`). The message goes with its attachments and
    * stored bodies (a file a forward shares stays), and its inbound rows
    * become tombstones: `handled`, `appNote: "purged"`, keeping only the
-   * provider, provider id and tenant, so a redelivery of the same
-   * notification stays a no-op. `cleanup({ purge: true })` deletes them
-   * later. A forward of it that has not been composed yet fails.
+   * provider, provider id and the tenant the notification came with, so a
+   * redelivery of the same notification stays a no-op. `cleanup({ purge:
+   * true })` deletes them later. A forward of it that has not been composed
+   * yet fails. The provider's own copy is untouched (the SES object in your
+   * S3 bucket, Resend's stored email), and a forward of it, sent or not,
+   * keeps its own copy (subject, its default Reply-To, which is the original
+   * sender, and its attachment files) until `cleanup` removes it.
    * `purged: false` covers every case with nothing to purge: unknown,
    * malformed, already purged, outbound, or another tenant's. The component
    * cannot tell who is asking: authorize the caller before calling this.
