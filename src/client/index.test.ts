@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { readFileSync } from "node:fs";
 import { makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -104,6 +105,62 @@ describe("Email", () => {
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect(await t.run(async (ctx) => mail.status(ctx, id))).toBe("test");
     expect(fake.sent).toHaveLength(0);
+  });
+
+  test("forward passes the config and returns the message id", async () => {
+    vi.useFakeTimers();
+    resetScript();
+    script.respond = () => ({
+      provider: "resend",
+      apiKey: "k",
+      webhookSecret: "w",
+    });
+    setAdapterForTesting("resend", createFakeAdapter());
+    const t = convexTest(appSchema, appModules);
+    const component = register(t);
+    const mail = new Email(component, {
+      providers: ["resend"],
+      sendVia: "resend",
+      credentials,
+      testMode: false,
+    });
+    const buf = readFileSync(
+      new URL("../../test/fixtures/multipart-attachment.eml", import.meta.url),
+    );
+    const config = await t.run(
+      async () =>
+        await (mail as unknown as { config: () => Promise<never> }).config(),
+    );
+    await t.action(component.inbound.receiveRaw, {
+      config,
+      mime: buf.buffer.slice(
+        buf.byteOffset,
+        buf.byteOffset + buf.byteLength,
+      ) as ArrayBuffer,
+      source: "router",
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const inbound = await (
+      t as unknown as {
+        runInComponent: (
+          p: string,
+          f: (ctx: {
+            db: { query: (n: string) => { first: () => Promise<unknown> } };
+          }) => Promise<unknown>,
+        ) => Promise<unknown>;
+      }
+    ).runInComponent("email", (ctx) => ctx.db.query("messages").first());
+    const inboundId = (inbound as { _id: string })._id;
+    const id = await t.run(async (ctx) =>
+      mail.forward(ctx, {
+        inbound: inboundId,
+        from: "Support <support@example.com>",
+        to: "ann@x.io",
+      }),
+    );
+    expect(typeof id).toBe("string");
+    const view = await t.run(async (ctx) => mail.get(ctx, id));
+    expect(view).toMatchObject({ direction: "outbound", forwardOf: inboundId });
   });
 
   test("testMode: false sends for real", async () => {

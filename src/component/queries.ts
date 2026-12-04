@@ -49,6 +49,8 @@ const vMessageView = v.object({
   truncated: v.boolean(),
   /** Inbound: the text was derived from the HTML (the sender sent no text part). */
   textFromHtml: v.boolean(),
+  /** Outbound: the inbound message this forwards. */
+  forwardOf: v.optional(v.id("messages")),
   /** Outbound: an attempt got no provider answer, so it may have been delivered. */
   deliveryAmbiguous: v.boolean(),
   /** Inbound: the tenant was taken from the outbound message it answers. */
@@ -126,6 +128,7 @@ export const get = query({
       bodiesPurged: m.bodiesPurgedAt !== undefined,
       truncated: m.truncated === true,
       textFromHtml: m.textFromHtml === true,
+      forwardOf: m.forward?.of,
       deliveryAmbiguous: m.deliveryAmbiguous === true,
       tenantAdopted: m.tenantAdopted === true,
       attachments: attachments.map((a) => ({

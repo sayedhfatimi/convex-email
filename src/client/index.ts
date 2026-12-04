@@ -81,6 +81,27 @@ export type SendInput = {
   idempotencyKey?: string;
 };
 
+export type ForwardInput = {
+  /** The inbound message to forward. */
+  inbound: MessageId;
+  from: string;
+  to: string | string[];
+  cc?: string | string[];
+  bcc?: string | string[];
+  replyTo?: string | string[];
+  subject?: string;
+  /** Your own words, placed above the forwarded message. */
+  note?: { text?: string; html?: string };
+  /** Include the original's attachments (default true). */
+  attachments?: boolean;
+  /** Unsubscribe category; adds List-Unsubscribe headers. */
+  category?: string;
+  tags?: Record<string, string>;
+  tenant?: string;
+  idempotencyKey?: string;
+  stream?: Stream;
+};
+
 export type EmailOptions = {
   /** Every provider this deployment talks to. */
   providers: ProviderName[];
@@ -209,6 +230,36 @@ export class Email {
       {
         config: await this.config(),
         message: msg,
+      },
+    );
+    return messageId;
+  }
+
+  /**
+   * Queue a forward of an inbound message (the inline-forward style).
+   * Returns at once; delivery happens in the background.
+   *
+   * The body is composed at delivery: the optional `note`, then a "Forwarded
+   * message" block (From/Date/Subject/To/Cc), then the original body. The
+   * original's attachments are included by default (`attachments: false`
+   * leaves them off); files that would push the message past the provider's
+   * size limits are left off and listed in the body. The default subject is
+   * "Fwd: " plus the original subject, and the default Reply-To is the
+   * original sender.
+   *
+   * Throws for a non-inbound message, a message from another tenant, or a
+   * message whose body `cleanup` already removed.
+   *
+   * The component cannot authorize the caller: the app must. Derive who may
+   * forward, and to which address, from `ctx.auth` in the calling mutation,
+   * and never trust ids from args blindly.
+   */
+  async forward(ctx: RunMutationCtx, f: ForwardInput): Promise<MessageId> {
+    const { messageId } = await asMutation(ctx).runMutation(
+      this.component.forward.enqueue,
+      {
+        config: await this.config(),
+        forward: f,
       },
     );
     return messageId;

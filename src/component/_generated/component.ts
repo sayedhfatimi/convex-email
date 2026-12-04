@@ -255,6 +255,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | "failed"
               | "rejected";
           }>;
+          forwardOf?: string;
           from: string;
           htmlUrl: string | null;
           id: string;
