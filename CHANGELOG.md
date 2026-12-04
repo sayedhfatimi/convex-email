@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Stored error text also redacts lower-case percent-encoded, doubly JSON-escaped and mid-value base64 echoes of a credential (for example inside a Basic auth header), and hides signed URLs whatever their scheme's case or when JSON-escaped.
+- `Authentication-Results` (read only with `trustedAuthServIds`) no longer treats a non-breaking space as a separator, and ignores a whole clause that an unterminated comment or quote cuts off (before, the verdict ahead of it counted). CRLF-folded headers still parse.
+
+### Fixed
+
+- Plain text derived from HTML keeps a link's URL on the line of a block the link wraps.
+- A declared-length inbound download (an SES message, a Resend attachment) is read into one buffer, about halving peak memory, and attachments parsed from MIME are no longer copied a second time.
+- A failing stream cancel no longer turns an oversize Resend attachment into a failed message: it is skipped and the message marked truncated, as intended.
+- A `Content-Length` that is not plain digits is ignored rather than trusted.
+
 ## 0.1.4 — 2026-12-03
 
 ### Added
