@@ -272,6 +272,16 @@ export const vMessageStatus = v.union(
   v.literal("rejected"),
 );
 
+export const vFetchRate = v.union(
+  v.object({ perSecond: v.number(), burst: v.optional(v.number()) }),
+  v.literal(false),
+);
+
+export const vInboundFetchRate = v.object({
+  resend: v.optional(vFetchRate),
+  ses: v.optional(vFetchRate),
+});
+
 export const vRuntimeConfig = v.object({
   providers: v.array(vProviderName),
   sendVia: vProviderName,
@@ -289,4 +299,5 @@ export const vRuntimeConfig = v.object({
   keepRawMime: v.boolean(),
   messageIdDomain: v.optional(v.string()),
   trustedAuthServIds: v.optional(v.array(v.string())),
+  inboundFetchRate: v.optional(vInboundFetchRate),
 });

@@ -30,7 +30,7 @@ const PURGEABLE: Doc<"messages">["status"][] = [
   "rejected",
 ];
 
-type Budget = { messages: number; attachments: number; events: number };
+export type Budget = { messages: number; attachments: number; events: number };
 
 /**
  * Remove stored bodies and attachment files of messages older than
@@ -270,7 +270,7 @@ async function purgeMessage(
  * deleted, or null when a budget runs out: events deleted by then stay
  * deleted, and the row stays for the next call.
  */
-async function deleteMessage(
+export async function deleteMessage(
   ctx: MutationCtx,
   message: Doc<"messages">,
   budget: Budget,

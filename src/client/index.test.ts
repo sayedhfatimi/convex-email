@@ -77,6 +77,89 @@ describe("Email", () => {
     ).not.toThrow();
   });
 
+  test("constructor rejects an invalid inboundFetchRate", () => {
+    const component = register(convexTest(appSchema, appModules));
+    const base = {
+      providers: ["resend" as const, "ses" as const],
+      sendVia: "resend" as const,
+      credentials,
+    };
+    for (const resend of [
+      { perSecond: 0 },
+      { perSecond: -1 },
+      { perSecond: Number.NaN },
+      { perSecond: Number.POSITIVE_INFINITY },
+      { perSecond: 1, burst: 1.5 },
+      { perSecond: 1, burst: 0 },
+    ]) {
+      expect(
+        () => new Email(component, { ...base, inboundFetchRate: { resend } }),
+      ).toThrow(/inboundFetchRate\.resend/);
+    }
+    expect(
+      () =>
+        new Email(component, {
+          ...base,
+          inboundFetchRate: { ses: { perSecond: 0 } },
+        }),
+    ).toThrow(/inboundFetchRate\.ses/);
+    expect(
+      () =>
+        new Email(component, { ...base, inboundFetchRate: { resend: false } }),
+    ).not.toThrow();
+    expect(
+      () =>
+        new Email(component, {
+          ...base,
+          inboundFetchRate: { ses: { perSecond: 10, burst: 5 } },
+        }),
+    ).not.toThrow();
+  });
+
+  test("constructor rejects an inboundFetchRate key that is not a provider", () => {
+    const component = register(convexTest(appSchema, appModules));
+    // A plain-JS caller, past the types: the component validator would
+    // otherwise refuse every call.
+    for (const inboundFetchRate of [
+      { postmark: { perSecond: 1 } },
+      { postmark: false },
+      { resend: { perSecond: 1 }, Resend: { perSecond: 1 } },
+    ]) {
+      expect(
+        () =>
+          new Email(component, {
+            providers: ["resend"],
+            sendVia: "resend",
+            credentials,
+            inboundFetchRate,
+          } as never),
+      ).toThrow(/inboundFetchRate: unknown provider "(postmark|Resend)"/);
+    }
+  });
+
+  test("config() carries inboundFetchRate through unchanged", async () => {
+    const t = convexTest(appSchema, appModules);
+    const inboundFetchRate = {
+      resend: { perSecond: 2, burst: 3 },
+      ses: false as const,
+    };
+    const mail = new Email(register(t), {
+      providers: ["resend", "ses"],
+      sendVia: "resend",
+      credentials,
+      inboundFetchRate,
+    });
+    const config = await t.run(
+      async () =>
+        await (
+          mail as unknown as {
+            config: () => Promise<{ inboundFetchRate?: unknown }>;
+          }
+        ).config(),
+    );
+    expect(config.inboundFetchRate).toEqual(inboundFetchRate);
+  });
+
   test("testMode defaults to true: a send with no options is `test`", async () => {
     vi.useFakeTimers();
     resetScript();
@@ -161,6 +244,41 @@ describe("Email", () => {
     expect(typeof id).toBe("string");
     const view = await t.run(async (ctx) => mail.get(ctx, id));
     expect(view).toMatchObject({ direction: "outbound", forwardOf: inboundId });
+  });
+
+  test("purgeInbound passes the default tenant", async () => {
+    vi.useFakeTimers();
+    resetScript();
+    setAdapterForTesting("resend", createFakeAdapter());
+    const t = convexTest(appSchema, appModules);
+    const component = register(t);
+    const options = {
+      providers: ["resend" as const],
+      sendVia: "resend" as const,
+      credentials,
+    };
+    const mail = new Email(component, { ...options, tenant: "t1" });
+    const other = new Email(component, { ...options, tenant: "t2" });
+    const config = await t.run(
+      async () =>
+        await (mail as unknown as { config: () => Promise<never> }).config(),
+    );
+    const inboundId = await t.action(component.inbound.receiveRaw, {
+      config,
+      mime: new TextEncoder().encode(
+        "From: a@example.com\r\nTo: b@example.com\r\nSubject: s\r\n\r\nhi\r\n",
+      ).buffer as ArrayBuffer,
+      source: "router",
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    // The component would fall back to its stored default, `t1`: only the
+    // client's own tenant can make this miss.
+    expect(
+      await t.run(async (ctx) => other.purgeInbound(ctx, { id: inboundId })),
+    ).toEqual({ purged: false });
+    expect(
+      await t.run(async (ctx) => mail.purgeInbound(ctx, { id: inboundId })),
+    ).toEqual({ purged: true });
   });
 
   test("testMode: false sends for real", async () => {

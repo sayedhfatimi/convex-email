@@ -5,6 +5,7 @@ import {
   vAddr,
   vDisposition,
   vEventType,
+  vInboundFetchRate,
   vInboundNotification,
   vMessageStatus,
   vProviderName,
@@ -47,6 +48,7 @@ export default defineSchema({
     keepRawMime: v.boolean(),
     messageIdDomain: v.optional(v.string()),
     trustedAuthServIds: v.optional(v.array(v.string())),
+    inboundFetchRate: v.optional(vInboundFetchRate),
   }),
 
   messages: defineTable({
@@ -212,6 +214,8 @@ export default defineSchema({
     provider: vInboundProvider,
     providerId: v.optional(v.string()),
     tenant: v.optional(v.string()),
+    /** `tenant` was adopted from our message the mail answers, not the route's. */
+    tenantAdopted: v.optional(v.literal(true)),
     /** What the provider told us: where the content lives, who it was for. */
     notification: v.optional(vInboundNotification),
     source: v.optional(v.string()),
@@ -224,7 +228,10 @@ export default defineSchema({
     /** Scheduled fetch re-attempts used so far. */
     attempts: v.optional(v.number()),
     appNote: v.optional(v.string()),
-    /** Set by `cleanup` once the message bodies and raw MIME are gone. */
+    /**
+     * Set by `cleanup` once the message bodies and raw MIME are gone, and by
+     * `purge.inbound` on the tombstone it leaves (`appNote: "purged"`).
+     */
     purgedAt: v.optional(v.number()),
   })
     .index("by_state_purged", ["state", "purgedAt"])
@@ -235,7 +242,9 @@ export default defineSchema({
       "provider",
       "providerId",
     ])
-    .index("by_tenant_state", ["tenant", "state"]),
+    .index("by_tenant_state", ["tenant", "state"])
+    /** `purge.inbound`: every row that points at a message. */
+    .index("by_messageId", ["messageId"]),
 
   suppressions: defineTable({
     tenant: v.optional(v.string()),
@@ -244,6 +253,15 @@ export default defineSchema({
     sourceMessageId: v.optional(v.id("messages")),
     createdAt: v.number(),
   }).index("by_tenant_address", ["tenant", "address"]),
+
+  /**
+   * One GCRA "theoretical arrival time" per budget, keyed by provider name:
+   * the earliest a fetch could start if the budget had no burst left.
+   */
+  rateLimits: defineTable({ key: v.string(), tat: v.number() }).index(
+    "by_key",
+    ["key"],
+  ),
 
   unsubscribes: defineTable({
     tenant: v.optional(v.string()),

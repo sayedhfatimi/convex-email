@@ -11,6 +11,7 @@ import {
   type PublicHttpAction,
 } from "convex/server";
 import type { ComponentApi } from "../component/_generated/component.js";
+import { fetchRateError } from "../shared/fetchRate.js";
 import type {
   CredentialPurpose,
   EventForApp,
@@ -29,6 +30,7 @@ export type {
   CredentialPurpose,
   EventForApp,
   EventType,
+  FetchRate,
   InboundForApp,
   MessageStatus,
   ProviderName,
@@ -155,6 +157,12 @@ export type EmailOptions = {
   messageIdDomain?: string;
   /** `Authentication-Results` authserv-ids to trust for inbound verdicts. */
   trustedAuthServIds?: string[];
+  /**
+   * How fast inbound mail is fetched from each provider; `false` turns the
+   * limit off. Defaults: Resend `{ perSecond: 1 }`, SES none. Fetches past
+   * the budget wait for their slot; none are dropped.
+   */
+  inboundFetchRate?: RuntimeConfig["inboundFetchRate"];
 };
 
 type QueryCtx = Pick<GenericQueryCtx<GenericDataModel>, "runQuery">;
@@ -201,6 +209,28 @@ export class Email {
         'resend.ownDomains is required when "resend" is a provider and onInbound is set: without it every Resend inbound message is ignored',
       );
     }
+    for (const [provider, rate] of Object.entries(
+      options.inboundFetchRate ?? {},
+    )) {
+      // Past the types (plain JS), an unknown key would fail every call.
+      if (provider !== "resend" && provider !== "ses") {
+        throw new Error(
+          `inboundFetchRate: unknown provider "${provider}" (expected "resend" or "ses")`,
+        );
+      }
+      if (rate === false || rate === undefined) continue;
+      const field = fetchRateError(rate);
+      if (field === "perSecond") {
+        throw new Error(
+          `inboundFetchRate.${provider}.perSecond must be a finite number above 0`,
+        );
+      }
+      if (field === "burst") {
+        throw new Error(
+          `inboundFetchRate.${provider}.burst must be a whole number of at least 1`,
+        );
+      }
+    }
   }
 
   /** The per-call config the component stores; it never carries credentials. */
@@ -228,6 +258,7 @@ export class Email {
       keepRawMime: o.keepRawMime ?? false,
       messageIdDomain: o.messageIdDomain,
       trustedAuthServIds: o.trustedAuthServIds,
+      inboundFetchRate: o.inboundFetchRate,
     };
   }
 
@@ -588,6 +619,35 @@ export class Email {
     id: InboundId,
   ): Promise<{ acted: boolean; state: InboundView["state"] }> {
     return await ctx.runAction(this.component.inbound.retry, { id });
+  }
+
+  /**
+   * Remove one inbound message now, by its message id or its inbound row id
+   * (`listUnhandled`'s `id`). The message goes with its attachments and
+   * stored bodies (a file a forward shares stays), and its inbound rows
+   * become tombstones: `handled`, `appNote: "purged"`, keeping only the
+   * provider, provider id and the tenant the notification came with, so a
+   * redelivery of the same notification stays a no-op. `cleanup({ purge:
+   * true })` deletes them later. A forward of it that has not been composed
+   * yet fails. The provider's own copy is untouched (the SES object in your
+   * S3 bucket, Resend's stored email), and a forward of it, sent or not,
+   * keeps its own copy (subject, its default Reply-To, which is the
+   * original's Reply-To, else its From, and its attachment files; once
+   * composed, also its body: the note, then the original's
+   * From/Date/Subject/To/Cc block and its full body) until `cleanup` removes
+   * it.
+   * `purged: false` covers every case with nothing to purge: unknown,
+   * malformed, already purged, outbound, or another tenant's. The component
+   * cannot tell who is asking: authorize the caller before calling this.
+   */
+  async purgeInbound(
+    ctx: RunMutationCtx,
+    a: { id: MessageId | InboundId; tenant?: string },
+  ): Promise<{ purged: boolean }> {
+    return await asMutation(ctx).runMutation(this.component.purge.inbound, {
+      id: a.id,
+      tenant: a.tenant ?? this.options.tenant,
+    });
   }
 
   /**

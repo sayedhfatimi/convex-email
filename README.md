@@ -891,6 +891,7 @@ What the handler receives (`InboundForApp`): `messageId`, `tenant`, `provider` (
 - **Duplicates.** A second notification for the same provider id does nothing. Inbound mail with the same Message-ID, sender and content as a stored message is a duplicate; a Message-ID reused by a different message is stored separately and flagged.
 - **Limits.** Sender-controlled fields are bounded so a row always fits Convex's 1 MiB document limit: subject 2000 bytes, 200 headers (8 KiB per value, 64 KiB in total), 500 addresses per list, 100 attachments, filenames 255 bytes. Anything cut marks the stored message `truncated`, except `deliveredTo`: it is capped at 500 addresses, and addresses over 320 characters are dropped, without setting `truncated`. The flag is `truncated` on the `onInbound` message (present only when `true`) and on the `get` view. A message over 10 MiB fails permanently on SES. On Resend, an attachment over the limit is skipped and the message is marked `truncated`.
 - **Failures.** A provider fetch that fails is retried after 30 s, 2 min and 10 min, then the row becomes `failed`. Nothing is dropped silently: failed and unhandled rows stay listable.
+- **Fetch rate.** Resend inbound is fetched about once a second by default, so a burst of 60 messages takes about a minute to reach `onInbound`. A Resend fetch costs 1 + one API call per attachment, against a team request limit your sends share. Messages past the budget wait for their slot: deferred, never dropped, and the wait is not a failed attempt. SES (one S3 read per message) and `receiveRaw` are not limited. Set `inboundFetchRate: { resend: { perSecond: 1, burst: 3 } }` in the `Email` options to change it (`burst`, default 1, is how many may start at once), or `{ resend: false }` to turn it off; `ses` takes the same shape. Raising `perSecond` does not free a backlog already reserved at the old rate: mail arriving after the change still waits behind it. The budget is per provider, shared by all tenants.
 
 ```ts
 /** Bodies over 256 KiB arrive `bodyByReference`: read them in an action. */
@@ -932,6 +933,30 @@ export const receiveFromRouter = internalAction({
 ```
 
 Without `verdicts`, the component reads a trusted Authentication-Results header (see `trustedAuthServIds`) and otherwise records none. Verdicts you pass are recorded with `source` as their origin, never as the provider's, and are authoritative: no header is read, even when you pass `{}`. The `keepRawMime` option applies to `receiveRaw` only: the raw bytes are stored for it and deleted after parsing unless `keepRawMime` is `true`. Provider-delivered mail is never kept raw by the component.
+
+### Purge one inbound message
+
+`mail.purgeInbound` removes one inbound message now, without waiting for `cleanup`. Pass the message id or the inbound row's `id` from `listUnhandled`.
+
+```ts
+/**
+ * Remove one inbound message now (abuse, a privacy request). Internal: call
+ * it from your own functions, after checking who is asking.
+ */
+export const purgeMessage = internalMutation({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<boolean> =>
+    (await mail.purgeInbound(ctx, { id })).purged,
+});
+```
+
+- **What goes.** The message, its attachments and its stored bodies. Each inbound row for it becomes a tombstone: `handled`, `appNote: "purged"`, keeping only the provider, provider id and the tenant the notification came with, so the same notification delivered again is still a no-op. `cleanup({ purge: true })` deletes tombstones after its cut-off. `mail.get` then returns `null`, and a later reply citing it starts a new thread.
+- **What stays.** The provider's own copy is untouched: the SES object in your S3 bucket, or the email Resend stores. A forward of the message, sent or not, keeps its own copy (its subject, its default Reply-To, which is the original's Reply-To, else its From, and its attachment files; once composed, also its body: your note, then the original's From/Date/Subject/To/Cc block and its full body) until `cleanup` removes it.
+- **Forwards.** A file a forward shares stays with the forward. A queued forward that has not been composed yet fails permanently.
+- **A queued `onInbound` call still runs** with the message's content when you purge from elsewhere, but a `bodyByReference` body and the attachments can no longer be read; `mail.get(messageId)` returns `null` after the purge.
+- **Rows without a message** (`failed`, still being fetched, or a duplicate) become tombstones. A duplicate's id never removes the stored message.
+- **`{ purged: false }`** means nothing was left to purge in this tenant: an unknown, malformed or already purged id, an outbound message, or another tenant's.
+- **You authorize the caller.** The component cannot tell who is asking.
 
 ### Forward a message
 

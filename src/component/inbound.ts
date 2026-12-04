@@ -34,6 +34,7 @@ import {
 } from "./_generated/server.js";
 import { getConfig } from "./config.js";
 import { cleanError, fetchCredentials, secretStrings } from "./credentials.js";
+import { fetchRate, reserve } from "./rateLimit.js";
 import { vInboundProvider, vInboundState } from "./schema.js";
 
 /** Its own lane: a slow or failing app handler never delays a send. */
@@ -240,18 +241,38 @@ async function contentHash(p: ParsedInbound): Promise<string> {
   return hex(await crypto.subtle.digest("SHA-256", data));
 }
 
-function enqueueProcess(
+/**
+ * Queue `process` for a row. A provider fetch first takes a slot from that
+ * provider's budget, no earlier than `wait`, and is queued to start at it:
+ * deferred, never dropped, and not counted as an attempt.
+ */
+async function enqueueProcess(
   ctx: MutationCtx,
-  inboundId: Id<"inbound">,
-  runAfter?: number,
+  row: Pick<Doc<"inbound">, "_id" | "provider">,
+  wait?: number,
 ): Promise<unknown> {
-  return callbacks.enqueueAction(
+  let runAfter = wait;
+  if (row.provider !== "raw") {
+    const rate = fetchRate(await getConfig(ctx), row.provider);
+    if (rate) {
+      const now = Date.now();
+      const start = await reserve(
+        ctx,
+        row.provider,
+        rate,
+        now + (wait ?? 0),
+        now,
+      );
+      runAfter = start > now ? start - now : undefined;
+    }
+  }
+  return await callbacks.enqueueAction(
     ctx,
     internal.inbound.process,
-    { inboundId },
+    { inboundId: row._id },
     {
       onComplete: internal.inbound.processed,
-      context: { inboundId },
+      context: { inboundId: row._id },
       ...(runAfter === undefined ? {} : { runAfter }),
     },
   );
@@ -286,7 +307,7 @@ export const accept = internalMutation({
       notification,
       state: "received",
     });
-    await enqueueProcess(ctx, inboundId);
+    await enqueueProcess(ctx, { _id: inboundId, provider });
     return { created: true };
   },
 });
@@ -308,7 +329,7 @@ export const acceptRaw = internalMutation({
       verdicts,
       state: "received",
     });
-    await enqueueProcess(ctx, inboundId);
+    await enqueueProcess(ctx, { _id: inboundId, provider: "raw" });
     return inboundId;
   },
 });
@@ -400,6 +421,17 @@ export const process = internalAction({
     const { row, config } = loaded;
     const secrets: string[] = [];
     const storedIds: Id<"_storage">[] = [];
+    // Stored by this same run; no attachment row references them yet, so
+    // they cannot be shared.
+    const discard = async () => {
+      for (const id of storedIds) {
+        try {
+          await ctx.storage.delete(id);
+        } catch {
+          // Already gone.
+        }
+      }
+    };
     let fetching = false;
     try {
       if (!config) throw new Error("inbound config missing");
@@ -487,7 +519,7 @@ export const process = internalAction({
       }
 
       const bodyByReference = bytes(text) + bytes(html) > BODY_INLINE_LIMIT;
-      await ctx.runMutation(internal.inbound.commit, {
+      const took: boolean = await ctx.runMutation(internal.inbound.commit, {
         inboundId,
         rfcMessageId: b.rfcMessageId,
         inReplyTo: b.inReplyTo,
@@ -509,16 +541,10 @@ export const process = internalAction({
         attachments,
         inline: bodyByReference ? undefined : { text, html },
       });
+      // Another run took the row, or it was purged mid-fetch.
+      if (!took) await discard();
     } catch (e) {
-      // Stored by this same run; no attachment row references them yet, so
-      // they cannot be shared.
-      for (const id of storedIds) {
-        try {
-          await ctx.storage.delete(id);
-        } catch {
-          // Already gone.
-        }
-      }
+      await discard();
       const failure = truncate(cleanError(errorText(e), secrets), MAX_FAILURE);
       // A provider fetch may fail for a moment only: try again on a schedule.
       await ctx.runMutation(
@@ -543,7 +569,7 @@ export const fetchFailed = internalMutation({
     }
     await ctx.db.patch(inboundId, { attempts: attempts + 1 });
     // Through the pool, so its onComplete covers a run that dies outside try.
-    await enqueueProcess(ctx, inboundId, wait);
+    await enqueueProcess(ctx, row, wait);
     return null;
   },
 });
@@ -783,6 +809,11 @@ async function route(
   });
 }
 
+/**
+ * Store the message (or record a duplicate) and route it. Returns whether it
+ * took the row: `false` when the row is no longer `received` (another run
+ * took it, or it was purged), and the caller deletes the files it stored.
+ */
 export const commit = internalMutation({
   args: {
     inboundId: v.id("inbound"),
@@ -809,9 +840,9 @@ export const commit = internalMutation({
       v.object({ text: v.optional(v.string()), html: v.optional(v.string()) }),
     ),
   },
-  handler: async (ctx, args): Promise<null> => {
+  handler: async (ctx, args): Promise<boolean> => {
     const row = await ctx.db.get(args.inboundId);
-    if (row?.state !== "received") return null;
+    if (row?.state !== "received") return false;
     const config = await getConfig(ctx);
     const adopted =
       row.tenant === undefined
@@ -823,6 +854,9 @@ export const commit = internalMutation({
           )
         : undefined;
     const tenant = row.tenant ?? adopted;
+    // A purge's tombstone needs it: a redelivery arrives with no tenant.
+    const rowAdopted =
+      adopted !== undefined ? { tenantAdopted: true as const } : {};
     // No Message-ID of its own: a stable placeholder keyed by the row.
     const rfcMessageId =
       args.rfcMessageId ?? `<inbound-${row._id}@convex-email.invalid>`;
@@ -867,13 +901,14 @@ export const commit = internalMutation({
       await dropRaw();
       await ctx.db.patch(row._id, {
         tenant,
+        ...rowAdopted,
         state: "handled",
         messageId: m._id,
         failure: undefined,
         appNote: "duplicate of a stored message with the same Message-ID",
         ...rawPatch,
       });
-      return null;
+      return true;
     }
     const note = reused ? REUSED_NOTE : undefined;
 
@@ -928,6 +963,7 @@ export const commit = internalMutation({
     await dropRaw();
     await ctx.db.patch(row._id, {
       tenant,
+      ...rowAdopted,
       messageId,
       failure: undefined,
       ...rawPatch,
@@ -941,7 +977,7 @@ export const commit = internalMutation({
       byReference: args.inline === undefined,
     });
     await route(ctx, row._id, forApp, config, note);
-    return null;
+    return true;
   },
 });
 
@@ -1069,7 +1105,7 @@ export const requeue = internalMutation({
       failure: undefined,
       attempts: 0,
     });
-    await enqueueProcess(ctx, id);
+    await enqueueProcess(ctx, row);
     return null;
   },
 });
