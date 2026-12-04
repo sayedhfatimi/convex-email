@@ -86,12 +86,12 @@ describe("filteredResendWebhook end to end", () => {
 
   test("another domain, a look-alike domain and a non-JSON body are ignored", async () => {
     const { verify, post } = setup();
-    for (const body of [
-      received({ to: ["a@other.org"] }),
-      received({ to: ["a@evil-example.com"] }),
-      "not json",
-    ]) {
-      expect(await post(body)).toEqual({ status: 200, text: "ignored" });
+    for (const [name, body] of [
+      ["another domain", received({ to: ["a@other.org"] })],
+      ["look-alike domain", received({ to: ["a@evil-example.com"] })],
+      ["non-JSON body", "not json"],
+    ] as const) {
+      expect(await post(body), name).toEqual({ status: 200, text: "ignored" });
     }
     expect(verify).not.toHaveBeenCalled();
   });
