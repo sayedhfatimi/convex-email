@@ -854,6 +854,9 @@ export const commit = internalMutation({
           )
         : undefined;
     const tenant = row.tenant ?? adopted;
+    // A purge's tombstone needs it: a redelivery arrives with no tenant.
+    const rowAdopted =
+      adopted !== undefined ? { tenantAdopted: true as const } : {};
     // No Message-ID of its own: a stable placeholder keyed by the row.
     const rfcMessageId =
       args.rfcMessageId ?? `<inbound-${row._id}@convex-email.invalid>`;
@@ -898,6 +901,7 @@ export const commit = internalMutation({
       await dropRaw();
       await ctx.db.patch(row._id, {
         tenant,
+        ...rowAdopted,
         state: "handled",
         messageId: m._id,
         failure: undefined,
@@ -959,6 +963,7 @@ export const commit = internalMutation({
     await dropRaw();
     await ctx.db.patch(row._id, {
       tenant,
+      ...rowAdopted,
       messageId,
       failure: undefined,
       ...rawPatch,

@@ -533,6 +533,54 @@ describe("purge.inbound", () => {
     ).toEqual([]);
   });
 
+  test("a redelivery of adopted mail after a purge is a no-op", async () => {
+    const s = await setup();
+    // Our outbound message in tenant A, to the sender of the reply below.
+    await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.send.enqueue, {
+        config: s.config,
+        message: {
+          tenant: "A",
+          from: "Example <support@example.com>",
+          to: "bob@example.com",
+          subject: "s",
+          text: "t",
+        },
+      } as never),
+    );
+    await s.drain();
+    const [out] = await s.messages();
+    expect(out?.rfcMessageId).toBeDefined();
+    s.setMail(mail({ inReplyTo: out?.rfcMessageId }));
+    // An account-level route: no tenant. The stored copy and a duplicate.
+    await s.notifyIn(undefined, note("in1"), note("in2"));
+    const reply = (await s.messages()).find((m) => m.direction === "inbound");
+    expect(reply).toMatchObject({ tenant: "A", tenantAdopted: true });
+    const adopted = await s.rows();
+    expect(adopted).toHaveLength(2);
+    for (const row of adopted) {
+      expect(row).toMatchObject({ tenant: "A", tenantAdopted: true });
+    }
+
+    // The adopted tenant may purge it.
+    expect(await s.purge(reply?._id as string, "A")).toEqual({
+      purged: true,
+    });
+    const purged = await s.snapshot();
+    for (const row of purged.inbound) {
+      expectTombstone(row);
+      // Keyed as `accept` will look it up: the route's (absent) tenant.
+      expect(row.tenant).toBeUndefined();
+      expect(row.tenantAdopted).toBeUndefined();
+    }
+
+    // Both notifications again: `accept` finds each tombstone, creates no
+    // row, and nothing is fetched or stored.
+    await s.notifyIn(undefined, note("in1"), note("in2"));
+    expect(s.fetches).toHaveLength(2);
+    expect(await s.snapshot()).toEqual(purged);
+  });
+
   test("cleanup with purge deletes the tombstone after the cut-off", async () => {
     const s = await setup();
     await s.notify(note());

@@ -14,7 +14,8 @@ const isTombstone = (row: Doc<"inbound">) =>
 
 /**
  * Reduce an inbound row to what makes a redelivery of the same notification
- * a no-op (`provider`, `providerId`, `tenant`), deleting its raw MIME. It is
+ * a no-op (`provider`, `providerId`, and the tenant the notification came
+ * with: none for an adopted tenant), deleting its raw MIME. It is
  * left `handled`, so the pipeline and retries leave it alone and `cleanup`'s
  * purge deletes it later. Returns whether the row changed.
  */
@@ -33,7 +34,10 @@ async function tombstone(
   await ctx.db.replace(row._id, {
     provider: row.provider,
     ...(row.providerId === undefined ? {} : { providerId: row.providerId }),
-    ...(row.tenant === undefined ? {} : { tenant: row.tenant }),
+    // Adopted mail arrived with no tenant, and its redelivery will too.
+    ...(row.tenant === undefined || row.tenantAdopted
+      ? {}
+      : { tenant: row.tenant }),
     state: "handled",
     appNote: PURGED,
     purgedAt: now,

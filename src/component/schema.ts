@@ -214,6 +214,8 @@ export default defineSchema({
     provider: vInboundProvider,
     providerId: v.optional(v.string()),
     tenant: v.optional(v.string()),
+    /** `tenant` was adopted from our message the mail answers, not the route's. */
+    tenantAdopted: v.optional(v.literal(true)),
     /** What the provider told us: where the content lives, who it was for. */
     notification: v.optional(vInboundNotification),
     source: v.optional(v.string()),
