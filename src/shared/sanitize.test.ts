@@ -91,10 +91,8 @@ describe("sanitizeInboundHtml", () => {
   ])("marks obfuscated remote images (%s)", (_n, html) => {
     const out = sanitizeInboundHtml(html);
     expect(out.hasRemoteImages).toBe(true);
-    if (out.html.includes("src=")) {
-      expect(out.html).toContain("data-remote-image");
-      expect(out.html).toContain('src="https://t.example/p.gif"');
-    }
+    expect(out.html).toContain("data-remote-image");
+    expect(out.html).toContain('src="https://t.example/p.gif"');
   });
 
   it("never lets input set the remote marker", () => {

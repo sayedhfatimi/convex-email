@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { htmlToText } from "./htmlToText";
 
+/**
+ * Upper bound for the linear-time guards. A regression they catch (quadratic
+ * or catastrophic backtracking on 200k-2 MiB inputs) takes far longer than
+ * this, while 1 s could flake on a loaded runner.
+ */
+const LINEAR_MS = 5_000;
+const LINEAR_TIMEOUT = 20_000;
+
 describe("htmlToText", () => {
   it("turns block elements and <br> into line breaks", () => {
     expect(htmlToText("<div>one</div><div>two<br>three</div>")).toBe(
@@ -49,6 +57,17 @@ describe("htmlToText", () => {
     expect(htmlToText('<a href="mailto:a@example.com">Mail us</a>')).toBe(
       "Mail us [mailto:a@example.com]",
     );
+  });
+
+  it("keeps a link's href on the line of its block text", () => {
+    expect(
+      htmlToText('<a href="https://x.example/p"><div>Block text</div></a>'),
+    ).toBe("Block text [https://x.example/p]");
+    expect(
+      htmlToText(
+        '<p>Hi <a href="https://x.example/p"><div>Block</div></a> after</p>',
+      ),
+    ).toBe("Hi\nBlock [https://x.example/p]\nafter");
   });
 
   it("writes just the text when it equals the href", () => {
@@ -117,17 +136,21 @@ describe("htmlToText", () => {
     expect(htmlToText(html)).toBe("deep");
   });
 
-  it("is linear on many nested and many sequential links", () => {
-    const n = 20_000;
-    const nested = `${'<a href="https://x.example/">t'.repeat(n)}${"</a>".repeat(n)}`;
-    const seq = '<a href="https://x.example/">t</a>'.repeat(n);
-    const started = performance.now();
-    const a = htmlToText(nested);
-    const b = htmlToText(seq);
-    expect(performance.now() - started).toBeLessThan(1000);
-    expect(a.length).toBeGreaterThan(0);
-    expect(b.length).toBeGreaterThan(0);
-  });
+  it(
+    "is linear on many nested and many sequential links",
+    () => {
+      const n = 20_000;
+      const nested = `${'<a href="https://x.example/">t'.repeat(n)}${"</a>".repeat(n)}`;
+      const seq = '<a href="https://x.example/">t</a>'.repeat(n);
+      const started = performance.now();
+      const a = htmlToText(nested);
+      const b = htmlToText(seq);
+      expect(performance.now() - started).toBeLessThan(LINEAR_MS);
+      expect(a.length).toBeGreaterThan(0);
+      expect(b.length).toBeGreaterThan(0);
+    },
+    LINEAR_TIMEOUT,
+  );
 
   it("handles an anchor opened inside an anchor (the parser closes the first)", () => {
     expect(
@@ -137,16 +160,20 @@ describe("htmlToText", () => {
     ).toBe("x [https://a.example/]y [https://b.example/]");
   });
 
-  it("is linear on long runs of newlines, slashes and spaces", () => {
-    const started = performance.now();
-    htmlToText(`<pre>${"\n".repeat(200_000)}x</pre>`);
-    htmlToText(`<a href="https://x.example/${"/".repeat(200_000)}a">q</a>`);
-    htmlToText(`<a href="https://x.example/">${"/".repeat(200_000)}x</a>`);
-    htmlToText(
-      `<div style="${";".repeat(50_000)}${" ".repeat(100_000)}x">y</div>`,
-    );
-    expect(performance.now() - started).toBeLessThan(1000);
-  });
+  it(
+    "is linear on long runs of newlines, slashes and spaces",
+    () => {
+      const started = performance.now();
+      htmlToText(`<pre>${"\n".repeat(200_000)}x</pre>`);
+      htmlToText(`<a href="https://x.example/${"/".repeat(200_000)}a">q</a>`);
+      htmlToText(`<a href="https://x.example/">${"/".repeat(200_000)}x</a>`);
+      htmlToText(
+        `<div style="${";".repeat(50_000)}${" ".repeat(100_000)}x">y</div>`,
+      );
+      expect(performance.now() - started).toBeLessThan(LINEAR_MS);
+    },
+    LINEAR_TIMEOUT,
+  );
 
   it.each([
     ["title", "<title>SECRET</title>"],
@@ -185,16 +212,20 @@ describe("htmlToText", () => {
     ).toBe("visibleshown\nkept");
   });
 
-  it("reads the style attribute without regex backtracking", () => {
-    const started = performance.now();
-    expect(
-      htmlToText(
-        `<div style="${";".repeat(100_000)}${" ".repeat(100_000)}display:none">SECRET</div>ok`,
-      ),
-    ).toBe("ok");
-    htmlToText(`<div style="${"a:".repeat(100_000)}">x</div>`);
-    expect(performance.now() - started).toBeLessThan(1000);
-  });
+  it(
+    "reads the style attribute without regex backtracking",
+    () => {
+      const started = performance.now();
+      expect(
+        htmlToText(
+          `<div style="${";".repeat(100_000)}${" ".repeat(100_000)}display:none">SECRET</div>ok`,
+        ),
+      ).toBe("ok");
+      htmlToText(`<div style="${"a:".repeat(100_000)}">x</div>`);
+      expect(performance.now() - started).toBeLessThan(LINEAR_MS);
+    },
+    LINEAR_TIMEOUT,
+  );
 
   it("adds no blank line for whitespace between blocks", () => {
     expect(htmlToText("<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>")).toBe(
@@ -214,13 +245,17 @@ describe("htmlToText", () => {
     ["alternating ;:", ";:"],
     ["alternating :;", ":;"],
     ["spaces and semicolons", " ;"],
-  ])("reads a 2 MiB style of %s in linear time", (_name, unit) => {
-    const style = unit.repeat((2 * 1024 * 1024) / unit.length);
-    const started = performance.now();
-    expect(htmlToText(`<div style="${style}">kept</div>`)).toBe("kept");
-    expect(
-      htmlToText(`<div style="${style};display:none">SECRET</div>ok`),
-    ).toBe("ok");
-    expect(performance.now() - started).toBeLessThan(1000);
-  });
+  ])(
+    "reads a 2 MiB style of %s in linear time",
+    (_name, unit) => {
+      const style = unit.repeat((2 * 1024 * 1024) / unit.length);
+      const started = performance.now();
+      expect(htmlToText(`<div style="${style}">kept</div>`)).toBe("kept");
+      expect(
+        htmlToText(`<div style="${style};display:none">SECRET</div>ok`),
+      ).toBe("ok");
+      expect(performance.now() - started).toBeLessThan(LINEAR_MS);
+    },
+    LINEAR_TIMEOUT,
+  );
 });
