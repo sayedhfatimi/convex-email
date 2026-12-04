@@ -82,17 +82,22 @@ export type SendInput = {
 };
 
 export type ForwardInput = {
-  /** The inbound message to forward. */
+  /** The component message id of an inbound message. */
   inbound: MessageId;
   from: string;
   to: string | string[];
   cc?: string | string[];
   bcc?: string | string[];
+  /** Defaults to the original's Reply-To, else its From. */
   replyTo?: string | string[];
+  /** Defaults to "Fwd: " + the original subject. */
   subject?: string;
   /** Your own words, placed above the forwarded message. */
   note?: { text?: string; html?: string };
-  /** Include the original's attachments (default true). */
+  /**
+   * Defaults to true; files past the provider's limits are left off and
+   * listed in the body.
+   */
   attachments?: boolean;
   /** Unsubscribe category; adds List-Unsubscribe headers. */
   category?: string;
@@ -247,8 +252,9 @@ export class Email {
    * "Fwd: " plus the original subject, and the default Reply-To is the
    * original sender.
    *
-   * Throws for a non-inbound message, a message from another tenant, or a
-   * message whose body `cleanup` already removed.
+   * Throws for a non-inbound message, a message from another tenant, a
+   * message whose body `cleanup` already removed, or an original too large
+   * for the provider's message limit even before attachments.
    *
    * The component cannot authorize the caller: the app must. Derive who may
    * forward, and to which address, from `ctx.auth` in the calling mutation,
