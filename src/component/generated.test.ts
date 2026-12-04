@@ -13,8 +13,6 @@ const generated = Object.values(
   }) as Record<string, string>,
 )[0] as string;
 
-const KINDS = ["query", "mutation", "action"] as const;
-
 describe("generated component API", () => {
   test("every public function is in _generated/component.ts (run bun run build:codegen)", () => {
     const missing: string[] = [];
@@ -37,7 +35,28 @@ describe("generated component API", () => {
       }
     }
     expect(count).toBeGreaterThan(10);
-    expect(KINDS.length).toBe(3);
     expect(missing).toEqual([]);
+  });
+
+  test("every function in _generated/component.ts exists in the source (run bun run build:codegen)", () => {
+    const stale: string[] = [];
+    let entries = 0;
+    for (const blockMatch of generated.matchAll(
+      /\n    (\w+): \{([\s\S]*?)\n    \};/g,
+    )) {
+      const [, module, body] = blockMatch;
+      const source = sources[`./${module}.ts`];
+      for (const m of (body as string).matchAll(
+        /\n      (\w+): FunctionReference<\s*"(query|mutation|action)"/g,
+      )) {
+        entries++;
+        const [, name, kind] = m;
+        if (!source?.includes(`export const ${name} = ${kind}(`)) {
+          stale.push(`${module}.${name} (${kind})`);
+        }
+      }
+    }
+    expect(entries).toBeGreaterThanOrEqual(20); // 23 at 0.1.7
+    expect(stale).toEqual([]); // e.g. ["status.ping (query)"]
   });
 });
