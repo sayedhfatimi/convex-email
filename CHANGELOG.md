@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.5 — 2026-12-04
 
 Upgrade note: `vInboundForApp` gains `deliveredTo` and `parent.threadId`, so an `onInbound` declared with `args: vInboundForApp` needs no change. If your `onInbound` uses a hand-written validator instead, add both fields before you upgrade: Convex rejects the unknown fields, so every Resend and SES message fails the handler's argument validation and stays unhandled until the validator is updated. Then run `retryInbound` on those messages.
 
