@@ -81,6 +81,35 @@ export type SendInput = {
   idempotencyKey?: string;
 };
 
+export type ForwardInput = {
+  /** The component message id of an inbound message. */
+  inbound: MessageId;
+  from: string;
+  to: string | string[];
+  cc?: string | string[];
+  bcc?: string | string[];
+  /**
+   * Defaults to the original's Reply-To, else its From; invalid addresses
+   * are dropped, and it is left unset when none is valid.
+   */
+  replyTo?: string | string[];
+  /** Defaults to "Fwd: " + the original subject. */
+  subject?: string;
+  /** Your own words, placed above the forwarded message. */
+  note?: { text?: string; html?: string };
+  /**
+   * Defaults to true; files past the provider's limits are left off and
+   * listed in the body.
+   */
+  attachments?: boolean;
+  /** Unsubscribe category; adds List-Unsubscribe headers. */
+  category?: string;
+  tags?: Record<string, string>;
+  tenant?: string;
+  idempotencyKey?: string;
+  stream?: Stream;
+};
+
 export type EmailOptions = {
   /** Every provider this deployment talks to. */
   providers: ProviderName[];
@@ -209,6 +238,38 @@ export class Email {
       {
         config: await this.config(),
         message: msg,
+      },
+    );
+    return messageId;
+  }
+
+  /**
+   * Queue a forward of an inbound message (the inline-forward style).
+   * Returns at once; delivery happens in the background.
+   *
+   * The body is composed at delivery: the optional `note`, then a "Forwarded
+   * message" block (From/Date/Subject/To/Cc), then the original body. The
+   * original's attachments are included by default (`attachments: false`
+   * leaves them off); files that would push the message past the provider's
+   * size limits are left off and listed in the body. The default subject is
+   * "Fwd: " plus the original subject, and the default Reply-To is the
+   * original's Reply-To, else its From (invalid addresses are dropped; unset
+   * when none is valid).
+   *
+   * Throws for a non-inbound message, a message from another tenant, a
+   * message whose body `cleanup` already removed, or an original too large
+   * for the provider's message limit even before attachments.
+   *
+   * The component cannot authorize the caller: the app must. Derive who may
+   * forward, and to which address, from `ctx.auth` in the calling mutation,
+   * and never trust ids from args blindly.
+   */
+  async forward(ctx: RunMutationCtx, f: ForwardInput): Promise<MessageId> {
+    const { messageId } = await asMutation(ctx).runMutation(
+      this.component.forward.enqueue,
+      {
+        config: await this.config(),
+        forward: f,
       },
     );
     return messageId;

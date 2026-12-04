@@ -1,16 +1,19 @@
-import { v } from "convex/values";
+import { type Infer, v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
 import {
   domainOf,
   normalizeAddress,
   parseAddressList,
 } from "../shared/address.js";
+import { oneLine } from "../shared/forward.js";
 import { buildReferences, generateMessageId } from "../shared/threading.js";
+import type { MessageStatus, RuntimeConfig } from "../shared/types.js";
 import {
   vMessageStatus,
   vRuntimeConfig,
   vStream,
 } from "../shared/validators.js";
+import { internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
 import { getConfig, upsertConfig } from "./config.js";
@@ -85,7 +88,7 @@ function noControl(label: string, value: string, allowTab = false) {
  * One `@` with a non-empty local part and domain; no control character,
  * whitespace, `<`, `>`, `,`, `"` or `;`.
  */
-function validAddress(a: string): boolean {
+export function validAddress(a: string): boolean {
   if (hasControl(a) || /[\s<>,";]/.test(a)) return false;
   const at = a.indexOf("@");
   return at > 0 && at === a.lastIndexOf("@") && at < a.length - 1;
@@ -126,267 +129,361 @@ async function resolveParent(
     .first();
 }
 
+export type SendInput = Infer<typeof vSendInput>;
+
+/**
+ * What `forward.enqueue` hands `enqueueMessage` besides the send input: the
+ * inbound message forwarded, the bytes its composed bodies may take, the
+ * original's attachment rows to copy (same files), the ones left off, and
+ * the app's note.
+ */
+export type ForwardPlan = {
+  of: Id<"messages">;
+  bodyBytes: number;
+  copies: Doc<"attachments">[];
+  omitted: { filename: string; size: number }[];
+  note?: { text?: string; html?: string };
+};
+
+/** The header every forward carries (RFC 3834), so auto-responders stay quiet. */
+const AUTO_FORWARDED = { name: "Auto-Submitted", value: "auto-forwarded" };
+
+export const vEnqueueResult = v.object({
+  messageId: v.id("messages"),
+  // `queued | test | suppressed` for a fresh send; a deduplicated replay
+  // returns whatever the first message has since become.
+  status: vMessageStatus,
+  deduplicated: v.boolean(),
+});
+
+/** The message an earlier call with this idempotency key created, if any. */
+export async function findIdempotent(
+  ctx: MutationCtx,
+  tenant: string | undefined,
+  key: string | undefined,
+): Promise<Doc<"messages"> | null> {
+  if (key === undefined) return null;
+  return await ctx.db
+    .query("messages")
+    .withIndex("by_tenant_idempotencyKey", (q) =>
+      q.eq("tenant", tenant).eq("idempotencyKey", key),
+    )
+    .first();
+}
+
 export const enqueue = mutation({
   args: { config: vRuntimeConfig, message: vSendInput },
-  returns: v.object({
-    messageId: v.id("messages"),
-    // `queued | test | suppressed` for a fresh send; a deduplicated replay
-    // returns whatever the first message has since become.
-    status: vMessageStatus,
-    deduplicated: v.boolean(),
-  }),
-  handler: async (ctx, { config, message }) => {
-    const tenant = message.tenant ?? config.defaultTenant;
+  returns: vEnqueueResult,
+  handler: async (ctx, { config, message }) =>
+    await enqueueMessage(ctx, config, message),
+});
 
-    // An idempotent replay returns the first message before anything else,
-    // so a replay with attachments does not trip the one-link rule.
-    if (message.idempotencyKey !== undefined) {
-      const seen = await ctx.db
-        .query("messages")
-        .withIndex("by_tenant_idempotencyKey", (q) =>
-          q.eq("tenant", tenant).eq("idempotencyKey", message.idempotencyKey),
-        )
-        .first();
-      if (seen) {
-        await upsertConfig(ctx, config);
-        return { messageId: seen._id, status: seen.status, deduplicated: true };
-      }
+/**
+ * Validate and queue an outbound message: `send.enqueue`'s body, shared with
+ * `forward.enqueue`. With `forward`, the message has no bodies of its own
+ * (delivery composes them), its size counts `forward.bodyBytes` and the
+ * copied files, and the row records the forward and copies the files.
+ */
+export async function enqueueMessage(
+  ctx: MutationCtx,
+  config: RuntimeConfig,
+  message: SendInput,
+  forward?: ForwardPlan,
+): Promise<{
+  messageId: Id<"messages">;
+  status: MessageStatus;
+  deduplicated: boolean;
+}> {
+  const tenant = message.tenant ?? config.defaultTenant;
+
+  // An idempotent replay returns the first message before anything else,
+  // so a replay with attachments does not trip the one-link rule.
+  const seen = await findIdempotent(ctx, tenant, message.idempotencyKey);
+  if (seen) {
+    await upsertConfig(ctx, config);
+    return { messageId: seen._id, status: seen.status, deduplicated: true };
+  }
+
+  // 1. Validate. Everything here runs before any storage or db write.
+  if (!config.providers.includes(config.sendVia)) {
+    throw new Error(
+      `sendVia "${config.sendVia}" is not among the configured providers`,
+    );
+  }
+  const stream = message.stream ?? "transactional";
+  if (forward) {
+    if ((message.attachments ?? []).length > 0) {
+      throw new Error("forward: pass attachments as a boolean");
     }
-
-    // 1. Validate. Everything here runs before any storage or db write.
-    if (!config.providers.includes(config.sendVia)) {
+    // Delivery composes a forward's bodies; until then the row has none.
+    if (message.html !== undefined || message.text !== undefined) {
+      throw new Error("forward: the body is composed from the original");
+    }
+  } else if (message.html === undefined && message.text === undefined) {
+    throw new Error("a message needs html or text");
+  }
+  if (message.subject.length > MAX_LINE) {
+    throw new Error(`subject is over the ${MAX_LINE} character limit`);
+  }
+  noControl("subject", message.subject);
+  noControl("from", message.from);
+  const tags = Object.entries(message.tags ?? {});
+  if (tags.length > MAX_TAGS) {
+    throw new Error(`more than ${MAX_TAGS} tags`);
+  }
+  for (const [key, value] of tags) {
+    if (key.startsWith("cx_")) {
+      throw new Error(`tag key "${key}" uses the reserved "cx_" prefix`);
+    }
+    if (!TAG_KEY.test(key)) {
+      throw new Error(`tag key "${key}" must match ${TAG_KEY.source}`);
+    }
+    if (!TAG_VALUE.test(value)) {
+      throw new Error(`tag "${key}" value must match ${TAG_VALUE.source}`);
+    }
+  }
+  const headers = message.headers ?? [];
+  if (headers.length > MAX_HEADERS) {
+    throw new Error(`more than ${MAX_HEADERS} headers`);
+  }
+  const seenHeaders = new Set<string>();
+  for (const h of headers) {
+    if (!HEADER_NAME.test(h.name)) {
+      throw new Error(`header name "${h.name}" is not a valid field name`);
+    }
+    const lower = h.name.toLowerCase();
+    if (seenHeaders.has(lower)) {
+      throw new Error(`header "${h.name}" is given more than once`);
+    }
+    seenHeaders.add(lower);
+    if (RESERVED_HEADERS.has(lower) || lower.startsWith("content-")) {
+      throw new Error(`header "${h.name}" is set by the component`);
+    }
+    if (h.value.length > MAX_LINE) {
       throw new Error(
-        `sendVia "${config.sendVia}" is not among the configured providers`,
+        `header "${h.name}" value is over ${MAX_LINE} characters`,
       );
     }
-    const stream = message.stream ?? "transactional";
-    if (message.html === undefined && message.text === undefined) {
-      throw new Error("a message needs html or text");
+    noControl(`header "${h.name}" value`, h.value, true);
+  }
+  if (
+    stream === "bulk" &&
+    message.category !== undefined &&
+    !config.unsubscribe
+  ) {
+    throw new Error(
+      "a bulk message with a category needs an unsubscribe configuration",
+    );
+  }
+
+  const from = parseAddressList(message.from)[0];
+  if (!from || !validAddress(from.address)) {
+    throw new Error("from is not a valid address");
+  }
+  const domain = config.messageIdDomain ?? domainOf(from.address);
+  if (!domain) throw new Error("no domain for the Message-ID");
+
+  const toList = addresses(message.to);
+  const ccList = addresses(message.cc);
+  const bccList = addresses(message.bcc);
+  const all = [...toList, ...ccList, ...bccList];
+  if (all.length === 0) throw new Error("a message needs a recipient");
+  if (all.length > MAX_RECIPIENTS) {
+    throw new Error(`more than ${MAX_RECIPIENTS} recipients`);
+  }
+  if (
+    message.category !== undefined &&
+    config.unsubscribe &&
+    all.length !== 1
+  ) {
+    // One List-Unsubscribe token per message, so it must name the only
+    // recipient (several would share, and could expose, one address).
+    throw new Error(
+      "a message with a category needs exactly one recipient across to, cc and bcc",
+    );
+  }
+  const replyToList = addresses(message.replyTo);
+  for (const a of [...all, ...replyToList]) {
+    if (!validAddress(a)) throw new Error(`"${a}" is not a valid address`);
+  }
+
+  const attachmentDocs: Doc<"attachments">[] = [];
+  for (const id of message.attachments ?? []) {
+    const att = await ctx.db.get(id);
+    if (!att) throw new Error("attachment: no such attachment");
+    if (att.tenant !== tenant) {
+      throw new Error("attachment: belongs to another tenant");
     }
-    if (message.subject.length > MAX_LINE) {
-      throw new Error(`subject is over the ${MAX_LINE} character limit`);
+    if (att.messageId) {
+      throw new Error("attachment: already linked to a message");
     }
-    noControl("subject", message.subject);
-    noControl("from", message.from);
-    const tags = Object.entries(message.tags ?? {});
-    if (tags.length > MAX_TAGS) {
-      throw new Error(`more than ${MAX_TAGS} tags`);
-    }
-    for (const [key, value] of tags) {
-      if (key.startsWith("cx_")) {
-        throw new Error(`tag key "${key}" uses the reserved "cx_" prefix`);
-      }
-      if (!TAG_KEY.test(key)) {
-        throw new Error(`tag key "${key}" must match ${TAG_KEY.source}`);
-      }
-      if (!TAG_VALUE.test(value)) {
-        throw new Error(`tag "${key}" value must match ${TAG_VALUE.source}`);
-      }
-    }
-    const headers = message.headers ?? [];
-    if (headers.length > MAX_HEADERS) {
-      throw new Error(`more than ${MAX_HEADERS} headers`);
-    }
-    const seenHeaders = new Set<string>();
-    for (const h of headers) {
-      if (!HEADER_NAME.test(h.name)) {
-        throw new Error(`header name "${h.name}" is not a valid field name`);
-      }
-      const lower = h.name.toLowerCase();
-      if (seenHeaders.has(lower)) {
-        throw new Error(`header "${h.name}" is given more than once`);
-      }
-      seenHeaders.add(lower);
-      if (RESERVED_HEADERS.has(lower) || lower.startsWith("content-")) {
-        throw new Error(`header "${h.name}" is set by the component`);
-      }
-      if (h.value.length > MAX_LINE) {
-        throw new Error(
-          `header "${h.name}" value is over ${MAX_LINE} characters`,
-        );
-      }
-      noControl(`header "${h.name}" value`, h.value, true);
-    }
-    if (
-      stream === "bulk" &&
-      message.category !== undefined &&
-      !config.unsubscribe
-    ) {
+    attachmentDocs.push(att);
+  }
+  const caps = getAdapter(config.sendVia).capabilities;
+  for (const att of attachmentDocs) {
+    if (att.size > caps.maxAttachmentBytes) {
       throw new Error(
-        "a bulk message with a category needs an unsubscribe configuration",
+        `attachment "${att.filename}" is ${att.size} bytes; ${config.sendVia} allows ${caps.maxAttachmentBytes}`,
       );
     }
-
-    const from = parseAddressList(message.from)[0];
-    if (!from || !validAddress(from.address)) {
-      throw new Error("from is not a valid address");
-    }
-    const domain = config.messageIdDomain ?? domainOf(from.address);
-    if (!domain) throw new Error("no domain for the Message-ID");
-
-    const toList = addresses(message.to);
-    const ccList = addresses(message.cc);
-    const bccList = addresses(message.bcc);
-    const all = [...toList, ...ccList, ...bccList];
-    if (all.length === 0) throw new Error("a message needs a recipient");
-    if (all.length > MAX_RECIPIENTS) {
-      throw new Error(`more than ${MAX_RECIPIENTS} recipients`);
-    }
-    if (
-      message.category !== undefined &&
-      config.unsubscribe &&
-      all.length !== 1
-    ) {
-      // One List-Unsubscribe token per message, so it must name the only
-      // recipient (several would share, and could expose, one address).
-      throw new Error(
-        "a message with a category needs exactly one recipient across to, cc and bcc",
-      );
-    }
-    const replyToList = addresses(message.replyTo);
-    for (const a of [...all, ...replyToList]) {
-      if (!validAddress(a)) throw new Error(`"${a}" is not a valid address`);
-    }
-
-    const attachmentDocs: Doc<"attachments">[] = [];
-    for (const id of message.attachments ?? []) {
-      const att = await ctx.db.get(id);
-      if (!att) throw new Error("attachment: no such attachment");
-      if (att.tenant !== tenant) {
-        throw new Error("attachment: belongs to another tenant");
-      }
-      if (att.messageId) {
-        throw new Error("attachment: already linked to a message");
-      }
-      attachmentDocs.push(att);
-    }
-    const caps = getAdapter(config.sendVia).capabilities;
-    for (const att of attachmentDocs) {
-      if (att.size > caps.maxAttachmentBytes) {
-        throw new Error(
-          `attachment "${att.filename}" is ${att.size} bytes; ${config.sendVia} allows ${caps.maxAttachmentBytes}`,
-        );
-      }
-    }
-    const total =
-      bytes(message.html) +
+  }
+  const total = forward
+    ? forward.bodyBytes + forward.copies.reduce((n, a) => n + a.size, 0)
+    : bytes(message.html) +
       bytes(message.text) +
       attachmentDocs.reduce((n, a) => n + a.size, 0);
-    if (total > caps.maxMessageBytes) {
-      throw new Error(
-        `message is ${total} bytes; ${config.sendVia} allows ${caps.maxMessageBytes}`,
-      );
+  if (total > caps.maxMessageBytes) {
+    throw new Error(
+      `message is ${total} bytes; ${config.sendVia} allows ${caps.maxMessageBytes}`,
+    );
+  }
+
+  // Threading (reads only).
+  let inReplyTo: string | undefined;
+  let references: string[] = [];
+  const rfcMessageId = generateMessageId(domain);
+  let threadId = rfcMessageId;
+  if (message.inReplyTo !== undefined) {
+    const isId = ctx.db.normalizeId("messages", message.inReplyTo) !== null;
+    if (!isId && !MESSAGE_ID.test(message.inReplyTo)) {
+      throw new Error("inReplyTo is not a message id or an RFC Message-ID");
     }
-
-    // Threading (reads only).
-    let inReplyTo: string | undefined;
-    let references: string[] = [];
-    const rfcMessageId = generateMessageId(domain);
-    let threadId = rfcMessageId;
-    if (message.inReplyTo !== undefined) {
-      const isId = ctx.db.normalizeId("messages", message.inReplyTo) !== null;
-      if (!isId && !MESSAGE_ID.test(message.inReplyTo)) {
-        throw new Error("inReplyTo is not a message id or an RFC Message-ID");
-      }
-      const parent = await resolveParent(ctx, tenant, message.inReplyTo);
-      if (parent) {
-        inReplyTo = parent.rfcMessageId;
-        references = buildReferences(parent);
-        threadId = parent.threadId;
-      } else {
-        inReplyTo = message.inReplyTo;
-        references = [message.inReplyTo];
-        threadId = message.inReplyTo;
-      }
-    }
-
-    // 2 and 3. Suppression, then unsubscribes for the category.
-    const dropped: string[] = [];
-    const keep = async (list: string[]) => {
-      const kept: string[] = [];
-      for (const address of list) {
-        const out =
-          (await isSuppressed(ctx, tenant, address)) ||
-          (message.category !== undefined &&
-            (await isUnsubscribed(ctx, tenant, address, message.category)));
-        (out ? dropped : kept).push(address);
-      }
-      return kept;
-    };
-    const to = await keep(toList);
-    const cc = await keep(ccList);
-    const bcc = await keep(bccList);
-    const remaining = unique([...to, ...cc, ...bcc]);
-
-    // 4. Bodies and row. Writes begin here.
-    await upsertConfig(ctx, config);
-    const htmlStorageId =
-      message.html === undefined
-        ? undefined
-        : await ctx.storage.store(
-            new Blob([message.html], { type: "text/html" }),
-          );
-    const textStorageId =
-      message.text === undefined
-        ? undefined
-        : await ctx.storage.store(
-            new Blob([message.text], { type: "text/plain" }),
-          );
-
-    // 5. Test mode: only a fully allowlisted recipient list reaches the provider.
-    let status: "queued" | "test" | "suppressed";
-    // Every To dropped: the rest are not sent a message with no To.
-    if (remaining.length === 0 || (toList.length > 0 && to.length === 0)) {
-      status = "suppressed";
+    const parent = await resolveParent(ctx, tenant, message.inReplyTo);
+    if (parent) {
+      inReplyTo = parent.rfcMessageId;
+      references = buildReferences(parent);
+      threadId = parent.threadId;
     } else {
-      status = blockedByTestMode(config, remaining) ? "test" : "queued";
+      inReplyTo = message.inReplyTo;
+      references = [message.inReplyTo];
+      threadId = message.inReplyTo;
     }
+  }
 
-    const now = Date.now();
-    const messageId: Id<"messages"> = await ctx.db.insert("messages", {
-      direction: "outbound",
-      provider: config.sendVia,
-      tenant,
-      stream,
-      from: message.from.trim(),
-      to,
-      cc,
-      bcc,
-      replyTo: replyToList,
-      subject: message.subject,
-      htmlStorageId,
-      textStorageId,
-      headers,
-      rfcMessageId,
-      inReplyTo,
-      references,
-      threadId,
-      status,
-      category: message.category,
-      unsubscribeHeader:
-        message.category !== undefined && config.unsubscribe ? true : undefined,
-      unsubscribe:
-        message.category !== undefined && config.unsubscribe
-          ? {
-              url: config.unsubscribe.url,
-              ...(config.unsubscribe.mailto
-                ? { mailto: config.unsubscribe.mailto }
-                : {}),
-            }
-          : undefined,
-      tags: message.tags ?? {},
-      idempotencyKey: message.idempotencyKey,
-      suppressedRecipients: unique(dropped),
-      createdAt: now,
-      updatedAt: now,
-    });
-    for (const att of attachmentDocs) {
-      await ctx.db.patch(att._id, { messageId });
+  // 2 and 3. Suppression, then unsubscribes for the category.
+  const dropped: string[] = [];
+  const keep = async (list: string[]) => {
+    const kept: string[] = [];
+    for (const address of list) {
+      const out =
+        (await isSuppressed(ctx, tenant, address)) ||
+        (message.category !== undefined &&
+          (await isUnsubscribed(ctx, tenant, address, message.category)));
+      (out ? dropped : kept).push(address);
     }
-    if (status === "queued") await enqueueDelivery(ctx, messageId, stream);
-    return { messageId, status, deduplicated: false };
-  },
-});
+    return kept;
+  };
+  const to = await keep(toList);
+  const cc = await keep(ccList);
+  const bcc = await keep(bccList);
+  const remaining = unique([...to, ...cc, ...bcc]);
+
+  // 4. Bodies and row. Writes begin here.
+  await upsertConfig(ctx, config);
+  const htmlStorageId =
+    message.html === undefined
+      ? undefined
+      : await ctx.storage.store(
+          new Blob([message.html], { type: "text/html" }),
+        );
+  const textStorageId =
+    message.text === undefined
+      ? undefined
+      : await ctx.storage.store(
+          new Blob([message.text], { type: "text/plain" }),
+        );
+  const note = forward?.note;
+  const noteTextStorageId =
+    note?.text === undefined
+      ? undefined
+      : await ctx.storage.store(new Blob([note.text], { type: "text/plain" }));
+  const noteHtmlStorageId =
+    note?.html === undefined
+      ? undefined
+      : await ctx.storage.store(new Blob([note.html], { type: "text/html" }));
+
+  // 5. Test mode: only a fully allowlisted recipient list reaches the provider.
+  let status: "queued" | "test" | "suppressed";
+  // Every To dropped: the rest are not sent a message with no To.
+  if (remaining.length === 0 || (toList.length > 0 && to.length === 0)) {
+    status = "suppressed";
+  } else {
+    status = blockedByTestMode(config, remaining) ? "test" : "queued";
+  }
+
+  const now = Date.now();
+  const messageId: Id<"messages"> = await ctx.db.insert("messages", {
+    direction: "outbound",
+    provider: config.sendVia,
+    tenant,
+    stream,
+    from: message.from.trim(),
+    to,
+    cc,
+    bcc,
+    replyTo: replyToList,
+    subject: message.subject,
+    htmlStorageId,
+    textStorageId,
+    headers: forward ? [...headers, AUTO_FORWARDED] : headers,
+    rfcMessageId,
+    inReplyTo,
+    references,
+    threadId,
+    status,
+    category: message.category,
+    unsubscribeHeader:
+      message.category !== undefined && config.unsubscribe ? true : undefined,
+    unsubscribe:
+      message.category !== undefined && config.unsubscribe
+        ? {
+            url: config.unsubscribe.url,
+            ...(config.unsubscribe.mailto
+              ? { mailto: config.unsubscribe.mailto }
+              : {}),
+          }
+        : undefined,
+    tags: message.tags ?? {},
+    idempotencyKey: message.idempotencyKey,
+    suppressedRecipients: unique(dropped),
+    forward: forward
+      ? {
+          of: forward.of,
+          omitted: forward.omitted,
+          noteTextStorageId,
+          noteHtmlStorageId,
+        }
+      : undefined,
+    createdAt: now,
+    updatedAt: now,
+  });
+  for (const att of attachmentDocs) {
+    await ctx.db.patch(att._id, { messageId });
+  }
+  // A forward's files are new rows on the original's files: never copied.
+  for (const copy of forward?.copies ?? []) {
+    await ctx.db.insert("attachments", {
+      messageId,
+      tenant,
+      storageId: copy.storageId,
+      // Copied from a stranger's MIME: made one line, as `send` does.
+      filename: oneLine(copy.filename),
+      contentType: oneLine(copy.contentType),
+      size: copy.size,
+      contentId:
+        copy.contentId === undefined ? undefined : oneLine(copy.contentId),
+      disposition: copy.disposition,
+    });
+  }
+  if (status === "queued") await enqueueDelivery(ctx, messageId, stream);
+  // A forward in test mode is never sent, but still gets its composed body.
+  if (forward && status === "test") {
+    await ctx.scheduler.runAfter(0, internal.deliver.composeOnly, {
+      messageId,
+    });
+  }
+  return { messageId, status, deduplicated: false };
+}
 
 /**
  * Test mode: true when it is on and any recipient is outside the allowlist,
@@ -490,6 +587,11 @@ export const retry = mutation({
     });
     if (status === "queued") {
       await enqueueDelivery(ctx, messageId, message.stream);
+    }
+    if (message.forward && status === "test") {
+      await ctx.scheduler.runAfter(0, internal.deliver.composeOnly, {
+        messageId,
+      });
     }
     return status;
   },

@@ -882,6 +882,52 @@ export const receiveFromRouter = internalAction({
 
 Without `verdicts`, the component reads a trusted Authentication-Results header (see `trustedAuthServIds`) and otherwise records none. Verdicts you pass are recorded with `source` as their origin, never as the provider's, and are authoritative: no header is read, even when you pass `{}`. The `keepRawMime` option applies to `receiveRaw` only: the raw bytes are stored for it and deleted after parsing unless `keepRawMime` is `true`. Provider-delivered mail is never kept raw by the component.
 
+### Forward a message
+
+`mail.forward` sends a received message on to a person. It returns at once with the new message's id; delivery happens in the background, as for `send`.
+
+```ts
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `staff`. */
+export const staff = defineTable({
+  tokenIdentifier: v.string(), // from `ctx.auth.getUserIdentity()`
+  email: v.string(), // the member's own address, verified by your app
+}).index("by_token", ["tokenIdentifier"]);
+
+/** The signed-in staff member forwards a received message to themselves. */
+export const forwardToMe = mutation({
+  args: { messageId: v.string() },
+  handler: async (ctx, { messageId }): Promise<string> => {
+    const agent = await requireAgent(ctx);
+    // Who gets it comes from your own table, never from an argument.
+    const me = await ctx.db
+      .query("staff")
+      .withIndex("by_token", (q) =>
+        q.eq("tokenIdentifier", agent.tokenIdentifier),
+      )
+      .unique();
+    if (!me) throw new Error("not a staff member");
+    const original = await mail.get(ctx, messageId);
+    if (!original) throw new Error("no such message");
+    requireTenant(agent, original.tenant);
+    return await mail.forward(ctx, {
+      inbound: messageId,
+      from: "Support <support@example.com>",
+      to: me.email,
+      note: { text: "Forwarded from the support inbox." },
+      tenant: original.tenant,
+    });
+  },
+});
+```
+
+- **The body is inline.** It is your optional `note`, then a `---------- Forwarded message ---------` block (From, Date, Subject, To, Cc), then the original's body. It is composed when the message is delivered and stored, so a retry sends the same body.
+- **Attachments are shared, not copied.** The original's attachments go with the forward by default, and use the files already in storage. `attachments: false` leaves them off. A file that would push the message past the provider's size limit (10 MiB on both Resend and SES) is left off and listed in the body under "Not attached (too large):".
+- **Defaults.** The subject is "Fwd: " plus the original's, never doubled. Reply-To is the original's Reply-To, else its From; invalid addresses are dropped, and it is unset when none is valid. Every forward carries `Auto-Submitted: auto-forwarded`.
+- **Every send rule applies**: test mode, suppression, unsubscribes (`category`), `tenant`, `idempotencyKey` and `stream`.
+- **It throws** when the message is not inbound, belongs to another tenant, has had its body purged by `cleanup`, or is too large for the provider even without its attachments. If `cleanup` purges the original after the forward is queued, the forward fails permanently.
+- **`get` returns `forwardOf`** on a forward: the id of the original.
+- **You authorize the caller.** The component cannot tell who is asking. The sample takes the message id from the caller and nothing else: the recipient is the signed-in member's own address from your `staff` table, and `requireTenant` checks the message is in the caller's tenant (`get` reads it first). `forward` is given the message's tenant, which `requireTenant` has just checked is the caller's. Never take the recipient from an argument. For forwarding without a person pressing a button, see the [Forward to a person](docs/guides/forward-to-a-person.md) guide.
+
 ## Resend set-up
 
 1. Add and verify your sending domain in Resend (the DNS records it shows), and create an API key.
@@ -936,6 +982,7 @@ SES chooses the `Message-ID` itself, so the component sends none. It records the
 |                                | Resend                                                         | Amazon SES                                                                                       |
 | ------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | Inbound                        | yes (Receiving API)                                            | yes (receipt rule to S3 + SNS)                                                                   |
+| Forward a received message     | yes (inline, attachments shared)                               | yes (inline, attachments shared)                                                                 |
 | Provider-side tenants          | no (tenant kept by the component only)                         | yes (`TenantName`)                                                                               |
 | Provider-side list management  | no                                                             | available in SES; unused, because the component sends its own `List-Unsubscribe` headers on both |
 | Max message / attachment (raw) | 10 MiB / 10 MiB                                                | 10 MiB / 10 MiB                                                                                  |
@@ -971,7 +1018,7 @@ Every message records the provider that sent or received it, and an old message'
 
 ## Housekeeping
 
-`cleanup({ olderThanMs })` deletes stored bodies, attachment rows and files, and the kept raw MIME of handled inbound mail, for messages older than the cut-off. It keeps message rows and events, so history and threading survive. It never touches `queued` or `sending` messages, or inbound mail that is unhandled or failed. It is global (not per tenant) and bounded per call: when it returns `more: true`, call it again. A duplicate inbound row never purges the message it points at; only the row that stored that message does.
+`cleanup({ olderThanMs })` deletes stored bodies, attachment rows and files (a file another message still uses, such as a forward's, stays until the last one goes), and the kept raw MIME of handled inbound mail, for messages older than the cut-off. It keeps message rows and events, so history and threading survive. It never touches `queued` or `sending` messages, or inbound mail that is unhandled or failed. It is global (not per tenant) and bounded per call: when it returns `more: true`, call it again. A duplicate inbound row never purges the message it points at; only the row that stored that message does.
 
 `cleanup({ olderThanMs, purge: true })` does the same and then deletes the rows as well: outbound messages in a final status (`test`, `suppressed`, `sent`, `delivery_delayed`, `delivered`, `bounced`, `complained`, `failed`, `rejected`) not updated since the cut-off, with their events and attachments; handled inbound rows older than the cut-off, with the message each one stored and its raw MIME (a duplicate row deletes only itself); and orphan events older than the cut-off. A message is kept when its status (or its Message-ID) changed after the cut-off; an event that changes neither, such as a second recipient's `delivered`, does not extend its life, and the purge deletes that event with the message. A delivery still delayed after the cut-off counts as final. It never touches `queued` or `sending` messages, inbound mail that is received, fetched, unhandled or failed, suppressions or unsubscribes. It is global and bounded the same way: call it again while it returns `more: true`. Deleting the rows has costs. A reply to a purged message no longer joins its thread: `inReplyTo` with the purged message's Message-ID starts a new thread from that id, and with its component id it throws. An inbound reply to a purged message gets no `parent` and does not adopt its tenant. A `send` with a purged message's `idempotencyKey` sends again. A late event for a purged message is stored as an orphan, which a later purge removes. A provider that redelivers a purged inbound notification has it processed again, because the row that de-duplicated it is gone. A suppression keeps the id of a message that may be gone.
 

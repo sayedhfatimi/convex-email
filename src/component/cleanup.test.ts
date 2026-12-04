@@ -834,4 +834,78 @@ describe("cleanup.run", () => {
       expect(await rows(inComponent, "events")).toHaveLength(0);
     });
   });
+  describe("shared attachment blobs", () => {
+    type InComponentFn = <T>(f: (ctx: Ctx) => Promise<T>) => Promise<T>;
+    type Row = Record<string, unknown> & { _id: string };
+    const table = async (inComponent: InComponentFn, name: string) =>
+      (await inComponent((ctx) => ctx.db.query(name).collect())) as Row[];
+    const files = async (inComponent: InComponentFn) =>
+      (await inComponent((ctx) => ctx.db.system.query("_storage").collect()))
+        .length;
+    const attachOn = (ctx: Ctx, messageId: string, storageId: string) =>
+      ctx.db.insert("attachments", {
+        messageId,
+        storageId,
+        filename: "a.txt",
+        contentType: "text/plain",
+        size: 4,
+        disposition: "attachment",
+      });
+    /** A sent message from the epoch with an attachment row on a fresh blob. */
+    const oldWithBlob = (inComponent: InComponentFn) =>
+      inComponent(async (ctx) => {
+        const storageId = await ctx.storage.store(new Blob(["file"]));
+        const first = await insertMessage(ctx, { status: "sent" });
+        const firstRow = await attachOn(ctx, first, storageId);
+        return { storageId, first, firstRow };
+      });
+    const addSecond = (inComponent: InComponentFn, storageId: string) =>
+      inComponent(async (ctx) => {
+        const second = await insertMessage(ctx, {
+          status: "sent",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+        const secondRow = await attachOn(ctx, second, storageId);
+        return { second, secondRow };
+      });
+
+    test("the body pass keeps a blob another attachment row still uses", async () => {
+      const { inComponent, cleanup } = await setup();
+      const a = await oldWithBlob(inComponent);
+      vi.advanceTimersByTime(3 * DAY);
+      const b = await addSecond(inComponent, a.storageId);
+      // Only the first message is past the cut-off.
+      expect(await cleanup(DAY)).toEqual({ removed: 0, more: false });
+      const rows = await table(inComponent, "attachments");
+      expect(rows.map((r) => r._id)).toEqual([b.secondRow]);
+      expect(await files(inComponent)).toBe(1);
+    });
+
+    test("the blob goes with the last row that used it", async () => {
+      const { inComponent, cleanup } = await setup();
+      const a = await oldWithBlob(inComponent);
+      vi.advanceTimersByTime(3 * DAY);
+      await addSecond(inComponent, a.storageId);
+      await cleanup(DAY);
+      expect(await files(inComponent)).toBe(1);
+      vi.advanceTimersByTime(3 * DAY);
+      expect(await cleanup(DAY)).toEqual({ removed: 1, more: false });
+      expect(await table(inComponent, "attachments")).toHaveLength(0);
+      expect(await files(inComponent)).toBe(0);
+    });
+
+    test("purge keeps a shared blob", async () => {
+      const { inComponent, cleanup } = await setup();
+      const a = await oldWithBlob(inComponent);
+      vi.advanceTimersByTime(3 * DAY);
+      const b = await addSecond(inComponent, a.storageId);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+      const messages = await table(inComponent, "messages");
+      expect(messages.map((m) => m._id)).toEqual([b.second]);
+      const rows = await table(inComponent, "attachments");
+      expect(rows.map((r) => r._id)).toEqual([b.secondRow]);
+      expect(await files(inComponent)).toBe(1);
+    });
+  });
 });
