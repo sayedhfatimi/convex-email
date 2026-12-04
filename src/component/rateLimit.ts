@@ -1,3 +1,4 @@
+import { fetchRateError } from "../shared/fetchRate.js";
 import type { ProviderName } from "../shared/types.js";
 import type { Doc } from "./_generated/dataModel.js";
 import type { MutationCtx } from "./_generated/server.js";
@@ -18,12 +19,21 @@ const DEFAULTS: Record<ProviderName, Rate | null> = {
  * key's new theoretical arrival time. Up to `burst` slots start together, the
  * rest `1000 / perSecond` ms apart. An idle key (`tat` past or unset) starts
  * at once.
+ *
+ * A future `earliest` (a retry's wait) that falls after every slot already
+ * given out finds the budget idle: it starts then and leaves `tat` where it
+ * is (or `now`, if that is later), since one stored time cannot hold a gap
+ * and moving it would make fresh requests wait behind the retry.
  */
 export function nextSlot(
   tat: number | undefined,
   earliest: number,
   rate: Rate,
+  now: number,
 ): { start: number; tat: number } {
+  if (earliest > now && earliest >= (tat ?? Number.NEGATIVE_INFINITY)) {
+    return { start: earliest, tat: Math.max(tat ?? now, now) };
+  }
   const interval = 1000 / rate.perSecond;
   const tolerance = interval * (rate.burst - 1);
   const t = Math.max(tat ?? earliest, earliest);
@@ -41,13 +51,8 @@ export function fetchRate(
   const stored = config?.inboundFetchRate?.[provider];
   if (stored === false) return null;
   if (stored === undefined) return DEFAULTS[provider];
-  const burst = stored.burst ?? 1;
-  const valid =
-    Number.isFinite(stored.perSecond) &&
-    stored.perSecond > 0 &&
-    Number.isInteger(burst) &&
-    burst >= 1;
-  return valid ? { perSecond: stored.perSecond, burst } : DEFAULTS[provider];
+  if (fetchRateError(stored) !== null) return DEFAULTS[provider];
+  return { perSecond: stored.perSecond, burst: stored.burst ?? 1 };
 }
 
 /** Takes the next slot from `key`'s budget and returns when it starts. */
@@ -56,12 +61,13 @@ export async function reserve(
   key: string,
   rate: Rate,
   earliest: number,
+  now: number,
 ): Promise<number> {
   const row = await ctx.db
     .query("rateLimits")
     .withIndex("by_key", (q) => q.eq("key", key))
     .unique();
-  const slot = nextSlot(row?.tat, earliest, rate);
+  const slot = nextSlot(row?.tat, earliest, rate, now);
   if (row) await ctx.db.patch(row._id, { tat: slot.tat });
   else await ctx.db.insert("rateLimits", { key, tat: slot.tat });
   return slot.start;

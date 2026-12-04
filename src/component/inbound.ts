@@ -256,7 +256,13 @@ async function enqueueProcess(
     const rate = fetchRate(await getConfig(ctx), row.provider);
     if (rate) {
       const now = Date.now();
-      const start = await reserve(ctx, row.provider, rate, now + (wait ?? 0));
+      const start = await reserve(
+        ctx,
+        row.provider,
+        rate,
+        now + (wait ?? 0),
+        now,
+      );
       runAfter = start > now ? start - now : undefined;
     }
   }

@@ -11,6 +11,7 @@ import {
   type PublicHttpAction,
 } from "convex/server";
 import type { ComponentApi } from "../component/_generated/component.js";
+import { fetchRateError } from "../shared/fetchRate.js";
 import type {
   CredentialPurpose,
   EventForApp,
@@ -212,13 +213,13 @@ export class Email {
       options.inboundFetchRate ?? {},
     )) {
       if (rate === false || rate === undefined) continue;
-      if (!(Number.isFinite(rate.perSecond) && rate.perSecond > 0)) {
+      const field = fetchRateError(rate);
+      if (field === "perSecond") {
         throw new Error(
           `inboundFetchRate.${provider}.perSecond must be a finite number above 0`,
         );
       }
-      const burst = rate.burst ?? 1;
-      if (!(Number.isInteger(burst) && burst >= 1)) {
+      if (field === "burst") {
         throw new Error(
           `inboundFetchRate.${provider}.burst must be a whole number of at least 1`,
         );

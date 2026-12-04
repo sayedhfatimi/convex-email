@@ -1184,7 +1184,7 @@ describe("hardening", () => {
 
 describe("fetch rate", () => {
   type S = Awaited<ReturnType<typeof setup>>;
-  /** A whole second, so the pool's 100 ms segments line up with slots. */
+  /** A fixed start time, so slots read as offsets from it. */
   const T0 = 1_800_000_000_000;
   /** The pool polls for due work every 200 ms, so a start can lag its slot. */
   const LAG = 250;
@@ -1281,6 +1281,32 @@ describe("fetch rate", () => {
     await s.drain();
     expect(receivedInbound).toHaveLength(3);
     expect(await limits(s)).toEqual([]);
+  });
+
+  test("a retry waiting on its delay does not hold back fresh mail", async () => {
+    const s = await setup({ onInbound: true });
+    vi.setSystemTime(T0);
+    const fetched: { id: string; at: number }[] = [];
+    s.setFetch(async (_creds, n) => {
+      fetched.push({ id: n.providerId, at: Date.now() });
+      if (n.providerId === "a" && fetched.length === 1) {
+        throw new Error("temporary");
+      }
+      return mail({ messageId: `<${n.providerId}@example.com>` });
+    });
+    await s.ingest("resend", note("a"));
+    // The first fetch has failed and its retry is 30 s out.
+    await runUntil(s, 2000);
+    expect(fetched.map((f) => f.id)).toEqual(["a"]);
+    const t1 = Date.now();
+    await s.ingest("resend", note("b"));
+    await runUntil(s, 35_000);
+    expect(fetched.map((f) => f.id)).toEqual(["a", "b", "a"]);
+    const [, b, retry] = fetched;
+    expect(b?.at).toBeGreaterThanOrEqual(t1);
+    expect(b?.at).toBeLessThan(t1 + LAG);
+    expect(retry?.at).toBeGreaterThanOrEqual(T0 + 30_000);
+    expect(retry?.at).toBeLessThan(T0 + 30_000 + LAG);
   });
 
   test("a failed fetch's retry waits for its retry delay, and only that is an attempt", async () => {

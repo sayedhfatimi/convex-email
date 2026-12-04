@@ -12,7 +12,7 @@ const starts = (
   const out: number[] = [];
   let current = tat;
   for (const e of earliest) {
-    const slot = nextSlot(current, e, rate);
+    const slot = nextSlot(current, e, rate, e);
     out.push(slot.start);
     current = slot.tat;
   }
@@ -41,19 +41,33 @@ describe("nextSlot", () => {
   });
 
   test("an idle key starts at once", () => {
-    const slot = nextSlot(5000, 10_000, { perSecond: 1, burst: 1 });
+    const slot = nextSlot(5000, 10_000, { perSecond: 1, burst: 1 }, 10_000);
     expect(slot).toEqual({ start: 10_000, tat: 11_000 });
   });
 
   test("an earliest time in the future is never started before", () => {
     const rate = { perSecond: 1, burst: 3 };
     // A key with slots reserved up to 3000, and a retry 30 s out.
-    expect(nextSlot(3000, 30_000, rate).start).toBe(30_000);
+    expect(nextSlot(3000, 30_000, rate, 0).start).toBe(30_000);
     // A retry wait shorter than the queue ahead of it waits for the queue.
-    expect(nextSlot(10_000, 500, { perSecond: 1, burst: 1 }).start).toBe(
+    expect(nextSlot(10_000, 500, { perSecond: 1, burst: 1 }, 0).start).toBe(
       10_000,
     );
-    expect(nextSlot(undefined, 30_000, rate).start).toBe(30_000);
+    expect(nextSlot(undefined, 30_000, rate, 0).start).toBe(30_000);
+  });
+
+  test("a retry into idle time does not move the budget forward", () => {
+    const rate = { perSecond: 1, burst: 1 };
+    // Slots given out up to 1000; a retry 600 s out finds the budget idle.
+    const retry = nextSlot(1000, 600_000, rate, 0);
+    expect(retry).toEqual({ start: 600_000, tat: 1000 });
+    // A fresh request now is not held behind the retry.
+    expect(nextSlot(retry.tat, 0, rate, 0)).toEqual({ start: 1000, tat: 2000 });
+    // On an idle or unused key, tat is no earlier than now and starts now.
+    const idle = nextSlot(undefined, 600_000, rate, 5000);
+    expect(idle).toEqual({ start: 600_000, tat: 5000 });
+    expect(nextSlot(idle.tat, 5000, rate, 5000).start).toBe(5000);
+    expect(nextSlot(200, 600_000, rate, 5000).tat).toBe(5000);
   });
 });
 
