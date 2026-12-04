@@ -21,6 +21,7 @@ import type {
 } from "../shared/types.js";
 import { register } from "../test.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
+import type { SendInput } from "./send.js";
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
 
@@ -95,7 +96,8 @@ async function setup(opts: { onEvent?: boolean; defaultTenant?: string } = {}) {
   const all = async <T>(table: string) =>
     (await inComponent((ctx) => ctx.db.query(table).collect())) as T[];
   const sendMessage = async (
-    message: Record<string, unknown> = {},
+    message: Partial<SendInput> = {},
+    opts: { drain?: boolean } = {},
   ): Promise<Id<"messages">> => {
     const r = await t.run(async (ctx) =>
       ctx.runMutation(email.send.enqueue, {
@@ -107,10 +109,12 @@ async function setup(opts: { onEvent?: boolean; defaultTenant?: string } = {}) {
           text: "t",
           ...message,
         },
-      } as never),
+      }),
     );
     // The delivery worker is not under test: park it as already sent.
-    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    if (opts.drain ?? true) {
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+    }
     return r.messageId as unknown as Id<"messages">;
   };
   const setProvider = async (id: Id<"messages">, providerId = "p1") => {
@@ -167,7 +171,7 @@ async function withMessage(
   opts: {
     onEvent?: boolean;
     defaultTenant?: string;
-    message?: Record<string, unknown>;
+    message?: Partial<SendInput>;
   } = {},
 ) {
   const s = await setup(opts);
@@ -483,6 +487,40 @@ describe("webhooks.ingest and events.apply", () => {
     expect(await all("events")).toHaveLength(0);
   });
 
+  test("credentials for another provider are refused at ingest without verifying", async () => {
+    const { ingest, fake, all } = await withMessage();
+    script.respond = () => ({
+      provider: "ses",
+      accessKeyId: "AK",
+      secretAccessKey: "s",
+      region: "us-east-1",
+    });
+    const verify = vi.spyOn(fake, "verifyWebhook");
+    const r = await ingest([ev()]);
+    expect(r).toEqual({ status: 500, body: "verification error" });
+    expect(verify).not.toHaveBeenCalled();
+    expect(await all("events")).toHaveLength(0);
+  });
+
+  test("a handled verification stores no config", async () => {
+    const { ingest, setVerify, all } = await setup();
+    setVerify({ ok: true, handled: true, status: 202 });
+    expect((await ingest([])).status).toBe(202);
+    expect(await all("config")).toHaveLength(0);
+  });
+
+  test("a parse failure stores no config", async () => {
+    const { ingest, fake, all } = await setup();
+    fake.parseWebhook = () => {
+      throw new Error("bad payload");
+    };
+    expect(await ingest([])).toEqual({
+      status: 500,
+      body: "webhook parse error",
+    });
+    expect(await all("config")).toHaveLength(0);
+  });
+
   test("onEvent is called through the callbacks pool", async () => {
     const { ingest, drain, id } = await withMessage({
       onEvent: true,
@@ -707,22 +745,11 @@ describe("webhooks.ingest and events.apply", () => {
 describe("early events", () => {
   /** Enqueue without draining: the provider id is not recorded yet. */
   async function early(
-    opts: { onEvent?: boolean; message?: Record<string, unknown> } = {},
+    opts: { onEvent?: boolean; message?: Partial<SendInput> } = {},
   ) {
     const s = await setup({ onEvent: opts.onEvent });
-    const r = await s.t.run(async (ctx) =>
-      ctx.runMutation(s.email.send.enqueue, {
-        config: s.config,
-        message: {
-          from: "Example <support@example.com>",
-          to: "a@x.io",
-          subject: "s",
-          text: "t",
-          ...opts.message,
-        },
-      } as never),
-    );
-    return { ...s, id: r.messageId as unknown as Id<"messages"> };
+    const id = await s.sendMessage(opts.message, { drain: false });
+    return { ...s, id };
   }
 
   test("an event that arrives before the provider id is recorded is applied once the id is recorded", async () => {
@@ -741,6 +768,34 @@ describe("early events", () => {
     expect(rows[0]).toMatchObject({ orphan: false, messageId: id });
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({ messageId: id, type: "delivered" });
+  });
+
+  test("an early event from the account-level route is adopted by a tenant's message", async () => {
+    const { ingest, all, get, id, drain } = await early({
+      message: { tenant: "t1" },
+    });
+    await ingest([ev({ providerId: "fake-1" })]);
+    await drain();
+    const rows = await all<Doc<"events">>("events");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ orphan: false, messageId: id });
+    expect((await get(id)).status).toBe("delivered");
+  });
+
+  test("an early event from the same tenant's route is adopted", async () => {
+    const { ingest, all, get, id, drain } = await early({
+      message: { tenant: "t1" },
+    });
+    await ingest([ev({ providerId: "fake-1" })], {
+      headers: {},
+      body: "{}",
+      tenant: "t1",
+    });
+    await drain();
+    const rows = await all<Doc<"events">>("events");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ orphan: false, messageId: id });
+    expect((await get(id)).status).toBe("delivered");
   });
 
   test("an early hard bounce suppresses only the recipients it named", async () => {
