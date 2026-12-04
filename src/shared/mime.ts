@@ -56,16 +56,23 @@ export async function parseMime(bytes: ArrayBuffer): Promise<ParsedInbound> {
     headers: email.headers.map((h) => ({ name: h.key, value: h.value })),
     date: Number.isNaN(date) ? undefined : date,
     attachments: email.attachments.map((a) => {
-      const raw =
-        typeof a.content === "string"
-          ? new TextEncoder().encode(a.content)
-          : new Uint8Array(a.content);
-      const content = new ArrayBuffer(raw.byteLength);
-      new Uint8Array(content).set(raw);
+      // postal-mime (attachmentEncoding "arraybuffer") already hands back a
+      // standalone ArrayBuffer, so keep it; only copy the other shapes.
+      let content: ArrayBuffer;
+      if (a.content instanceof ArrayBuffer) {
+        content = a.content;
+      } else {
+        const raw =
+          typeof a.content === "string"
+            ? new TextEncoder().encode(a.content)
+            : new Uint8Array(a.content);
+        content = new ArrayBuffer(raw.byteLength);
+        new Uint8Array(content).set(raw);
+      }
       return {
         filename: a.filename ?? "",
         contentType: a.mimeType,
-        size: raw.byteLength,
+        size: content.byteLength,
         ...(a.contentId
           ? { contentId: a.contentId.replace(/^<|>$/g, "") }
           : {}),

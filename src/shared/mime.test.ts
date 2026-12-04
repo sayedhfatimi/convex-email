@@ -30,6 +30,20 @@ describe("parseMime", () => {
     );
   });
 
+  it("leaves date unset when there is no Date header", async () => {
+    const raw =
+      "From: a@x.example\r\nTo: b@y.example\r\nSubject: no date\r\nMessage-ID: <1@x.example>\r\n\r\nhello\r\n";
+    const bytes = new TextEncoder().encode(raw);
+    const buf = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength,
+    ) as ArrayBuffer;
+    const m = await parseMime(buf);
+    expect(m.date).toBeUndefined();
+    expect(m.subject).toBe("no date");
+    expect(m.text?.trim()).toBe("hello");
+  });
+
   it("parses In-Reply-To and References", async () => {
     const m = await parseMime(fixture("reply.eml"));
     expect(m.inReplyTo).toBe("<a1@example.com>");
