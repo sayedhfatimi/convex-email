@@ -76,6 +76,7 @@ describe("documentation samples", () => {
       }
     }
     expect(markers).toBe(3);
+    expect(text.split("\n").filter((l) => l === CONDENSED).length).toBe(3);
     expect(checked).toBeGreaterThanOrEqual(24);
     expect(mismatched).toEqual([]);
   });
