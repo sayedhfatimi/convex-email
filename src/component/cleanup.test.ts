@@ -421,6 +421,27 @@ describe("cleanup.run", () => {
   });
 
   describe("purge", () => {
+    test("purge waits for the next call when the body passes spend the budget", async () => {
+      const { inComponent, cleanup } = await setup();
+      // Ten messages with 100 attachments each spend the whole attachment
+      // budget (1000) while the message budget is not touched.
+      await inComponent(async (ctx) => {
+        for (let i = 0; i < 10; i++) {
+          const id = await insertMessage(ctx, { status: "rejected" }, true);
+          for (let a = 0; a < 100; a++) await attach(ctx, id);
+        }
+      });
+      vi.advanceTimersByTime(2 * DAY);
+      expect(await cleanup(DAY, true)).toEqual({ removed: 1010, more: true });
+      expect(await rows(inComponent, "messages")).toHaveLength(10);
+      let more = true;
+      for (let i = 0; i < 10 && more; i++) {
+        more = (await cleanup(DAY, true)).more;
+      }
+      expect(more).toBe(false);
+      expect(await rows(inComponent, "messages")).toHaveLength(0);
+    });
+
     type InComponentFn = <T>(f: (ctx: Ctx) => Promise<T>) => Promise<T>;
     type Row = Record<string, unknown> & { _id: string };
     const rows = async (inComponent: InComponentFn, table: string) =>

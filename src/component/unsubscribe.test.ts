@@ -200,6 +200,7 @@ describe("unsubscribe.handle", () => {
       expect(await handleToken("POST", token)).toEqual({ ok: false });
     }
     expect(await all("unsubscribes")).toHaveLength(0);
+    expect(await all("config")).toHaveLength(0);
   });
 
   test("the token's address is normalised when recorded", async () => {
