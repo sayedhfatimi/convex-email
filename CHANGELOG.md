@@ -4,7 +4,7 @@
 
 ### Security
 
-- Stored error text also redacts lower-case percent-encoded, doubly JSON-escaped and mid-value base64 or base64url echoes of a credential (for example inside a Basic auth header); encoded forms are redacted for credentials of 8 or more characters, shorter ones only verbatim, and hides signed URLs whatever their scheme's case or when JSON-escaped.
+- Stored error text also redacts lower-case percent-encoded, doubly JSON-escaped and mid-value base64 or base64url echoes of a credential (for example inside a Basic auth header) for credentials of 8 or more characters (shorter ones are redacted only verbatim), and hides signed URLs whatever their scheme's case or when JSON-escaped.
 - `Authentication-Results` (read only with `trustedAuthServIds`) no longer treats a non-breaking space as a separator, and a clause cut off by an unterminated comment or quote can no longer report `pass` (before, a pass ahead of the opener counted); a failure there still counts. CRLF-folded headers still parse.
 
 ### Fixed
