@@ -188,6 +188,29 @@ describe("composeForward", () => {
     expect(r.html).toContain("<p>&quot;hi&quot; &amp; &#39;bye&#39;</p>");
   });
 
+  it("has no html for a text-only original with a text note and omitted files", () => {
+    const r = composeForward({
+      note: { text: "FYI" },
+      original,
+      text: "Body",
+      omitted: [{ filename: "big.zip", size: 1 }],
+    });
+    expect(r.html).toBeUndefined();
+    expect(r.text).toContain("- big.zip (1 bytes)");
+  });
+
+  it("keeps a filename with CR/LF on one line in both parts", () => {
+    const r = composeForward({
+      original,
+      text: "Body",
+      html: "<p>Body</p>",
+      omitted: [{ filename: "a\r\nFrom: evil@x.io\n.txt", size: 2 }],
+    });
+    expect(r.text).toContain("- a  From: evil@x.io .txt (2 bytes)");
+    expect(r.text).not.toMatch(/\r|\nFrom: evil/);
+    expect(r.html).toContain("<li>a  From: evil@x.io .txt (2 bytes)</li>");
+  });
+
   it("lists omitted attachments in both parts", () => {
     const r = composeForward({
       original,

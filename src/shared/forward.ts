@@ -127,7 +127,7 @@ export function composeForward(a: {
   text += `${block}\n\n${a.text ?? ""}`;
   if (a.omitted.length > 0) {
     text += `\n\nNot attached (too large):\n${a.omitted
-      .map((o) => `- ${o.filename} (${o.size} bytes)`)
+      .map((o) => `- ${oneLine(o.filename)} (${o.size} bytes)`)
       .join("\n")}`;
   }
 
@@ -144,7 +144,7 @@ export function composeForward(a: {
   if (a.omitted.length > 0) {
     parts.push(
       `<p>Not attached (too large):</p><ul>${a.omitted
-        .map((o) => `<li>${escapeHtml(`${o.filename} (${o.size} bytes)`)}</li>`)
+        .map((o) => `<li>${escapeHtml(`${oneLine(o.filename)} (${o.size} bytes)`)}</li>`)
         .join("")}</ul>`,
     );
   }
