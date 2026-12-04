@@ -667,6 +667,21 @@ describe("inbound pipeline", () => {
     expect(last().deliveredTo?.[0]).toBe("u0@example.com");
   });
 
+  test("a handler failure is kept as one line, with urls hidden", async () => {
+    const s = await setup({ onInbound: true });
+    script.onInbound = () => {
+      throw new Error(
+        "handler broke at https://app.io/hook?token=abc\nsecond line",
+      );
+    };
+    await s.notify(note());
+    const [row] = await s.rows();
+    expect(row?.state).toBe("unhandled");
+    expect(row?.appNote).toContain("handler broke at [url]");
+    expect(row?.appNote).not.toContain("\n");
+    expect(row?.appNote).not.toContain("token=abc");
+  });
+
   test("unhandled is kept: a throwing handler, then retry calls it again", async () => {
     const s = await setup({ onInbound: true });
     script.onInbound = () => {

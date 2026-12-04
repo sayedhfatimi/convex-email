@@ -1011,7 +1011,10 @@ export const handlerDone = internalMutation({
     await ctx.db.patch(row._id, {
       state: "unhandled",
       appNote: truncate(
-        result.kind === "failed" ? result.error : "handler was canceled",
+        cleanError(
+          result.kind === "failed" ? result.error : "handler was canceled",
+          [],
+        ),
         MAX_NOTE,
       ),
     });
