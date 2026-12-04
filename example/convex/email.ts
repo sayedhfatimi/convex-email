@@ -15,8 +15,7 @@ import { components, internal } from "./_generated/api";
 import {
   internalAction,
   internalMutation,
-  mutation,
-  query,
+  internalQuery,
 } from "./_generated/server";
 
 /** Comma-separated list from the environment. */
@@ -125,7 +124,12 @@ export const onEvent = internalMutation({
   handler: async (): Promise<null> => null,
 });
 
-export const sendHello = mutation({
+/**
+ * Internal, like `status`: `npx convex run` and the tests call them. A public
+ * function that sends must check its caller and take no recipient from its
+ * arguments (see the README's samples).
+ */
+export const sendHello = internalMutation({
   args: { to: v.string() },
   handler: async (ctx, { to }): Promise<string> =>
     await mail.send(ctx, {
@@ -137,7 +141,7 @@ export const sendHello = mutation({
     }),
 });
 
-export const status = query({
+export const status = internalQuery({
   args: { id: v.string() },
   handler: async (ctx, { id }): Promise<string | null> =>
     await mail.status(ctx, id),
