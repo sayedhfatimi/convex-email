@@ -215,8 +215,12 @@ export const replyInThread = mutation({
       : `Re: ${original.subject}`;
     const id = await mail.send(ctx, {
       from: "Support <support@example.com>",
-      // From the stored message, never from an argument.
-      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      // From the stored message, never from an argument. Its Reply-To only
+      // when DMARC vouched for the sender: otherwise anyone could set it.
+      to:
+        original.verdicts?.dmarc === "pass"
+          ? [...new Set([...original.replyTo, original.from])]
+          : original.from,
       subject,
       text,
       // Sets In-Reply-To and References, and joins the original's thread.
@@ -488,19 +492,18 @@ export const receiveFromRouter = internalAction({
 
 /** The signed-in staff member forwards a received message to themselves. */
 export const forwardToMe = mutation({
-  args: { messageId: v.string() },
-  handler: async (ctx, { messageId }): Promise<string> => {
+  args: { rowId: v.id("mailbox") },
+  handler: async (ctx, { rowId }): Promise<string> => {
     // Who gets it comes from your own table, never from an argument.
-    const { staff: me, tenant } = await requireStaff(ctx);
-    const original = await mail.get(ctx, messageId);
-    if (!original) throw new Error("no such message");
-    if (original.tenant !== tenant) throw new Error("not your tenant");
+    const { staff: me } = await requireStaff(ctx);
+    const row = await rowOfCaller(ctx, rowId);
+    if (row.direction !== "inbound") throw new Error("not a received message");
     return await mail.forward(ctx, {
-      inbound: messageId,
+      inbound: row.messageId,
       from: "Support <support@example.com>",
       to: me.email,
       note: { text: "Forwarded from the support inbox." },
-      tenant: original.tenant,
+      tenant: row.tenant,
     });
   },
 });

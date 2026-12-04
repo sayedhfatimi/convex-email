@@ -29,7 +29,8 @@ const schema = defineSchema({
 });
 
 const ANN = "https://issuer|ann"; // staff, no tenant (single-tenant rows)
-const BOB = "https://issuer|bob"; // staff of another tenant
+const BOB = "https://issuer|bob"; // staff of tenant acme
+const CAROL = "https://issuer|carol"; // staff of tenant globex
 const MALLORY = "https://issuer|mallory"; // signed in, not staff
 
 beforeEach(() => {
@@ -49,14 +50,18 @@ type InComponent = {
   runInComponent: <T>(
     path: string,
     fn: (ctx: {
-      db: { query: (table: string) => { collect: () => Promise<unknown[]> } };
+      db: {
+        query: (table: string) => { collect: () => Promise<unknown[]> };
+        patch: (id: string, value: object) => Promise<void>;
+      };
     }) => Promise<T>,
   ) => Promise<T>;
 };
 
-function mime(): ArrayBuffer {
+function mime(replyTo: boolean): ArrayBuffer {
   const text =
     "From: Customer <customer@example.net>\r\n" +
+    (replyTo ? "Reply-To: Someone Else <else@example.net>\r\n" : "") +
     "To: support@example.com\r\n" +
     "Subject: Where is my order?\r\n" +
     "Message-ID: <order-1@example.net>\r\n" +
@@ -66,18 +71,46 @@ function mime(): ArrayBuffer {
   return new TextEncoder().encode(text).buffer as ArrayBuffer;
 }
 
-async function setup() {
+/**
+ * One received message, filed twice: `rowId` with no tenant (Ann's), and
+ * `acmeRowId` in tenant acme (Bob's). Carol works for globex.
+ */
+async function setup(opts: { replyTo?: boolean; dmarc?: "pass" } = {}) {
   setAdapterForTesting("resend", createFakeAdapter());
   const t = convexTest(schema, modules);
   const component = register(t);
   // A received message, filed as the README's `fileInbound` would file it.
-  await t.action(internal.readmeExamples.receiveFromRouter, { mime: mime() });
+  await t.action(internal.readmeExamples.receiveFromRouter, {
+    mime: mime(opts.replyTo === true),
+  });
   await t.finishAllScheduledFunctions(vi.runAllTimers);
-  const messages = await (t as unknown as InComponent).runInComponent(
-    "email",
-    (ctx) => ctx.db.query("messages").collect(),
+  const inComponent = (t as unknown as InComponent).runInComponent;
+  const messages = await inComponent("email", (ctx) =>
+    ctx.db.query("messages").collect(),
   );
   const messageId = (messages as { _id: string }[])[0]?._id as string;
+  if (opts.dmarc) {
+    await inComponent("email", (ctx) =>
+      ctx.db.patch(messageId, { verdicts: { dmarc: opts.dmarc } }),
+    );
+  }
+  const acmeRowId = await t.run(async (ctx) => {
+    await ctx.db.insert("staff", {
+      tokenIdentifier: CAROL,
+      tenant: "globex",
+      email: "carol@example.org",
+    });
+    return await ctx.db.insert("mailbox", {
+      tenant: "acme",
+      threadId: "t1",
+      messageId,
+      direction: "inbound",
+      from: "customer@example.net",
+      subject: "Where is my order?",
+      attachments: [{ id: "a1", filename: "receipt.pdf" }],
+      at: 0,
+    });
+  });
   const rowId = await t.run(async (ctx) => {
     await ctx.db.insert("staff", {
       tokenIdentifier: ANN,
@@ -107,9 +140,11 @@ async function setup() {
     t,
     messageId,
     rowId,
+    acmeRowId,
     view,
     ann: t.withIdentity({ tokenIdentifier: ANN }),
     bob: t.withIdentity({ tokenIdentifier: BOB }),
+    carol: t.withIdentity({ tokenIdentifier: CAROL }),
     mallory: t.withIdentity({ tokenIdentifier: MALLORY }),
   };
 }
@@ -126,9 +161,9 @@ describe("README samples: who may call them", () => {
     expect(
       await ann.query(api.readmeExamples.thread, { threadId: "t1" }),
     ).toHaveLength(1);
-    expect(
-      await bob.query(api.readmeExamples.thread, { threadId: "t1" }),
-    ).toHaveLength(0);
+    // Bob sees acme's copy of the thread only.
+    const bobs = await bob.query(api.readmeExamples.thread, { threadId: "t1" });
+    expect(bobs.map((r) => r.tenant)).toEqual(["acme"]);
   });
 
   test("messageBody: refuses a non-staff caller and another tenant's row", async () => {
@@ -222,18 +257,70 @@ describe("README samples: who may call them", () => {
     );
   });
 
-  test("forwardToMe: refuses a non-staff caller and another tenant's message", async () => {
-    const { messageId, view, ann, bob, mallory } = await setup();
+  test("forwardToMe: refuses a non-staff caller and another tenant's row", async () => {
+    const { rowId, view, ann, bob, mallory } = await setup();
     await expect(
-      mallory.mutation(api.readmeExamples.forwardToMe, { messageId }),
+      mallory.mutation(api.readmeExamples.forwardToMe, { rowId }),
     ).rejects.toThrow("not a staff member");
     await expect(
-      bob.mutation(api.readmeExamples.forwardToMe, { messageId }),
-    ).rejects.toThrow("not your tenant");
-    const id = await ann.mutation(api.readmeExamples.forwardToMe, {
-      messageId,
+      bob.mutation(api.readmeExamples.forwardToMe, { rowId }),
+    ).rejects.toThrow("no such message");
+    const id = await ann.mutation(api.readmeExamples.forwardToMe, { rowId });
+    const forward = await view(id);
+    expect(forward?.to).toEqual(["ann@example.org"]);
+    expect(forward?.forwardOf).toBeDefined();
+  });
+
+  test("replyInThread: an unauthenticated Reply-To is not answered", async () => {
+    const { rowId, view, ann } = await setup({ replyTo: true });
+    const id = await ann.mutation(api.readmeExamples.replyInThread, {
+      rowId,
+      text: "On its way.",
     });
-    expect((await view(id))?.to).toEqual(["ann@example.org"]);
+    expect((await view(id))?.to).toEqual(["customer@example.net"]);
+  });
+
+  test("replyInThread: with a DMARC pass, the Reply-To is answered too", async () => {
+    const { rowId, view, ann } = await setup({ replyTo: true, dmarc: "pass" });
+    const id = await ann.mutation(api.readmeExamples.replyInThread, {
+      rowId,
+      text: "On its way.",
+    });
+    expect([...((await view(id))?.to ?? [])].sort()).toEqual([
+      "customer@example.net",
+      "else@example.net",
+    ]);
+  });
+
+  test("a row in one tenant refuses staff with no tenant and staff of another", async () => {
+    const { acmeRowId: rowId, ann, bob, carol } = await setup();
+    const r = api.readmeExamples;
+    const calls = [
+      (c: typeof ann) => c.query(r.myMessageStatus, { rowId }),
+      (c: typeof ann) => c.action(r.messageBody, { rowId }),
+      (c: typeof ann) =>
+        c.query(r.attachmentLink, { rowId, attachmentId: "a1" }),
+      (c: typeof ann) => c.mutation(r.replyInThread, { rowId, text: "hi" }),
+      (c: typeof ann) => c.mutation(r.sendTicketReply, { rowId, replyId: "x" }),
+      (c: typeof ann) => c.mutation(r.forwardToMe, { rowId }),
+    ];
+    for (const call of calls) {
+      await expect(call(ann)).rejects.toThrow("no such message");
+      await expect(call(carol)).rejects.toThrow("no such message");
+    }
+    expect(await bob.query(r.myMessageStatus, { rowId })).toBe("received");
+    expect(await bob.query(r.thread, { threadId: "t1" })).toHaveLength(1);
+    expect(await carol.query(r.thread, { threadId: "t1" })).toHaveLength(0);
+  });
+
+  test("attachmentLink: refuses an attachment that is not on the row", async () => {
+    const { rowId, ann } = await setup();
+    await expect(
+      ann.query(api.readmeExamples.attachmentLink, {
+        rowId,
+        attachmentId: "someone-elses",
+      }),
+    ).rejects.toThrow("not an attachment of this message");
   });
 
   test("setNewsletter: refuses an unverified address", async () => {

@@ -423,8 +423,12 @@ export const replyInThread = mutation({
       : `Re: ${original.subject}`;
     const id = await mail.send(ctx, {
       from: "Support <support@example.com>",
-      // From the stored message, never from an argument.
-      to: original.replyTo.length > 0 ? original.replyTo : original.from,
+      // From the stored message, never from an argument. Its Reply-To only
+      // when DMARC vouched for the sender: otherwise anyone could set it.
+      to:
+        original.verdicts?.dmarc === "pass"
+          ? [...new Set([...original.replyTo, original.from])]
+          : original.from,
       subject,
       text,
       // Sets In-Reply-To and References, and joins the original's thread.
@@ -447,7 +451,7 @@ export const replyInThread = mutation({
 });
 ```
 
-When the customer answers your reply, the answer arrives with the same `threadId` and a `parent` naming your message, so it lands in the same conversation.
+The reply goes to the stored message's `From`, and also to its `Reply-To` only when DMARC passed (`verdicts.dmarc === "pass"`): without a pass, anyone could have written the `Reply-To`, and your answer would go to them. When the customer answers your reply, the answer arrives with the same `threadId` and a `parent` naming your message, so it lands in the same conversation.
 
 What your app owns:
 
@@ -458,7 +462,7 @@ What your app owns:
 
 ## Sending
 
-Being signed in is not enough to send. Every public sample from here on checks its caller with `requireStaff` or `rowOfCaller` from [Build a mailbox](#build-a-mailbox), and none takes a recipient from its arguments: a reply goes to the stored message's sender, and a message to oneself to the caller's own address from your table. A function that sends to any other address, such as a newsletter to each subscriber, is `internal*`, for your own code to call once it has decided who gets what.
+Being signed in is not enough to send. Every public sample from here on checks its caller with `requireStaff` or `rowOfCaller` from [Build a mailbox](#build-a-mailbox), with two exceptions: `setNewsletter` acts only on the caller's own address, from a verified identity email, and the webhook route `filteredResendWebhook` is checked by the provider's signature. None takes a recipient from its arguments: `sendTicketReply` answers the stored message's `From`, `replyInThread` its `From` (and its `Reply-To` too only on a DMARC pass), and a message to oneself goes to the caller's own address from your table. A function that sends to any other address, such as a newsletter to each subscriber, is `internal*`, for your own code to call once it has decided who gets what.
 
 `mail.send(ctx, input)` works from a mutation or an action and returns the message id. It validates, writes the message row and the bodies, and queues delivery; it does not wait for the provider.
 
@@ -936,19 +940,18 @@ Without `verdicts`, the component reads a trusted Authentication-Results header 
 ```ts
 /** The signed-in staff member forwards a received message to themselves. */
 export const forwardToMe = mutation({
-  args: { messageId: v.string() },
-  handler: async (ctx, { messageId }): Promise<string> => {
+  args: { rowId: v.id("mailbox") },
+  handler: async (ctx, { rowId }): Promise<string> => {
     // Who gets it comes from your own table, never from an argument.
-    const { staff: me, tenant } = await requireStaff(ctx);
-    const original = await mail.get(ctx, messageId);
-    if (!original) throw new Error("no such message");
-    if (original.tenant !== tenant) throw new Error("not your tenant");
+    const { staff: me } = await requireStaff(ctx);
+    const row = await rowOfCaller(ctx, rowId);
+    if (row.direction !== "inbound") throw new Error("not a received message");
     return await mail.forward(ctx, {
-      inbound: messageId,
+      inbound: row.messageId,
       from: "Support <support@example.com>",
       to: me.email,
       note: { text: "Forwarded from the support inbox." },
-      tenant: original.tenant,
+      tenant: row.tenant,
     });
   },
 });
@@ -960,7 +963,7 @@ export const forwardToMe = mutation({
 - **Every send rule applies**: test mode, suppression, unsubscribes (`category`), `tenant`, `idempotencyKey` and `stream`.
 - **It throws** when the message is not inbound, belongs to another tenant, has had its body purged by `cleanup`, or is too large for the provider even without its attachments. If `cleanup` purges the original after the forward is queued, the forward fails permanently.
 - **`get` returns `forwardOf`** on a forward: the id of the original.
-- **You authorize the caller.** The component cannot tell who is asking. The sample takes the message id from the caller and nothing else: the recipient is the signed-in member's own address from their `staff` row, and the message must be in the tenant of that row (`get` reads it first). `forward` is given the message's tenant, which has just been checked to be the caller's. Never take the recipient from an argument. For forwarding without a person pressing a button, see the [Forward to a person](docs/guides/forward-to-a-person.md) guide.
+- **You authorize the caller.** The component cannot tell who is asking. The sample takes the id of the caller's own `mailbox` row and nothing else: `rowOfCaller` loads it only when it is in the caller's tenant, the row must be a received message, and the message to forward is the one the row names, never a message id from the client. The recipient is the signed-in member's own address from their `staff` row, and `forward` is given the row's tenant. Never take the recipient from an argument. For forwarding without a person pressing a button, see the [Forward to a person](docs/guides/forward-to-a-person.md) guide.
 
 ## Resend set-up
 
