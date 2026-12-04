@@ -855,7 +855,7 @@ export const setNewsletter = mutation({
 
 ## Inbound mail
 
-Mail arrives from a provider webhook (Resend receiving, an SES receipt rule) or from `mail.receiveRaw`. Each one gets a stored row. A queued job fetches the full message, parses the MIME, cleans the HTML, stores bodies and attachments in file storage, resolves the thread, and calls your `onInbound` function with a normalized message. You return `{ handled: boolean, note?: string }`. If the function throws or returns `handled: false`, the message is kept as `unhandled`.
+Mail arrives from a provider webhook (Resend receiving, an SES receipt rule) or from `mail.receiveRaw`. Each one gets a stored row. A queued job gets the full message: for Resend it fetches the message from Resend's API as JSON, and for SES (and `receiveRaw`) it parses the raw MIME. It then cleans the HTML, stores bodies and attachments in file storage, resolves the thread, and calls your `onInbound` function with a normalized message. You return `{ handled: boolean, note?: string }`. If the function throws or returns `handled: false`, the message is kept as `unhandled`.
 
 ```ts
 export const routeInbound = internalMutation({
