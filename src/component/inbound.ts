@@ -701,12 +701,15 @@ async function buildForApp(
   const recipients = outbound
     ? [...outbound.to, ...outbound.cc, ...outbound.bcc].map(normalizeAddress)
     : [];
+  // Capped like `To` and `Cc`: an app may look each one up.
   const delivered = row.notification
     ? [
         ...new Set(
-          row.notification.recipients.map(normalizeAddress).filter(Boolean),
+          row.notification.recipients
+            .map(normalizeAddress)
+            .filter((a) => a !== "" && a.length <= MAX_ADDRESS),
         ),
-      ]
+      ].slice(0, MAX_ADDRS)
     : undefined;
   return {
     messageId: message._id,

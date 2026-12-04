@@ -640,6 +640,18 @@ describe("inbound pipeline", () => {
     expect(last().deliveredTo).toEqual(["team@example.com", "bcc@example.com"]);
   });
 
+  test("deliveredTo is capped like To and Cc, and drops overlong addresses", async () => {
+    const s = await setup({ onInbound: true });
+    const many = Array.from({ length: 600 }, (_, i) => `u${i}@example.com`);
+    await s.notify(
+      note("in1", {
+        recipients: [`${"x".repeat(400)}@example.com`, ...many],
+      }),
+    );
+    expect(last().deliveredTo).toHaveLength(500);
+    expect(last().deliveredTo?.[0]).toBe("u0@example.com");
+  });
+
   test("unhandled is kept: a throwing handler, then retry calls it again", async () => {
     const s = await setup({ onInbound: true });
     script.onInbound = () => {
