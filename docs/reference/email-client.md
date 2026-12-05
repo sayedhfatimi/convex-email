@@ -27,8 +27,8 @@ Construct one `Email` per deployment, usually at module level in a file of your 
 
 **Behaviour:**
 
-- Each method call sends the options to the component as its runtime configuration, which the component stores. The configuration never carries credentials: the component asks your `credentials` function for them when it needs them.
-- Function references such as `credentials` and `onInbound` are turned into function handles on every call, from the `ctx` that call receives.
+- Five calls send the options to the component as its runtime configuration, which the component stores: `send`, `forward`, `receiveRaw`, `handleWebhook` (and so the handler from `webhookHandler`) and the handler from `unsubscribeHandler`. The other methods send none: they use the configuration stored by the last of those five calls, or none if no such call has run yet. A changed option, such as `testMode` or a hook, therefore takes effect once one of the five has run. The configuration never carries credentials: the component asks your `credentials` function for them when it needs them.
+- Function references such as `credentials` and `onInbound` are turned into function handles each time one of those five calls sends the configuration, from the `ctx` that call receives.
 
 **See also:** [What your app writes](../what-your-app-writes.md), [Get started](../get-started/README.md).
 
@@ -50,7 +50,7 @@ The second constructor argument, kept as a public property. The `tenant` option 
 
 ## Constructor options
 
-`EmailOptions` has these keys. `providers` and `sendVia` are required; every other key is optional. `credentials` is also required by the type.
+`EmailOptions` has these keys. `providers`, `sendVia` and `credentials` are required; every other key is optional.
 
 Four options take a Convex function of your own and have their entries in [Hooks and callbacks](hooks.md):
 
@@ -196,10 +196,10 @@ The `Authentication-Results` authserv-ids to trust for inbound verdicts.
 ### `inboundFetchRate`
 
 ```ts
-inboundFetchRate?: RuntimeConfig["inboundFetchRate"];
+inboundFetchRate?: { resend?: FetchRate | false; ses?: FetchRate | false };
 ```
 
-How fast inbound mail is fetched from each provider. The value is `{ resend?: FetchRate | false; ses?: FetchRate | false }`, where `FetchRate` is `{ perSecond: number; burst?: number }`.
+How fast inbound mail is fetched from each provider. `FetchRate` is `{ perSecond: number; burst?: number }`.
 
 - Default per provider: Resend `{ perSecond: 1 }` (a `burst` of 1), SES none. A provider you leave out keeps its default.
 - `false` for a provider turns its limit off.

@@ -145,7 +145,7 @@ describe("API reference coverage", () => {
     expect(headings().filter((name) => !known.has(name))).toEqual([]);
   });
 
-  test("every quoted error occurs verbatim in src", () => {
+  test("every quoted error occurs verbatim in the code of src, outside comments", () => {
     const code = Object.values(
       raw(
         import.meta.glob(["../../src/**/*.ts", "!../../src/**/*.test.ts"], {
@@ -155,15 +155,22 @@ describe("API reference coverage", () => {
         }),
       ),
     ).join("\n");
+    // Comments are stripped first, so a comment that merely mentions a
+    // message cannot satisfy its quote.
+    const uncommented = code
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
     const quotes: string[] = [];
-    for (const text of Object.values(referencePages)) {
+    const unquoted: string[] = [];
+    for (const [page, text] of Object.entries(referencePages)) {
       const lines = text.split("\n");
       lines.forEach((line, i) => {
         if (!line.startsWith("**Errors:**")) return;
         for (const next of lines.slice(i + 1)) {
           if (next.startsWith("- ")) {
             const quote = next.match(/^- `([^`]+)`/);
-            if (quote !== null) quotes.push(quote[1] as string);
+            if (quote === null) unquoted.push(`${page}: ${next.slice(0, 60)}`);
+            else quotes.push(quote[1] as string);
           } else if (next.trim() !== "" && !next.startsWith("  ")) {
             break;
           }
@@ -171,7 +178,8 @@ describe("API reference coverage", () => {
       });
     }
     expect(quotes.length).toBeGreaterThan(0);
-    expect(quotes.filter((quote) => !code.includes(quote))).toEqual([]);
+    expect(unquoted).toEqual([]);
+    expect(quotes.filter((quote) => !uncommented.includes(quote))).toEqual([]);
   });
 });
 
@@ -201,16 +209,27 @@ function resolveLink(from: string, target: string): string {
   return parts.join("/");
 }
 
+/** Every heading's slug in a page, outside code fences; a repeated heading gets `-1`, `-2` ... as on GitHub. */
+function headingSlugs(markdown: string): Set<string> {
+  const slugs = new Set<string>();
+  const seen = new Map<string, number>();
+  const prose = markdown.replace(/^```[\s\S]*?^```$/gm, "");
+  for (const m of prose.matchAll(/^#{1,6} +(.+?) *#*$/gm)) {
+    const base = slug(m[1] as string);
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    slugs.add(n === 0 ? base : `${base}-${n}`);
+  }
+  return slugs;
+}
+
 describe("links into the API reference", () => {
+  const slugsByPage = new Map<string, Set<string>>();
+  for (const [path, text] of Object.entries(linkingDocs)) {
+    slugsByPage.set(path, headingSlugs(text));
+  }
+
   test("every reference link names an existing page and heading", () => {
-    const slugsByPage = new Map<string, Set<string>>();
-    for (const [path, text] of Object.entries(referencePages)) {
-      const slugs = new Set<string>();
-      for (const m of text.matchAll(/^#{2,3} `([^`]+)`$/gm)) {
-        slugs.add(slug(m[1] as string));
-      }
-      slugsByPage.set(path, slugs);
-    }
     let checked = 0;
     const broken: string[] = [];
     for (const [path, text] of Object.entries(linkingDocs)) {
@@ -228,6 +247,31 @@ describe("links into the API reference", () => {
       }
     }
     expect(checked).toBeGreaterThan(0);
+    expect(broken).toEqual([]);
+  });
+
+  test("every anchored link inside the reference names an existing heading", () => {
+    let checked = 0;
+    const broken: string[] = [];
+    for (const [path, text] of Object.entries(referencePages)) {
+      // Links in code fences and inline code are not links.
+      const prose = text
+        .replace(/^```[\s\S]*?^```$/gm, "")
+        .replace(/`[^`\n]*`/g, "``");
+      for (const m of prose.matchAll(/\]\(([^)#\s]*)#([^)\s]*)\)/g)) {
+        const target = m[1] as string;
+        if (/^[a-z]+:/.test(target)) continue;
+        checked++;
+        const page = target === "" ? path : resolveLink(path, target);
+        const slugs = slugsByPage.get(page);
+        if (slugs === undefined) {
+          broken.push(`${path}: no page ${target}`);
+        } else if (!slugs.has(m[2] as string)) {
+          broken.push(`${path}: no heading for #${m[2]} in ${target || path}`);
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(300);
     expect(broken).toEqual([]);
   });
 });

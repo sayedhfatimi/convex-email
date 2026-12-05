@@ -37,7 +37,11 @@ Remove stored bodies and attachment files older than a cut-off, and with `purge:
 - A forward of an inbound message whose body `cleanup` removed is refused by [`forward`](sending.md#forward) with `forward: the original's body was removed by cleanup`, and a [`get`](sending.md#get) for a cleaned message returns `null` for its body URLs.
 - The component does not schedule `cleanup`. Call it from your own cron job, for example once a day.
 
+**Since:** the `purge` parameter since 0.1.2.
+
 **Example:**
+
+`internal.email.cleanup` here is your own `internalMutation` in `convex/email.ts`, which calls `mail.cleanup(ctx, { olderThanMs: ... })` and returns its result.
 
 ```ts
 export const cleanupAll = internalAction({

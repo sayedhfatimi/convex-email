@@ -55,6 +55,6 @@ The default export of `@sayedhfatimi/convex-email/test`, an object with three me
 - `schema`: the component's schema definition.
 - `modules`: the component's function modules, the result of `import.meta.glob("./component/**/*.ts")` in the package source.
 
-`schema` and `modules` are what `register` passes to `registerComponent`. Use the default export when you register the component yourself.
+`schema` and `modules` are what `register` passes to `registerComponent`. Use the default export when you register the component yourself. `register` also registers the component's three Workpools, `<name>/transactional`, `<name>/bulk` and `<name>/callbacks`, with `@convex-dev/workpool/test`. When you register the component yourself, register those three as well, as `register` does.
 
 **See also:** [`register`](#register).

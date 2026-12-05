@@ -1,6 +1,6 @@
 # Types and validators
 
-The types and validators the package exports, from `convex-email`. The methods that take and return them are in [Sending](sending.md), [Inbound mail](inbound.md) and the other reference pages.
+The types and validators the package exports, from `@sayedhfatimi/convex-email`. The methods that take and return them are in [Sending](sending.md), [Inbound](inbound.md) and the other reference pages.
 
 ## `SendInput`
 
@@ -127,7 +127,7 @@ export type EmailOptions = {
 };
 ```
 
-The second argument of the [`Email`](email-client.md#email) constructor, and the type of its public `options` field. Every key is documented, with its default, in [Constructor options](email-client.md#constructor-options).
+The second argument of the [`Email`](email-client.md#email) constructor, and the type of its public `options` field. Every key is documented, with its default, in [Constructor options](email-client.md#constructor-options). `RuntimeConfig` is not exported: `inboundFetchRate` is `{ resend?: FetchRate | false; ses?: FetchRate | false }`.
 
 **See also:** [`Email`](email-client.md#email), [Constructor options](email-client.md#constructor-options).
 
@@ -156,7 +156,7 @@ A message with its attachments and delivery events, as returned by [`get`](sendi
 - `error` (`string`), optional: the stored error of a message with the status `failed`.
 - `suppressedRecipients` (`string[]`): recipients dropped when the message was stored.
 - `verdicts` ([`Verdicts`](#verdicts)), optional: for inbound mail.
-- `htmlUrl` and `textUrl` (`string | null`): short-lived Convex storage URLs for the bodies, `null` when the body was not stored or has been removed by `cleanup`.
+- `htmlUrl` and `textUrl` (`string | null`): Convex storage URLs for the bodies (treat them as secrets, see [`get`](sending.md#get)), `null` when the body was not stored or has been removed by `cleanup`.
 - `bodiesPurged` (`boolean`): `true` once `cleanup` has removed the bodies.
 - `truncated` (`boolean`).
 - `textFromHtml` (`boolean`): inbound only; the text was derived from the HTML because the sender sent no text part.
@@ -184,7 +184,7 @@ One inbound row that the app did not handle, as returned by [`listUnhandled`](in
 - `providerId` (`string`), optional: the provider's id for the message.
 - `tenant` (`string`), optional.
 - `source` (`string`), optional: the label passed to [`receiveRaw`](inbound.md#receiveraw); absent for provider mail.
-- `state` (`"received" | "fetched" | "handled" | "unhandled" | "failed"`): see [Inbound mail](inbound.md) for what each state means.
+- `state` (`"received" | "fetched" | "handled" | "unhandled" | "failed"`): see [Inbound](inbound.md) for what each state means.
 - `receivedAt` (`number`): epoch milliseconds.
 - `messageId` ([`MessageId`](#messageid)), optional: set once the message is stored.
 - `from` (`string`) and `subject` (`string`), optional: those of the stored message.
@@ -279,6 +279,8 @@ export type InboundForApp = {
   headers: { name: string; value: string }[];
 };
 ```
+
+`Addr` is `{ address: string; name?: string }`; the package does not export it.
 
 What your `onInbound` handler receives for each stored inbound message. Declare the handler's `args` as [`vInboundForApp`](#vinboundforapp).
 

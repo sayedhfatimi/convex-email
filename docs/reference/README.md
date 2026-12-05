@@ -43,6 +43,8 @@ Each method of `Email` takes a Convex `ctx` as its first argument, except the tw
 | `purgeInbound`        | mutation or action           |
 | `cleanup`             | mutation or action           |
 
+The `ctx` types in the signatures (`QueryCtx`, `MutationCtx` and `ActionCtx`) are not exported by the package. Import them from your app's own `./_generated/server`, as `convex/_generated/server` provides them.
+
 ## Conventions
 
 - Ids are strings. `MessageId`, `AttachmentId` and `InboundId` are all `string`, and you store them as such.

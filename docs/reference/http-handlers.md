@@ -21,7 +21,7 @@ Return an HTTP action that receives one provider's webhooks: delivery events and
 **Returns:** a `PublicHttpAction`. For each request it answers with a status and a body:
 
 - `200` `ok`: the request was verified and its events and inbound notifications were stored.
-- The status the adapter gives, with the body `ok`: a request that was verified and needs nothing stored. This is an SES subscription confirmation, which the adapter handles itself.
+- The status the adapter gives, with the body `ok`: a request that was verified and needs nothing stored. This is an SES subscription confirmation or an SNS unsubscribe confirmation, which the adapter handles itself (the unsubscribe confirmation is only acknowledged, never fetched).
 - `400` `rejected`: the provider adapter's check of the request failed, with a bad-request result.
 - `401` `rejected`: the provider adapter's check of the request failed, with an unauthorized result.
 - `400` `invalid tenant`: `tenantPathPrefix` is set and the path does not hold exactly one tenant segment. The segment is empty, has a `/` in it, is not valid percent-encoding, or after decoding does not match `[A-Za-z0-9._~-]` with a length of 1 to 128. The request is not verified or stored.
