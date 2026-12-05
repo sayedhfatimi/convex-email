@@ -1,20 +1,28 @@
 import type {
+  FunctionReference,
   FunctionReturnType,
   PaginationOptions,
   PublicHttpAction,
 } from "convex/server";
 import type {
   AttachmentId,
+  CredentialPurpose,
   Email,
   EmailOptions,
+  EventForApp,
   ForwardInput,
+  InboundForApp,
   InboundId,
   InboundView,
   MessageId,
   MessageStatus,
   MessageView,
   ProviderName,
+  ResendCredentials,
   SendInput,
+  SesCredentials,
+  UnsubscribeCredentials,
+  UnsubscribeForApp,
   Verdicts,
 } from "../../src/client/index.js";
 import type { ComponentApi } from "../../src/component/_generated/component.js";
@@ -61,6 +69,26 @@ interface SuppressionsMethods {
 interface UnsubscribesMethods {
   list(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; address: string }): Promise<FunctionReturnType<ComponentApi["unsubscribe"]["list"]>>;
   set(ctx: MutationCtx | ActionCtx, a: { tenant?: string; address: string; category: string; unsubscribed: boolean }): Promise<void>;
+}
+
+/** The type of the `credentials` option; formatted, because it is copied as it stands. */
+type CredentialsOption = FunctionReference<
+  "action",
+  "internal",
+  {
+    provider: ProviderName | null;
+    tenant: string | null;
+    purpose: CredentialPurpose;
+  },
+  ResendCredentials | SesCredentials | UnsubscribeCredentials
+>;
+
+// biome-ignore format: documented signatures are copied verbatim into docs/reference
+interface HookOptions {
+  credentials: CredentialsOption;
+  onInbound?: FunctionReference<"mutation", "internal", InboundForApp, { handled: boolean; note?: string }>;
+  onEvent?: FunctionReference<"mutation", "internal", EventForApp, null>;
+  onUnsubscribe?: FunctionReference<"mutation", "internal", UnsubscribeForApp, null>;
 }
 
 // biome-ignore format: documented signatures are copied verbatim into docs/reference
@@ -122,5 +150,14 @@ export type _constructor = Expect<
   Equals<
     ConstructorParameters<EmailConstructor>,
     ConstructorParameters<typeof Email>
+  >
+>;
+export type _hookOptions = Expect<
+  Equals<
+    HookOptions,
+    Pick<
+      EmailOptions,
+      "credentials" | "onInbound" | "onEvent" | "onUnsubscribe"
+    >
   >
 >;
