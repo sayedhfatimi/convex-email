@@ -161,7 +161,7 @@ A message with its attachments and delivery events, as returned by [`get`](sendi
 - `truncated` (`boolean`).
 - `textFromHtml` (`boolean`): inbound only; the text was derived from the HTML because the sender sent no text part.
 - `forwardOf` ([`MessageId`](#messageid)), optional: outbound only; the inbound message this forwards.
-- `deliveryAmbiguous` (`boolean`): outbound only; an attempt got no provider answer, so the message may have been delivered.
+- `deliveryAmbiguous` (`boolean`): outbound only; an attempt got no provider answer, or its delivery job ended without a recorded outcome, so the message may have been delivered.
 - `tenantAdopted` (`boolean`): inbound only; the tenant was taken from the outbound message it answers.
 - `attachments`: an array of `{ id, filename, contentType, size, contentId?, disposition }`. `id` is an [`AttachmentId`](#attachmentid), `size` is in bytes and `disposition` is `"attachment"` or `"inline"`.
 - `events`: an array of `{ type, bounceType?, at, detail? }`, oldest first. `type` is an [`EventType`](#eventtype), `bounceType` is `"hard"`, `"soft"` or `"undetermined"`, and `at` is epoch milliseconds.

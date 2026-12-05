@@ -280,7 +280,7 @@ Read one message with its attachments and delivery events. It works from a query
 - `htmlUrl` and `textUrl` are Convex storage URLs for the bodies, `null` for a body that was not stored or that [`cleanup`](housekeeping.md#cleanup) removed (`bodiesPurged` is then `true`). Treat the URLs as secrets: anyone who has one can fetch the file while it is stored.
 - At most 100 attachments and 100 events are returned. Events are ordered by time, oldest first.
 - There is no tenant check: the component serves any message by its id. Reach the id through your own rows for the caller.
-- `deliveryAmbiguous` is `true` when an attempt got no answer from the provider, so the message may have been delivered; [`retrySend`](#retrysend) needs `force` for it.
+- `deliveryAmbiguous` is `true` when an attempt got no answer from the provider, or its delivery job ended without a recorded outcome (see [Statuses](../sending.md#statuses)), so the message may have been delivered; [`retrySend`](#retrysend) needs `force` for it.
 - Read the body of an inbound message that arrived `bodyByReference` with [`inboundBody`](inbound.md#inboundbody), which needs an action.
 
 **See also:** [`status`](#status), [`attachmentUrl`](#attachmenturl), [`MessageView`](types.md#messageview).
