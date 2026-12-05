@@ -19,6 +19,24 @@ const readmeSource = Object.values(
     }),
   ),
 )[0] as string;
+/** Every file a reference page's ts blocks may be copied from (testing.test.ts arrives with the testing example). */
+const referenceSources = Object.values(
+  raw(
+    import.meta.glob(
+      [
+        "./referenceSignatures.ts",
+        "./readmeExamples.ts",
+        "./guides/*.ts",
+        "./testing.test.ts",
+        "../../src/client/index.ts",
+        "../../src/shared/types.ts",
+        "../../src/test.ts",
+        "../../src/component/convex.config.ts",
+      ],
+      { query: "?raw", import: "default", eager: true },
+    ),
+  ),
+);
 const guideSources = raw(
   import.meta.glob("./guides/*.ts", {
     query: "?raw",
@@ -45,8 +63,9 @@ const CONDENSED_TOTAL = 4;
 const repoPath = (path: string) => path.replace(/^(\.\.\/)+/, "");
 
 /** The source text a docs page's ts blocks are copied from, if it has one. */
-function sourceFor(path: string): string | undefined {
+function sourceFor(path: string): string | string[] | undefined {
   const rel = repoPath(path);
+  if (/^docs\/reference\/[^/]+\.md$/.test(rel)) return referenceSources;
   const guide = rel.match(/^docs\/guides\/([^/]+)\.md$/);
   if (guide) {
     const name = guideMap[guide[1] as string];
@@ -80,12 +99,13 @@ describe("documentation samples", () => {
       for (const block of tsBlocks(text)) {
         if (block.prev === CONDENSED) continue;
         checked++;
-        if (!source.includes(block.body)) {
+        const sources = Array.isArray(source) ? source : [source];
+        if (!sources.some((s) => s.includes(block.body))) {
           mismatched.push(`${repoPath(path)}:${block.line}`);
         }
       }
     }
-    expect(checked).toBeGreaterThanOrEqual(56);
+    expect(checked).toBeGreaterThanOrEqual(142);
     expect(mismatched).toEqual([]);
   });
 

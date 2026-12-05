@@ -1,6 +1,6 @@
 # Housekeeping
 
-This page covers `cleanup`, which deletes stored bodies and, with `purge`, old messages.
+This page covers [`cleanup`](reference/housekeeping.md#cleanup), which deletes stored bodies and, with `purge`, old messages.
 
 `cleanup({ olderThanMs })` deletes stored bodies, attachment rows and files (a file another message still uses, such as a forward's, stays until the last one goes), and the kept raw MIME of handled inbound mail, for messages older than the cut-off. It keeps message rows and events, so history and threading survive. It never touches `queued` or `sending` messages, or inbound mail that is unhandled or failed. It is global (not per tenant) and bounded per call: when it returns `more: true`, call it again. A duplicate inbound row never purges the message it points at; only the row that stored that message does.
 

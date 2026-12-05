@@ -8,13 +8,13 @@ Every code block here is copied from [`example/convex/guides/forwardToPerson.ts`
 
 ## Before you start
 
-You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [Inbound mail](../inbound.md), [Forward a message](../inbound.md#forward-a-message), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)). Forwards go out from a domain you send from.
+You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and [`credentials`](../reference/hooks.md#credentials) callback, and a provider receiving mail for your domain (see [Inbound mail](../inbound.md), [Forward a message](../inbound.md#forward-a-message), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)). Forwards go out from a domain you send from.
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` from `convex/values`, and `defineTable`, `Auth` and `GenericDatabaseReader` from `convex/server`. In your app, put the code in `convex/forwardToPerson.ts`, add the tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel`.
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the [`InboundForApp`](../reference/types.md#inboundforapp) type come from `@sayedhfatimi/convex-email`, `v` from `convex/values`, and `defineTable`, `Auth` and `GenericDatabaseReader` from `convex/server`. In your app, put the code in `convex/forwardToPerson.ts`, add the tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel`.
 
 ## How it fits together
 
-- Mail to a reserved address reaches your `onInbound` mutation. It looks the address up in your own table, finds the person it belongs to, and calls `mail.forward` with that person's address.
+- Mail to a reserved address reaches your [`onInbound`](../reference/hooks.md#oninbound) mutation. It looks the address up in your own table, finds the person it belongs to, and calls [`mail.forward`](../reference/sending.md#forward) with that person's address.
 - A person can also press a button on a message. Your mutation takes only the message id, finds the person from `ctx.auth`, and forwards to that person's own address.
 - The component composes the forward at delivery: your optional note, a `---------- Forwarded message ---------` block, then the original body, with the original's attachments shared from storage, never copied. It sets `Auto-Submitted: auto-forwarded` and a default Reply-To of the original's Reply-To, else its From, so the person's reply goes to the customer.
 
@@ -105,8 +105,8 @@ export const forwardToMe = mutation({
 What matters here:
 
 - **The only argument is the message id.** The recipient is `user.email`, from your table, found through `ctx.auth`. If the address came from an argument, any signed-in person could send any message to anyone.
-- **The message must be theirs.** It is read with `mail.get`, and it must be in the person's tenant and sent to an address that `forwardRoutes` routes to them (the `to` and `cc` addresses, lower-cased). Without the route check, anyone signed in could forward anything in the tenant, such as mail for someone else's `billing@`, to their own mailbox. Any other rule of your own goes in the same place. `forward` is then given the message's own tenant. Mail that reached the person only by Bcc can't be forwarded with this button: `mail.get` has no `deliveredTo`, and the check reads `to` and `cc`.
-- **It throws for a purged message.** Once `cleanup` has removed a message's body (any run past its cut-off) there is nothing to forward, and `forward` says so (see [Retention](#retention)). With `purge: true` the message itself is gone, and `forward` throws that there is no such message.
+- **The message must be theirs.** It is read with [`mail.get`](../reference/sending.md#get), and it must be in the person's tenant and sent to an address that `forwardRoutes` routes to them (the `to` and `cc` addresses, lower-cased). Without the route check, anyone signed in could forward anything in the tenant, such as mail for someone else's `billing@`, to their own mailbox. Any other rule of your own goes in the same place. `forward` is then given the message's own tenant. Mail that reached the person only by Bcc can't be forwarded with this button: `mail.get` has no `deliveredTo`, and the check reads `to` and `cc`.
+- **It throws for a purged message.** Once [`cleanup`](../reference/housekeeping.md#cleanup) has removed a message's body (any run past its cut-off) there is nothing to forward, and `forward` says so (see [Retention](#retention)). With `purge: true` the message itself is gone, and `forward` throws that there is no such message.
 
 `forward` only queues the message; delivery happens in the background. While the component is in test mode, only allowlisted addresses really receive it.
 
@@ -181,12 +181,12 @@ export const forwardReserved = internalMutation({
 
 The steps, and why:
 
-- **A forward that comes back.** Every forward carries `Auto-Submitted: auto-forwarded`. If one arrives at a reserved address (a person whose own address is reserved, say) it is not forwarded again, so two routes cannot bounce mail between them. It is returned as not handled, so it stays in `listUnhandled` for a person to see.
+- **A forward that comes back.** Every forward carries `Auto-Submitted: auto-forwarded`. If one arrives at a reserved address (a person whose own address is reserved, say) it is not forwarded again, so two routes cannot bounce mail between them. It is returned as not handled, so it stays in [`listUnhandled`](../reference/inbound.md#listunhandled) for a person to see.
 - **The recipients are the addresses the provider delivered to.** That is `deliveredTo`, so a reserved address that was only a Bcc is routed too. A raw hand-in has none, so it falls back to the `to` and `cc` headers. An empty list means the mail reached none of your domains, and nothing is routed.
 - **The route and the person come from your tables,** matched on the message's tenant. The check that the person is in the route's tenant keeps a mistaken row from sending one tenant's mail to another's staff.
 - **One forward per person,** however many of their addresses the mail was sent to.
 - **`tenant: m.tenant`.** The forward is in the tenant the mail arrived in.
-- **`idempotencyKey`** names the message and the person. If `onInbound` runs again (a retry, or `retryInbound` after a failure), the forwards already queued are returned, not queued twice.
+- **`idempotencyKey`** names the message and the person. If `onInbound` runs again (a retry, or [`retryInbound`](../reference/inbound.md#retryinbound) after a failure), the forwards already queued are returned, not queued twice.
 - **A failure keeps the mail.** If `forward` throws, say because the original alone is over the provider's size limit, the handler returns `handled: false` with the error as its note. The message stays in `listUnhandled` for a person to look at. Mail that matches no reserved address is returned the same way; return `handled: true` for it instead if another handler takes it.
 
 The note says why the person is getting the mail. Keep it to your own text: the sender's name and subject are in the forwarded block, which the component escapes; the body is the cleaned HTML the component stored.

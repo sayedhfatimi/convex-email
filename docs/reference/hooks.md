@@ -1,0 +1,247 @@
+# Hooks and callbacks
+
+The four Convex functions of your own that the component calls. Each is an option of `Email`, given as a reference to an `internal` function of your app: [`credentials`](#credentials) is an action, and [`onInbound`](#oninbound), [`onEvent`](#onevent) and [`onUnsubscribe`](#onunsubscribe) are mutations. Construct `Email` as described in [Email client](email-client.md#email). Types are in [Types](types.md).
+
+The component turns each reference into a function handle each time `send`, `forward`, `receiveRaw`, `handleWebhook` or the handler from `unsubscribeHandler` sends it the configuration (other methods use the configuration stored by the last of these), so the function must exist in your deployment when the component calls it. Declare a hook's `args` with the validator that matches its type ([`vInboundForApp`](types.md#inboundforapp), [`vEventForApp`](types.md#eventforapp) or [`vUnsubscribeForApp`](types.md#unsubscribeforapp)) rather than by hand: a validator written by hand has to list every field the component sends, and Convex refuses a call that has a field it does not list.
+
+The three mutation hooks run on the component's `callbacks` Workpool, which also carries inbound processing. Each is enqueued once, in the transaction that caused it, and runs later in a transaction of its own. The component sets no retry for them. What a failed run leaves behind is part of each entry. `credentials` is not run on the pool: the component calls it from inside its own actions, each time it needs a secret, and never stores or logs what it returns.
+
+## `credentials`
+
+```ts
+type CredentialsOption = FunctionReference<
+  "action",
+  "internal",
+  {
+    provider: ProviderName | null;
+    tenant: string | null;
+    purpose: CredentialPurpose;
+  },
+  ResendCredentials | SesCredentials | UnsubscribeCredentials
+>;
+```
+
+The action that returns the secrets for one use: a provider's API credentials, a webhook secret, or the secret that signs unsubscribe links. It is the only place the component gets secrets from. The option is required. `CredentialsOption` in the signature is a name for the option's type used in this reference; the package exports no type of that name.
+
+**Parameters:** the action receives one argument object:
+
+- `provider` ([`ProviderName`](types.md#providername) or `null`): the provider the secrets are for. It is `null` for the purpose `"unsubscribe"`, because the unsubscribe secret belongs to no provider and must keep working after a cutover from one provider to another.
+- `tenant` (`string` or `null`): the tenant the use is for. It is `null` when there is none.
+- `purpose` ([`CredentialPurpose`](types.md#credentialpurpose)): why the secrets are wanted. See Behaviour.
+
+**Returns:** the credentials for the request, as one of:
+
+- [`ResendCredentials`](types.md#resendcredentials) when `provider` is `"resend"`. Its `provider` field must be `"resend"`.
+- [`SesCredentials`](types.md#sescredentials) when `provider` is `"ses"`. Its `provider` field must be `"ses"`.
+- [`UnsubscribeCredentials`](types.md#unsubscribecredentials) when `purpose` is `"unsubscribe"`. Its `unsubscribeSecret` must be a string that is not empty.
+
+**Errors:** a failure of your function is never shown as it is: whatever it throws is dropped, because its message may name a secret, and the component keeps only its own text. These messages are what the component stores or answers. They are not thrown to your code.
+
+- `credentials callback failed`: your function threw. Where it ends up is under Behaviour.
+- `credentials provider mismatch: expected`: the credentials returned for a provider have another `provider`. The stored message ends with the provider, as in `credentials provider mismatch: expected resend`. The webhook route answers `500` `verification error` for this.
+- `unsubscribe credentials missing unsubscribeSecret`: the purpose is `"unsubscribe"` and the result has no `unsubscribeSecret` string, or an empty one, when a message that needs unsubscribe headers is delivered. The message ends `failed` at once, with no retry.
+
+**Behaviour:**
+
+- `"send"`: called by delivery, with the provider the message goes out on and the tenant of the message. A throw is retried with the rest of delivery (8 attempts in all, as described on the [Sending](sending.md) page), and then the message is `failed` with `credentials callback failed` as its `error`. A provider mismatch fails the message at once.
+- `"fetchInbound"`: called when the component fetches a received message from Resend or SES, with that provider and the tenant of the notification. It is not called for [`receiveRaw`](inbound.md#receiveraw). A throw or a provider mismatch is a failed fetch: it is tried again after waits of 30 seconds, 2 minutes and 10 minutes (one after each failed attempt), and then the inbound row is `failed`, with `credentials callback failed` or the mismatch text as its `failure`. [`retryInbound`](inbound.md#retryinbound) runs it again.
+- `"verifyWebhook"`: called for each webhook request, with the provider of the route and the tenant of the route, else the [`tenant`](email-client.md#tenant) option. A throw or a provider mismatch makes the route answer `500` `verification error`. See [`webhookHandler`](http-handlers.md#webhookhandler).
+- `"unsubscribe"`: called with `provider: null`, both when a message with a `category` is delivered, to sign its link (tenant of the message), and when [`unsubscribeHandler`](http-handlers.md#unsubscribehandler) checks a token (the tenant named in the token, which only chooses the secret). A throw while signing is retried like `"send"`. A throw while checking makes the link invalid, so the handler answers `400` `invalid link` or redirects with `ok=0`.
+- The component passes the tenant as given and uses what you return. Choose the credentials for each tenant in your own function, and throw for a tenant you do not know, as the example does.
+
+**Example:**
+
+```ts
+export const tenantCredentials = internalAction({
+  args: {
+    provider: v.union(vProviderName, v.null()),
+    tenant: v.union(v.string(), v.null()),
+    purpose: vCredentialPurpose,
+  },
+  handler: async (
+    ctx,
+    args: {
+      provider: ProviderName | null;
+      tenant: string | null;
+      purpose: CredentialPurpose;
+    },
+  ): Promise<ResendCredentials | SesCredentials | UnsubscribeCredentials> => {
+    if (args.tenant === null) throw new Error("a tenant is required");
+    const secrets: TenantSecrets | null = await ctx.runQuery(
+      internal.readmeExamples.tenantSecrets,
+      { tenant: args.tenant },
+    );
+    if (!secrets) throw new Error("unknown tenant");
+    if (args.purpose === "unsubscribe") {
+      return { unsubscribeSecret: secrets.unsubscribeSecret };
+    }
+    if (args.provider === "resend") {
+      return {
+        provider: "resend",
+        apiKey: secrets.resendApiKey,
+        webhookSecret: secrets.resendWebhookSecret,
+      };
+    }
+    throw new Error("unsupported provider");
+  },
+});
+```
+
+**See also:** [`CredentialPurpose`](types.md#credentialpurpose), [`ResendCredentials`](types.md#resendcredentials), [`SesCredentials`](types.md#sescredentials), [`UnsubscribeCredentials`](types.md#unsubscribecredentials), [`webhookHandler`](http-handlers.md#webhookhandler), [`unsubscribe`](email-client.md#unsubscribe).
+
+## `onInbound`
+
+```ts
+onInbound?: FunctionReference<"mutation", "internal", InboundForApp, { handled: boolean; note?: string }>;
+```
+
+The mutation that receives each inbound message once it is stored. It decides whether the message is handled. The option is optional.
+
+**Parameters:** the mutation receives one argument, an [`InboundForApp`](types.md#inboundforapp): the message, its parsed bodies (or `bodyByReference`), attachments, verdicts, `threadId` and more. Declare `args: vInboundForApp`.
+
+**Returns:** `{ handled: boolean; note?: string }`.
+
+- `handled` (`boolean`): `true` marks the inbound row `handled`. `false`, or anything that is not `true`, leaves it `unhandled`, so it appears in [`listUnhandled`](inbound.md#listunhandled).
+- `note` (`string`), optional. Kept on the row as its `appNote`, after any note the component already made, joined with `; ` and cut to 500 characters. It is kept whether `handled` is `true` or `false`.
+
+**Errors:** the row ends `unhandled` in each of these, and the text is its `appNote`. These are not thrown to your code.
+
+- `no onInbound handler configured`: the option is not set, so no call is made. If the component had a note of its own, it comes first, as in `<note>; no onInbound handler configured`.
+- `handler was canceled`: the call was canceled before it finished.
+
+When your mutation throws, the row also ends `unhandled`, and its `appNote` is the error message, cut to its first line, with each `http://` or `https://` URL that has a query string (a `?`) replaced by `[url]`, and at most 500 characters long. A URL without a query string stays as written.
+
+**Behaviour:**
+
+- It is called once for each message that is stored: after the message is fetched, parsed and saved, and its state is `fetched`.
+- It is not called for a message that repeats one already stored, with the same Message-ID, sender and content: that row is marked `handled` with the note `duplicate of a stored message with the same Message-ID`. A reused Message-ID with a different sender or content is stored and delivered as a message of its own, with the note `Message-ID reused by a different message`.
+- It runs on the `callbacks` Workpool, in a transaction of its own, and is not retried. A throw does not undo the stored message. Run [`retryInbound`](inbound.md#retryinbound) on the `unhandled` row to call the hook again with the stored message and nothing else.
+- Resend inbound mail is fetched about once a second by default, so a burst reaches the hook at that pace. See [`inboundFetchRate`](email-client.md#inboundfetchrate).
+- With `resend` among the providers and `onInbound` set, the `resend.ownDomains` option is required. See [`resend`](email-client.md#resend).
+- The message can name Bcc'd addresses in `deliveredTo`. Show a tenant only its own mail.
+
+**Since:** 0.1.5 for `deliveredTo` and `parent.threadId` in the message. A hook with a hand-written validator has to list both from that version.
+
+**Example:**
+
+```ts
+/** Set as `onInbound`: file each message under its thread. */
+export const fileInbound = internalMutation({
+  args: vInboundForApp,
+  handler: async (ctx, m): Promise<{ handled: boolean; note?: string }> => {
+    if (m.verdicts.dmarc === "fail") {
+      // Not handled: it stays in `listUnhandled` for a person to look at.
+      return { handled: false, note: "DMARC failed" };
+    }
+    await ctx.db.insert("mailbox", {
+      tenant: m.tenant,
+      threadId: m.threadId,
+      messageId: m.messageId,
+      direction: "inbound",
+      from: m.from.address,
+      subject: m.subject,
+      // HTML-only mail gets `text` derived from its HTML (`textFromHtml`).
+      text: m.text,
+      attachments: m.attachments.map(({ id, filename }) => ({ id, filename })),
+      at: Date.now(),
+    });
+    return { handled: true };
+  },
+});
+```
+
+**See also:** [`InboundForApp`](types.md#inboundforapp), [`listUnhandled`](inbound.md#listunhandled), [`retryInbound`](inbound.md#retryinbound), [`receiveRaw`](inbound.md#receiveraw), [`purgeInbound`](inbound.md#purgeinbound).
+
+## `onEvent`
+
+```ts
+onEvent?: FunctionReference<"mutation", "internal", EventForApp, null>;
+```
+
+The mutation that receives each delivery event of a message the component sent. Use it to copy events into your own tables. The option is optional.
+
+**Parameters:** the mutation receives one argument, an [`EventForApp`](types.md#eventforapp): `messageId`, the event `type`, `bounceType` for a bounce, `at` and the message's `tags`. It carries no tenant. Declare `args: vEventForApp`.
+
+**Returns:** `null`. The value is not read.
+
+**Behaviour:**
+
+- It is called after a provider webhook has been verified and the event stored, once for each event that matches a message and is new to the component. An event that repeats an event already stored (same provider event id in the same tenant) is skipped and does not call it again.
+- An event for a message the component does not know yet is stored as an orphan and calls nothing. If it was early, because the send had not recorded its provider id, it is applied when the id is recorded, and the hook is called then. See [`webhookHandler`](http-handlers.md#webhookhandler).
+- The message's status moves only to a later one, so an event that arrives out of order never undoes a later state. The hook is called for the event either way.
+- A hard bounce or a complaint adds a [suppression](suppressions-and-unsubscribes.md#suppressions) in the same transaction, before the hook runs.
+- It runs on the `callbacks` Workpool, in a transaction of its own, and is not retried. When it throws, the event, the status and any suppression stay as stored, and nothing about the failure is recorded on the message.
+- An event for a message your own tables do not track is still delivered: skip it, as the example does.
+
+**Example:**
+
+```ts
+/** Set as `onEvent`: copies each event of an audited message. */
+export const recordEvent = internalMutation({
+  args: vEventForApp, // { messageId, type, bounceType?, at, tags }
+  handler: async (ctx, e): Promise<null> => {
+    const sent = await ctx.db
+      .query("auditedMessages")
+      .withIndex("by_message", (q) => q.eq("messageId", e.messageId))
+      .unique();
+    // Not a message you audit (another part of your app sent it): skip it.
+    if (!sent) return null;
+    await ctx.db.insert("auditEvents", {
+      tenant: sent.tenant, // from your row: the event has none
+      messageId: e.messageId,
+      type: e.type,
+      bounceType: e.bounceType,
+      at: e.at,
+    });
+    return null;
+  },
+});
+```
+
+**See also:** [`EventForApp`](types.md#eventforapp), [`EventType`](types.md#eventtype), [`webhookHandler`](http-handlers.md#webhookhandler), [`get`](sending.md#get).
+
+## `onUnsubscribe`
+
+```ts
+onUnsubscribe?: FunctionReference<"mutation", "internal", UnsubscribeForApp, null>;
+```
+
+The mutation that runs when a recipient's one-click unsubscribe stores a new opt-out, so a preference you keep yourself can follow. The option is optional.
+
+**Parameters:** the mutation receives one argument, an [`UnsubscribeForApp`](types.md#unsubscribeforapp): `tenant` when there is one, `address` (normalized, as stored), `category` and `at` (when the opt-out was stored, in epoch milliseconds). Declare `args: vUnsubscribeForApp`.
+
+**Returns:** `null`. The value is not read.
+
+**Behaviour:**
+
+- It is called when a `POST` to [`unsubscribeHandler`](http-handlers.md#unsubscribehandler) with a valid token stores a row that was not there. The `tenant` is the verified tenant of the token.
+- It is not called for a repeat `POST` of the same address and category, for a `GET`, for an invalid link, or for [`unsubscribes.set`](suppressions-and-unsubscribes.md#unsubscribesset). It is not called for opt-outs stored before the option was set, and they are not replayed.
+- It runs on the `callbacks` Workpool, in a transaction of its own, and is not retried. When it throws, the opt-out stays stored and the handler still answers `200` `ok`.
+- The component reads the hook from the stored configuration, which it saves from the options your `Email` sends once a token has verified.
+
+**Since:** 0.1.4.
+
+**Example:**
+
+```ts
+/** Set as `onUnsubscribe`: a one-click opt-out switches the preference off. */
+export const onUnsubscribe = internalMutation({
+  args: vUnsubscribeForApp, // { tenant?, address, category, at }
+  handler: async (ctx, { address, category }): Promise<null> => {
+    if (category !== "newsletter") return null;
+    const row = await ctx.db
+      .query("notificationPreferences")
+      .withIndex("by_address", (q) => q.eq("address", address))
+      .unique();
+    if (row) await ctx.db.patch(row._id, { newsletter: false });
+    else
+      await ctx.db.insert("notificationPreferences", {
+        address,
+        newsletter: false,
+      });
+    return null;
+  },
+});
+```
+
+**See also:** [`UnsubscribeForApp`](types.md#unsubscribeforapp), [`unsubscribeHandler`](http-handlers.md#unsubscribehandler), [`unsubscribes.set`](suppressions-and-unsubscribes.md#unsubscribesset), [`unsubscribe`](email-client.md#unsubscribe).

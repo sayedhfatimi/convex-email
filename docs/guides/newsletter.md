@@ -8,16 +8,16 @@ Every code block here is copied from [`example/convex/guides/newsletter.ts`](../
 
 ## Before you start
 
-You need the set-up from these docs: the component installed, and `convex/email.ts` with your `mail` client, its `credentials` callback returning an `unsubscribeSecret`, the `unsubscribe: { url }` option, and the unsubscribe routes mounted (see [What your app writes](../what-your-app-writes.md) and [Unsubscribe](../delivery-events.md#unsubscribe)). Issues go out from a domain you send from (see [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
+You need the set-up from these docs: the component installed, and `convex/email.ts` with your `mail` client, its [`credentials`](../reference/hooks.md#credentials) callback returning an `unsubscribeSecret`, the `unsubscribe: { url }` option, and the unsubscribe routes mounted (see [What your app writes](../what-your-app-writes.md) and [Unsubscribe](../delivery-events.md#unsubscribe)). Issues go out from a domain you send from (see [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
 
-[Unsubscribe](../delivery-events.md#unsubscribe) shows the pattern this guide builds on: a preference table, `setNewsletter` and `onUnsubscribe`. This guide makes that preference a subscriber list and adds the send.
+[Unsubscribe](../delivery-events.md#unsubscribe) shows the pattern this guide builds on: a preference table, `setNewsletter` and [`onUnsubscribe`](../reference/hooks.md#onunsubscribe). This guide makes that preference a subscriber list and adds the send.
 
 In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vUnsubscribeForApp` comes from `@sayedhfatimi/convex-email`, `v` from `convex/values`, and `defineTable` from `convex/server`. In your app, put the code in `convex/newsletter.ts`, add `subscribers` to `defineSchema` under that name, and use the builders from `./_generated/server`.
 
 ## How it fits together
 
 - A signed-in person subscribes or unsubscribes their own address from your settings page. Your mutation takes the address from their verified identity and tells the component too.
-- Your own code sends an issue: an internal mutation reads the subscribed rows and calls `mail.send` once per address, on the bulk lane, with the category `newsletter`.
+- Your own code sends an issue: an internal mutation reads the subscribed rows and calls [`mail.send`](../reference/sending.md#send) once per address, on the bulk lane, with the category `newsletter`.
 - The component adds `List-Unsubscribe` and `List-Unsubscribe-Post` to each message, so mail clients that support them show an unsubscribe button. A click stores an opt-out in the component and then calls your `onUnsubscribe` mutation, which turns the row off.
 - Before anything leaves, the component drops an address that is suppressed (it bounced hard or complained) or opted out of the category, and in test mode it holds back any address not on the allowlist.
 
@@ -72,7 +72,7 @@ export const setSubscribed = mutation({
 What matters here:
 
 - **The only argument is on or off.** The address is the caller's, from `ctx.auth`, and only when the auth provider says it is verified. If it came from an argument, or from an unverified identity, anyone could sign up someone else's address, or unsubscribe them.
-- **It changes both records.** A one-click unsubscribe stores an opt-out in the component, and the component drops every later `newsletter` message to that address. If a person who once clicked it subscribes again and only your row changes, they are back on your list but their issues are silently dropped. `mail.unsubscribes.set` clears the component's opt-out too. It never calls `onUnsubscribe`, so there is no loop.
+- **It changes both records.** A one-click unsubscribe stores an opt-out in the component, and the component drops every later `newsletter` message to that address. If a person who once clicked it subscribes again and only your row changes, they are back on your list but their issues are silently dropped. [`mail.unsubscribes.set`](../reference/suppressions-and-unsubscribes.md#unsubscribesset) clears the component's opt-out too. It never calls `onUnsubscribe`, so there is no loop.
 
 ## Sending an issue
 
@@ -145,15 +145,15 @@ Set it in your `Email` options: `onUnsubscribe: internal.newsletter.onNewsletter
 
 - **Your row follows the opt-out,** so your settings page shows the person as unsubscribed. A row is inserted if there was none (you deleted it, say, or other code of yours sent the newsletter to that address), so the choice is remembered.
 - **The opt-out holds without it.** The component drops the address from the moment it stores the opt-out, before your handler runs, and even if it fails. The handler keeps your list in step; it is not what stops the mail.
-- **It is called once per new opt-out,** and not for a repeat click or anything you do through `mail.unsubscribes.set`. Opt-outs stored before you set `onUnsubscribe` are not replayed: walk your addresses with `mail.unsubscribes.list` once to catch up (see [Unsubscribe](../delivery-events.md#unsubscribe)).
+- **It is called once per new opt-out,** and not for a repeat click or anything you do through `mail.unsubscribes.set`. Opt-outs stored before you set `onUnsubscribe` are not replayed: walk your addresses with [`mail.unsubscribes.list`](../reference/suppressions-and-unsubscribes.md#unsubscribeslist) once to catch up (see [Unsubscribe](../delivery-events.md#unsubscribe)).
 
 ## Bounces and complaints
 
-A hard bounce or a complaint suppresses the address in the component, for every category and lane. Your row still says `subscribed`, and that is fine: the next issue to it is created with status `suppressed`, the address is listed in its `suppressedRecipients`, and nothing leaves. To show it in your app, read suppressions with `mail.suppressions.list`, or watch for `bounced` (with `bounceType: "hard"`) and `complained` events in `onEvent` (see [Suppression](../delivery-events.md#suppression)). Remove a suppression with `mail.suppressions.remove` only once you know the address works again.
+A hard bounce or a complaint suppresses the address in the component, for every category and lane. Your row still says `subscribed`, and that is fine: the next issue to it is created with status `suppressed`, the address is listed in its `suppressedRecipients`, and nothing leaves. To show it in your app, read suppressions with [`mail.suppressions.list`](../reference/suppressions-and-unsubscribes.md#suppressionslist), or watch for `bounced` (with `bounceType: "hard"`) and `complained` events in [`onEvent`](../reference/hooks.md#onevent) (see [Suppression](../delivery-events.md#suppression)). Remove a suppression with [`mail.suppressions.remove`](../reference/suppressions-and-unsubscribes.md#suppressionsremove) only once you know the address works again.
 
 ## Test mode
 
-While `testMode` is on, which is the default, a message to an address not on `testAllowlist` is stored with status `test` and nothing leaves. Put your own addresses on the allowlist, subscribe them, and send an issue: they get it, and everyone else's copy is stored as `test`. Turn test mode off (`EMAIL_LIVE=true` in the example) when you are ready to send to the list. See [Test mode](../get-started/test-mode.md).
+While [`testMode`](../reference/email-client.md#testmode) is on, which is the default, a message to an address not on [`testAllowlist`](../reference/email-client.md#testallowlist) is stored with status `test` and nothing leaves. Put your own addresses on the allowlist, subscribe them, and send an issue: they get it, and everyone else's copy is stored as `test`. Turn test mode off (`EMAIL_LIVE=true` in the example) when you are ready to send to the list. See [Test mode](../get-started/test-mode.md).
 
 ## Tenants
 
