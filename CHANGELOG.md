@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A provider's redelivery of inbound mail that took its tenant from the message it answers (an account-level route, `tenantAdopted: true`) is now a no-op: no second inbound row, no second fetch and no fetch-rate slot. Before, it was fetched again and absorbed by the Message-ID check, and mail with no Message-ID was stored twice. Mail adopted before 0.1.6 is not marked as adopted and keeps the old behaviour.
+
 ## 0.1.9 — 2026-12-05
 
 No change to the published package's API or behaviour.
