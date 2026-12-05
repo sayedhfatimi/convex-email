@@ -1,0 +1,126 @@
+import type {
+  FunctionReturnType,
+  PaginationOptions,
+  PublicHttpAction,
+} from "convex/server";
+import type {
+  AttachmentId,
+  Email,
+  EmailOptions,
+  ForwardInput,
+  InboundId,
+  InboundView,
+  MessageId,
+  MessageStatus,
+  MessageView,
+  ProviderName,
+  SendInput,
+  Verdicts,
+} from "../../src/client/index.js";
+import type { ComponentApi } from "../../src/component/_generated/component.js";
+import type { ActionCtx, MutationCtx, QueryCtx } from "./_generated/server";
+import type { EMAIL_MEMBERS, Equals, Expect } from "./referenceNames";
+
+/**
+ * The documented signatures. Each member is copied verbatim into
+ * `docs/reference/`, and the assertions at the bottom make `tsc` fail when a
+ * member drifts from the real `Email` class. This file holds only types, no
+ * Convex functions.
+ */
+
+// biome-ignore format: documented signatures are copied verbatim into docs/reference
+interface EmailMethods {
+  send(ctx: MutationCtx | ActionCtx, msg: SendInput): Promise<MessageId>;
+  forward(ctx: MutationCtx | ActionCtx, f: ForwardInput): Promise<MessageId>;
+  retrySend(ctx: MutationCtx | ActionCtx, id: MessageId, opts?: { force?: boolean }): Promise<"queued" | "suppressed" | "test">;
+  storeAttachment(ctx: MutationCtx | ActionCtx, a: { bytes: ArrayBuffer; filename: string; contentType: string; contentId?: string; disposition?: "attachment" | "inline"; tenant?: string }): Promise<AttachmentId>;
+  attachmentUploadUrl(ctx: MutationCtx | ActionCtx): Promise<string>;
+  registerUpload(ctx: MutationCtx | ActionCtx, a: { storageId: string; filename: string; contentType: string; tenant?: string }): Promise<AttachmentId>;
+  status(ctx: QueryCtx | MutationCtx | ActionCtx, id: MessageId): Promise<MessageStatus | null>;
+  get(ctx: QueryCtx | MutationCtx | ActionCtx, id: MessageId): Promise<MessageView | null>;
+  inboundBody(ctx: ActionCtx, id: MessageId): Promise<{ text?: string; html?: string }>;
+  attachmentUrl(ctx: QueryCtx | MutationCtx | ActionCtx, id: AttachmentId): Promise<string | null>;
+  receiveRaw(ctx: ActionCtx, a: { mime: ArrayBuffer; tenant?: string; source: string; verdicts?: Verdicts }): Promise<InboundId>;
+  webhookHandler(provider: ProviderName, opts?: { tenantPathPrefix?: string }): PublicHttpAction;
+  handleWebhook(ctx: ActionCtx, request: Request, provider: ProviderName, opts?: { tenant?: string }): Promise<Response>;
+  unsubscribeHandler(opts?: { redirectTo?: string }): PublicHttpAction;
+  listUnhandled(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; limit: number }): Promise<InboundView[]>;
+  retryInbound(ctx: ActionCtx, id: InboundId): Promise<{ acted: boolean; state: InboundView["state"] }>;
+  purgeInbound(ctx: MutationCtx | ActionCtx, a: { id: MessageId | InboundId; tenant?: string }): Promise<{ purged: boolean }>;
+  cleanup(ctx: MutationCtx | ActionCtx, a: { olderThanMs: number; purge?: boolean }): Promise<{ removed: number; more: boolean }>;
+}
+
+// biome-ignore format: documented signatures are copied verbatim into docs/reference
+interface SuppressionsMethods {
+  list(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; paginationOpts: PaginationOptions }): Promise<FunctionReturnType<ComponentApi["suppression"]["list"]>>;
+  add(ctx: MutationCtx | ActionCtx, a: { tenant?: string; address: string }): Promise<void>;
+  remove(ctx: MutationCtx | ActionCtx, a: { tenant?: string; address: string }): Promise<void>;
+}
+
+// biome-ignore format: documented signatures are copied verbatim into docs/reference
+interface UnsubscribesMethods {
+  list(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; address: string }): Promise<FunctionReturnType<ComponentApi["unsubscribe"]["list"]>>;
+  set(ctx: MutationCtx | ActionCtx, a: { tenant?: string; address: string; category: string; unsubscribed: boolean }): Promise<void>;
+}
+
+// biome-ignore format: documented signatures are copied verbatim into docs/reference
+interface EmailConstructor {
+  new (component: ComponentApi, options: EmailOptions): Email;
+}
+
+type Rest<F> = F extends (ctx: never, ...rest: infer R) => unknown ? R : never;
+type Ret<F> = F extends (...args: never[]) => infer R ? R : never;
+type HasCtx<F> = Parameters<
+  F extends (...a: never[]) => unknown ? F : never
+>[0];
+
+/** Members whose first parameter is a ctx. */
+type CtxFree = "webhookHandler" | "unsubscribeHandler";
+
+/** Parameters after `ctx` and the return type match `Actual[K]`; each documented ctx kind is accepted. */
+type Matches<Doc, Actual> = {
+  [K in keyof Doc & keyof Actual]: K extends CtxFree
+    ? Equals<
+        Parameters<Doc[K] & ((...a: never[]) => unknown)>,
+        Parameters<Actual[K] & ((...a: never[]) => unknown)>
+      > extends true
+      ? Equals<Ret<Doc[K]>, Ret<Actual[K]>>
+      : false
+    : Equals<Rest<Doc[K]>, Rest<Actual[K]>> extends true
+      ? Equals<Ret<Doc[K]>, Ret<Actual[K]>> extends true
+        ? HasCtx<Doc[K]> extends HasCtx<Actual[K]>
+          ? true
+          : false
+        : false
+      : false;
+};
+type AllTrue<T> = T[keyof T] extends true ? true : false;
+
+export type _emailKeys = Expect<
+  Equals<
+    keyof EmailMethods,
+    Exclude<
+      (typeof EMAIL_MEMBERS)[number],
+      "component" | "options" | "suppressions" | "unsubscribes"
+    >
+  >
+>;
+export type _suppressionsKeys = Expect<
+  Equals<keyof SuppressionsMethods, keyof Email["suppressions"]>
+>;
+export type _unsubscribesKeys = Expect<
+  Equals<keyof UnsubscribesMethods, keyof Email["unsubscribes"]>
+>;
+export type _email = Expect<AllTrue<Matches<EmailMethods, Email>>>;
+export type _suppressions = Expect<
+  AllTrue<Matches<SuppressionsMethods, Email["suppressions"]>>
+>;
+export type _unsubscribes = Expect<
+  AllTrue<Matches<UnsubscribesMethods, Email["unsubscribes"]>>
+>;
+export type _constructor = Expect<
+  Equals<
+    ConstructorParameters<EmailConstructor>,
+    ConstructorParameters<typeof Email>
+  >
+>;
