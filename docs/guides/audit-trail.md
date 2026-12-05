@@ -30,7 +30,7 @@ How long it keeps them is up to your `cleanup` schedule (see [Housekeeping](../h
 
 - **Bodies and attachments after `cleanup`.** `mail.get` then returns `null` for the body URLs and `bodiesPurged: true`. If your trail needs what a message said, store it yourself when you send.
 - **Anything about a message after `cleanup({ purge: true })`.** Its row, its status and its events are gone.
-- **Orphan events after a purge.** An event that matches no message of the component's (one from another product on a shared provider account, say) is stored as an orphan. It never reaches `onEvent`, and a purge deletes it.
+- **Unmatched events.** An event that matches no message of the component's (one from another product on a shared provider account, say) is stored as an orphan. It never reaches `onEvent`, and a purge deletes it. An event that only arrived early, before the send recorded its provider id, is held the same way and applied once the send is recorded: it joins the message's log and reaches `onEvent` then, so it is not lost from the trail.
 - **A tenant on the events it passes to `onEvent`.** The event has the message id, type, `bounceType`, time and the message's tags, so your own row has to say which tenant a message belongs to.
 
 ## How it fits together
@@ -119,7 +119,7 @@ export const recordEvent = internalMutation({
 
 Set it in your `Email` options: `onEvent: internal.auditTrail.recordEvent` when the file is `convex/auditTrail.ts`. An app has one `onEvent`: if you already handle events (to show bounces, say), call this from the same handler.
 
-- **It runs from a queue,** once for each event that matched a message (not for orphans), so a slow handler never holds up the webhook.
+- **It runs from a queue,** once for each event that matched a message, so a slow handler never holds up the webhook. An early event runs it once the send is recorded and the event is applied; an event that never matches a message never runs it.
 - **It copies only messages you audit.** The event carries no tenant, so the tenant comes from your row, and an event for a message without one is skipped.
 - **It starts when you set it.** Events stored before that stay only in the component's log, and a purge deletes them there.
 - **The copies are yours to delete.** The component never touches them. Delete old rows on your own schedule, to match the retention your app promises.
