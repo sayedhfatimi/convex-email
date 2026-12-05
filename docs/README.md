@@ -21,7 +21,7 @@ These are the pages of the convex-email documentation. They are plain markdown, 
 
 ## Guides
 
-- [Guides](guides/README.md): a support desk, reply-by-email, a team inbox per tenant, and forwarding to a person.
+- [Guides](guides/README.md): a support desk, reply-by-email, a team inbox per tenant, forwarding to a person, a newsletter, and a delivery audit trail.
 
 ## Providers and trust
 
