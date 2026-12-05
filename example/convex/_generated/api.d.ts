@@ -9,6 +9,7 @@
  */
 
 import type * as email from "../email.js";
+import type * as guides_auditTrail from "../guides/auditTrail.js";
 import type * as guides_forwardToPerson from "../guides/forwardToPerson.js";
 import type * as guides_newsletter from "../guides/newsletter.js";
 import type * as guides_replyByEmail from "../guides/replyByEmail.js";
@@ -26,6 +27,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   email: typeof email;
+  "guides/auditTrail": typeof guides_auditTrail;
   "guides/forwardToPerson": typeof guides_forwardToPerson;
   "guides/newsletter": typeof guides_newsletter;
   "guides/replyByEmail": typeof guides_replyByEmail;
