@@ -1661,6 +1661,53 @@ describe("account-level routes", () => {
     expect(receivedInbound).toHaveLength(1);
   });
 
+  test("a redelivery of adopted mail is a no-op: no row, no fetch", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ tenant: "A" });
+    const [out] = await s.messages();
+    s.setMail(
+      mail({ messageId: "<r1@example.com>", inReplyTo: out?.rfcMessageId }),
+    );
+    await s.notifyIn(undefined, note());
+    expect(last().tenantAdopted).toBe(true);
+    // The provider sends the same notification again, still with no tenant.
+    await s.notifyIn(undefined, note());
+    expect(await s.rows()).toHaveLength(1);
+    expect(s.fetches).toHaveLength(1);
+    expect(
+      (await s.messages()).filter((m) => m.direction === "inbound"),
+    ).toHaveLength(1);
+  });
+
+  test("a redelivery of adopted mail with no Message-ID is stored once", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ tenant: "A" });
+    const [out] = await s.messages();
+    s.setMail(mail({ messageId: undefined, inReplyTo: out?.rfcMessageId }));
+    await s.notifyIn(undefined, note());
+    expect(last().tenantAdopted).toBe(true);
+    await s.notifyIn(undefined, note());
+    expect(
+      (await s.messages()).filter((m) => m.direction === "inbound"),
+    ).toHaveLength(1);
+    expect(receivedInbound).toHaveLength(1);
+  });
+
+  test("a tenant route's row does not swallow a no-tenant notification", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage({ tenant: "A" });
+    const [out] = await s.messages();
+    s.setMail(
+      mail({ messageId: "<r1@example.com>", inReplyTo: out?.rfcMessageId }),
+    );
+    await s.notifyIn("A", note());
+    expect(last().tenantAdopted).toBeUndefined();
+    // The same provider id on an account-level route: a row per route.
+    await s.notifyIn(undefined, note());
+    expect(await s.rows()).toHaveLength(2);
+    expect(s.fetches).toHaveLength(2);
+  });
+
   test("a stranger quoting our Message-ID gets neither tenant nor parent", async () => {
     const s = await setup({ onInbound: true });
     await s.sendMessage({ tenant: "A", tags: { ticketId: "secret" } });
