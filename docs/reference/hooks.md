@@ -108,7 +108,7 @@ The mutation that receives each inbound message once it is stored. It decides wh
 
 - `no onInbound handler configured`: the option is not set, so no call is made. If the component had a note of its own, it comes first, as in `<note>; no onInbound handler configured`.
 - `handler was canceled`: the call was canceled before it finished.
-- When your mutation throws, the `appNote` is its error message, cut to one line, with URLs hidden, and at most 500 characters long.
+- When your mutation throws, the `appNote` is its error message, cut to its first line, with each `http://` or `https://` URL that has a query string (a `?`) replaced by `[url]`, and at most 500 characters long. A URL without a query string stays as written.
 
 **Behaviour:**
 
