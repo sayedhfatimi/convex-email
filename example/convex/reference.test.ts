@@ -59,39 +59,6 @@ const DEFAULT_HEADINGS: Record<string, string> = {
   "./test": "default",
 };
 
-/**
- * Names that still lack a reference heading. Each reference task removes its
- * names; the last one deletes this set.
- */
-const PENDING = new Set<string>([
-  "AttachmentId",
-  "CredentialPurpose",
-  "EmailOptions",
-  "EventForApp",
-  "EventType",
-  "FetchRate",
-  "ForwardInput",
-  "InboundForApp",
-  "InboundId",
-  "InboundView",
-  "MessageId",
-  "MessageStatus",
-  "MessageView",
-  "ProviderName",
-  "ResendCredentials",
-  "SendInput",
-  "SesCredentials",
-  "Stream",
-  "UnsubscribeCredentials",
-  "UnsubscribeForApp",
-  "Verdicts",
-  "vCredentialPurpose",
-  "vEventForApp",
-  "vInboundForApp",
-  "vProviderName",
-  "vUnsubscribeForApp",
-]);
-
 /** Names in one `{ a, type B, c as d }` list, taking the exported name. */
 function listNames(list: string): string[] {
   return list
@@ -169,9 +136,7 @@ describe("API reference coverage", () => {
 
   test("every public name has a reference heading", () => {
     const have = new Set(headings());
-    const missing = publicNames().filter(
-      (name) => !have.has(name) && !PENDING.has(name),
-    );
+    const missing = publicNames().filter((name) => !have.has(name));
     expect(missing).toEqual([]);
   });
 
@@ -180,8 +145,32 @@ describe("API reference coverage", () => {
     expect(headings().filter((name) => !known.has(name))).toEqual([]);
   });
 
-  test("PENDING lists only undocumented names", () => {
-    const have = new Set(headings());
-    expect([...PENDING].filter((name) => have.has(name))).toEqual([]);
+  test("every quoted error occurs verbatim in src", () => {
+    const code = Object.values(
+      raw(
+        import.meta.glob(["../../src/**/*.ts", "!../../src/**/*.test.ts"], {
+          query: "?raw",
+          import: "default",
+          eager: true,
+        }),
+      ),
+    ).join("\n");
+    const quotes: string[] = [];
+    for (const text of Object.values(referencePages)) {
+      const lines = text.split("\n");
+      lines.forEach((line, i) => {
+        if (!line.startsWith("**Errors:**")) return;
+        for (const next of lines.slice(i + 1)) {
+          if (next.startsWith("- ")) {
+            const quote = next.match(/^- `([^`]+)`/);
+            if (quote !== null) quotes.push(quote[1] as string);
+          } else if (next.trim() !== "" && !next.startsWith("  ")) {
+            break;
+          }
+        }
+      });
+    }
+    expect(quotes.length).toBeGreaterThan(0);
+    expect(quotes.filter((quote) => !code.includes(quote))).toEqual([]);
   });
 });

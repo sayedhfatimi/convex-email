@@ -1,0 +1,504 @@
+# Types and validators
+
+The types and validators the package exports, from `convex-email`. The methods that take and return them are in [Sending](sending.md), [Inbound mail](inbound.md) and the other reference pages.
+
+## `SendInput`
+
+```ts
+export type SendInput = {
+  from: string;
+  to: string | string[];
+  cc?: string | string[];
+  bcc?: string | string[];
+  replyTo?: string | string[];
+  subject: string;
+  html?: string;
+  text?: string;
+  attachments?: AttachmentId[];
+  /** A component message id or an RFC Message-ID. */
+  inReplyTo?: string;
+  /** Unsubscribe category; adds List-Unsubscribe headers. */
+  category?: string;
+  tenant?: string;
+  stream?: Stream;
+  tags?: Record<string, string>;
+  headers?: { name: string; value: string }[];
+  idempotencyKey?: string;
+};
+```
+
+The argument of [`send`](sending.md#send). Each field is documented there, under `msg`, with its rules and defaults.
+
+**See also:** [`send`](sending.md#send), [`Stream`](#stream), [`AttachmentId`](#attachmentid).
+
+## `ForwardInput`
+
+```ts
+export type ForwardInput = {
+  /** The component message id of an inbound message. */
+  inbound: MessageId;
+  from: string;
+  to: string | string[];
+  cc?: string | string[];
+  bcc?: string | string[];
+  /**
+   * Defaults to the original's Reply-To, else its From; invalid addresses
+   * are dropped, and it is left unset when none is valid.
+   */
+  replyTo?: string | string[];
+  /** Defaults to "Fwd: " + the original subject. */
+  subject?: string;
+  /** Your own words, placed above the forwarded message. */
+  note?: { text?: string; html?: string };
+  /**
+   * Defaults to true; files past the provider's limits are left off and
+   * listed in the body.
+   */
+  attachments?: boolean;
+  /** Unsubscribe category; adds List-Unsubscribe headers. */
+  category?: string;
+  tags?: Record<string, string>;
+  tenant?: string;
+  idempotencyKey?: string;
+  stream?: Stream;
+};
+```
+
+The argument of [`forward`](sending.md#forward). Each field is documented there, under `f`, with its rules and defaults.
+
+**Since:** 0.1.5.
+
+**See also:** [`forward`](sending.md#forward), [`MessageId`](#messageid), [`Stream`](#stream).
+
+## `EmailOptions`
+
+```ts
+export type EmailOptions = {
+  /** Every provider this deployment talks to. */
+  providers: ProviderName[];
+  /** The provider new mail goes out on; flipping it is the cutover. */
+  sendVia: ProviderName;
+  /** App function returning the credentials for `{ provider, tenant, purpose }`. */
+  credentials: FunctionReference<
+    "action",
+    "internal",
+    {
+      provider: ProviderName | null;
+      tenant: string | null;
+      purpose: CredentialPurpose;
+    },
+    ResendCredentials | SesCredentials | UnsubscribeCredentials
+  >;
+  onInbound?: FunctionReference<
+    "mutation",
+    "internal",
+    InboundForApp,
+    { handled: boolean; note?: string }
+  >;
+  onEvent?: FunctionReference<"mutation", "internal", EventForApp, null>;
+  /**
+   * Called, through a queue, when a recipient's one-click unsubscribe stores a
+   * new opt-out. Not called for `unsubscribes.set`, for a repeat POST, or for
+   * opt-outs stored before it was configured.
+   */
+  onUnsubscribe?: FunctionReference<
+    "mutation",
+    "internal",
+    UnsubscribeForApp,
+    null
+  >;
+  /** Default `true`: only allowlisted recipients are really sent to. */
+  testMode?: boolean;
+  testAllowlist?: string[];
+  /** Default tenant for calls that do not pass one. */
+  tenant?: string;
+  resend?: { ownDomains: string[] };
+  unsubscribe?: { url: string; mailto?: string };
+  keepRawMime?: boolean;
+  messageIdDomain?: string;
+  /** `Authentication-Results` authserv-ids to trust for inbound verdicts. */
+  trustedAuthServIds?: string[];
+  /**
+   * How fast inbound mail is fetched from each provider; `false` turns the
+   * limit off. Defaults: Resend `{ perSecond: 1 }`, SES none. Fetches past
+   * the budget wait for their slot; none are dropped.
+   */
+  inboundFetchRate?: RuntimeConfig["inboundFetchRate"];
+};
+```
+
+The second argument of the [`Email`](email-client.md#email) constructor, and the type of its public `options` field. Every key is documented, with its default, in [Constructor options](email-client.md#constructor-options).
+
+**See also:** [`Email`](email-client.md#email), [Constructor options](email-client.md#constructor-options).
+
+## `MessageView`
+
+```ts
+export type MessageView = NonNullable<
+  FunctionReturnType<ComponentApi["queries"]["get"]>
+>;
+```
+
+A message with its attachments and delivery events, as returned by [`get`](sending.md#get). It is derived from the component's `get` query, whose return validator defines these fields:
+
+- `id` (`string`): the message id, a [`MessageId`](#messageid).
+- `direction` (`"outbound" | "inbound"`).
+- `provider` ([`ProviderName`](#providername) or `"raw"`): `"raw"` for mail stored by `receiveRaw`.
+- `tenant` (`string`), optional.
+- `stream` ([`Stream`](#stream)).
+- `from` (`string`), `to`, `cc`, `bcc` and `replyTo` (`string[]`), `subject` (`string`).
+- `status` ([`MessageStatus`](#messagestatus)).
+- `category` (`string`), optional: the unsubscribe category.
+- `tags` (`Record<string, string>`).
+- `rfcMessageId` (`string`): the RFC `Message-ID`.
+- `inReplyTo` (`string`), optional.
+- `threadId` (`string`).
+- `error` (`string`), optional: the stored error of a message with the status `failed`.
+- `suppressedRecipients` (`string[]`): recipients dropped when the message was stored.
+- `verdicts` ([`Verdicts`](#verdicts)), optional: for inbound mail.
+- `htmlUrl` and `textUrl` (`string | null`): short-lived Convex storage URLs for the bodies, `null` when the body was not stored or has been removed by `cleanup`.
+- `bodiesPurged` (`boolean`): `true` once `cleanup` has removed the bodies.
+- `truncated` (`boolean`).
+- `textFromHtml` (`boolean`): inbound only; the text was derived from the HTML because the sender sent no text part.
+- `forwardOf` ([`MessageId`](#messageid)), optional: outbound only; the inbound message this forwards.
+- `deliveryAmbiguous` (`boolean`): outbound only; an attempt got no provider answer, so the message may have been delivered.
+- `tenantAdopted` (`boolean`): inbound only; the tenant was taken from the outbound message it answers.
+- `attachments`: an array of `{ id, filename, contentType, size, contentId?, disposition }`. `id` is an [`AttachmentId`](#attachmentid), `size` is in bytes and `disposition` is `"attachment"` or `"inline"`.
+- `events`: an array of `{ type, bounceType?, at, detail? }`, oldest first. `type` is an [`EventType`](#eventtype), `bounceType` is `"hard"`, `"soft"` or `"undetermined"`, and `at` is epoch milliseconds.
+- `createdAt` and `updatedAt` (`number`): epoch milliseconds.
+
+**See also:** [`get`](sending.md#get), [`MessageStatus`](#messagestatus), [`EventType`](#eventtype).
+
+## `InboundView`
+
+```ts
+export type InboundView = FunctionReturnType<
+  ComponentApi["inbound"]["listUnhandled"]
+>[number];
+```
+
+One inbound row that the app did not handle, as returned by [`listUnhandled`](inbound.md#listunhandled). It is derived from the component's `listUnhandled` query, whose return validator defines these fields:
+
+- `id` (`string`): the id of the inbound row, an [`InboundId`](#inboundid).
+- `provider` ([`ProviderName`](#providername) or `"raw"`).
+- `providerId` (`string`), optional: the provider's id for the message.
+- `tenant` (`string`), optional.
+- `source` (`string`), optional: the label passed to [`receiveRaw`](inbound.md#receiveraw); absent for provider mail.
+- `state` (`"received" | "fetched" | "handled" | "unhandled" | "failed"`): see [Inbound mail](inbound.md) for what each state means.
+- `receivedAt` (`number`): epoch milliseconds.
+- `messageId` ([`MessageId`](#messageid)), optional: set once the message is stored.
+- `from` (`string`) and `subject` (`string`), optional: those of the stored message.
+- `failure` (`string`), optional: why processing failed.
+- `appNote` (`string`), optional: the note your `onInbound` returned, or the component's own note.
+
+**See also:** [`listUnhandled`](inbound.md#listunhandled), [`retryInbound`](inbound.md#retryinbound), [`InboundId`](#inboundid).
+
+## `MessageStatus`
+
+```ts
+export type MessageStatus =
+  | "received"
+  | "queued"
+  | "test"
+  | "suppressed"
+  | "sending"
+  | "sent"
+  | "delivery_delayed"
+  | "delivered"
+  | "bounced"
+  | "complained"
+  | "failed"
+  | "rejected";
+```
+
+Where a message is in its life. An inbound message has the status `received`. An outbound message starts as `queued`, `test` (test mode kept it from being sent) or `suppressed` (no To recipient was left), then moves to `sending` and `sent` as the component delivers it, or to `failed` when delivery gives up. The provider's events then move it to `delivery_delayed`, `delivered`, `bounced`, `complained` or `rejected`.
+
+A status only moves to a later one: an event that arrives out of order cannot undo a later status. The order, earliest first, is `queued`, `sending`, `sent`, `delivery_delayed`, `delivered`, then `bounced`, `failed` and `rejected` together, then `complained`. `received`, `test` and `suppressed` never change on a provider event.
+
+**See also:** [`status`](sending.md#status), [`MessageView`](#messageview), [`EventType`](#eventtype).
+
+## `InboundForApp`
+
+```ts
+export type InboundForApp = {
+  messageId: string;
+  tenant?: string;
+  provider: ProviderName | "raw";
+  from: Addr;
+  to: Addr[];
+  cc: Addr[];
+  /**
+   * The addresses the provider delivered this message to (SES: the envelope
+   * recipients; Resend: `received_for`, or the headers when it has none,
+   * only addresses at your `ownDomains`, so it can be empty when the mail
+   * was delivered to none of them), lower-cased. Can name Bcc'd addresses:
+   * show a tenant only its own. Absent for `receiveRaw`.
+   */
+  deliveredTo?: string[];
+  subject: string;
+  /**
+   * Present whenever the message had any body: the sender's text part, or,
+   * for HTML-only mail, plain text derived from the cleaned `html`.
+   */
+  text?: string;
+  /** True when `text` was derived from the HTML (the sender sent no text part). */
+  textFromHtml?: true;
+  html?: string;
+  /** True when text + html were over 256 KiB: read them with the client's `inboundBody`. */
+  bodyByReference: boolean;
+  hasRemoteImages: boolean;
+  attachments: {
+    id: string;
+    filename: string;
+    contentType: string;
+    size: number;
+  }[];
+  verdicts: { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict };
+  threadId: string;
+  /** True when sender-controlled content was cut to fit storage limits. */
+  truncated?: boolean;
+  /**
+   * Set when the message arrived with no tenant (an account-level route and
+   * no default tenant) and took `tenant` from the outbound message it
+   * answers, because the sender was one of that message's recipients.
+   */
+  tenantAdopted?: true;
+  /**
+   * The outbound message this answers, always one in this message's own
+   * thread. `senderWasRecipient` is true when the inbound From is one of
+   * that message's recipients; a reply from anyone else merely quotes our
+   * Message-ID, so the app decides whether to trust it.
+   */
+  parent?: {
+    messageId: string;
+    /** Always the message's own `threadId`. */
+    threadId: string;
+    tags: Record<string, string>;
+    senderWasRecipient: boolean;
+  };
+  headers: { name: string; value: string }[];
+};
+```
+
+What your `onInbound` handler receives for each stored inbound message. Declare the handler's `args` as [`vInboundForApp`](#vinboundforapp).
+
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5.
+
+**See also:** [`onInbound`](hooks.md#oninbound), [`vInboundForApp`](#vinboundforapp), [`Verdicts`](#verdicts).
+
+## `EventForApp`
+
+```ts
+export type EventForApp = {
+  messageId: string;
+  type: EventType;
+  bounceType?: "hard" | "soft" | "undetermined";
+  /** Epoch milliseconds. */
+  at: number;
+  tags: Record<string, string>;
+};
+```
+
+What your `onEvent` handler receives for each stored delivery event. Declare the handler's `args` as [`vEventForApp`](#veventforapp).
+
+**See also:** [`onEvent`](hooks.md#onevent), [`vEventForApp`](#veventforapp), [`EventType`](#eventtype).
+
+## `UnsubscribeForApp`
+
+```ts
+export type UnsubscribeForApp = {
+  tenant?: string;
+  /** Normalised, as stored. */
+  address: string;
+  category: string;
+  /** When the component stored the opt-out, in epoch milliseconds. */
+  at: number;
+};
+```
+
+What your `onUnsubscribe` handler receives for each new opt-out. Declare the handler's `args` as [`vUnsubscribeForApp`](#vunsubscribeforapp).
+
+**Since:** 0.1.4.
+
+**See also:** [`onUnsubscribe`](hooks.md#onunsubscribe), [`vUnsubscribeForApp`](#vunsubscribeforapp).
+
+## `Verdicts`
+
+```ts
+export type Verdicts = { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict };
+```
+
+The SPF, DKIM and DMARC results for an inbound message. Each is one of `"pass"`, `"fail"`, `"softfail"`, `"neutral"`, `"none"`, `"temperror"` or `"permerror"`, and a result that was not recorded is absent. It is the type of `verdicts` in [`InboundForApp`](#inboundforapp) and [`MessageView`](#messageview), and of the `verdicts` argument of [`receiveRaw`](inbound.md#receiveraw).
+
+**See also:** [`InboundForApp`](#inboundforapp), [`MessageView`](#messageview).
+
+## `ResendCredentials`
+
+```ts
+export type ResendCredentials = {
+  provider: "resend";
+  apiKey: string;
+  webhookSecret: string;
+};
+```
+
+What your `credentials` function returns for a Resend request.
+
+**See also:** [`CredentialPurpose`](#credentialpurpose), [`SesCredentials`](#sescredentials), [`UnsubscribeCredentials`](#unsubscribecredentials), [Constructor options](email-client.md#constructor-options).
+
+## `SesCredentials`
+
+```ts
+export type SesCredentials = {
+  provider: "ses";
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+  configurationSets: { transactional: string; bulk?: string };
+  trustedTopicArns: string[];
+  /** S3 buckets `fetchInbound` may read; absent or empty refuses all. */
+  inboundBuckets?: string[];
+};
+```
+
+What your `credentials` function returns for an Amazon SES request.
+
+**See also:** [`CredentialPurpose`](#credentialpurpose), [`ResendCredentials`](#resendcredentials), [`UnsubscribeCredentials`](#unsubscribecredentials).
+
+## `UnsubscribeCredentials`
+
+```ts
+export type UnsubscribeCredentials = { unsubscribeSecret: string };
+```
+
+What your `credentials` function returns when `purpose` is `"unsubscribe"`.
+
+**See also:** [`CredentialPurpose`](#credentialpurpose), [`ResendCredentials`](#resendcredentials), [`SesCredentials`](#sescredentials).
+
+## `EventType`
+
+```ts
+export type EventType =
+  | "sent"
+  | "delivered"
+  | "delivery_delayed"
+  | "bounced"
+  | "complained"
+  | "failed"
+  | "rejected";
+```
+
+The kind of a delivery event. It is the `type` of an [`EventForApp`](#eventforapp) and of each entry of `events` in a [`MessageView`](#messageview), and each value is also a [`MessageStatus`](#messagestatus).
+
+**See also:** [`EventForApp`](#eventforapp), [`MessageStatus`](#messagestatus).
+
+## `Stream`
+
+```ts
+export type Stream = "transactional" | "bulk";
+```
+
+The delivery lane of a message. `"transactional"` and `"bulk"` have separate queues, so a bulk send does not delay a transactional one. A message without a `stream` is `"transactional"`.
+
+**See also:** [`SendInput`](#sendinput), [`ForwardInput`](#forwardinput), [`send`](sending.md#send).
+
+## `ProviderName`
+
+```ts
+export type ProviderName = "resend" | "ses";
+```
+
+An email provider the component can talk to. The validator is [`vProviderName`](#vprovidername).
+
+**See also:** [`vProviderName`](#vprovidername), [`providers`](email-client.md#providers), [`sendVia`](email-client.md#sendvia).
+
+## `CredentialPurpose`
+
+```ts
+export type CredentialPurpose =
+  | "send"
+  | "fetchInbound"
+  | "verifyWebhook"
+  | "unsubscribe";
+```
+
+Why the component is asking your `credentials` function for a credential. The validator is [`vCredentialPurpose`](#vcredentialpurpose).
+
+**See also:** [`vCredentialPurpose`](#vcredentialpurpose), [`ResendCredentials`](#resendcredentials), [`SesCredentials`](#sescredentials), [`UnsubscribeCredentials`](#unsubscribecredentials).
+
+## `FetchRate`
+
+```ts
+export type FetchRate = { perSecond: number; burst?: number };
+```
+
+A provider fetch budget, used by [`inboundFetchRate`](email-client.md#inboundfetchrate). `perSecond` must be a finite number greater than 0 and `burst` a whole number of at least 1.
+
+**Since:** 0.1.6.
+
+**See also:** [`inboundFetchRate`](email-client.md#inboundfetchrate).
+
+## `MessageId`
+
+```ts
+export type MessageId = string;
+```
+
+The id of a stored message, as a string. Returned by [`send`](sending.md#send) and [`forward`](sending.md#forward).
+
+**See also:** [`InboundId`](#inboundid), [`AttachmentId`](#attachmentid).
+
+## `AttachmentId`
+
+```ts
+export type AttachmentId = string;
+```
+
+The id of a stored attachment, as a string. Returned by [`storeAttachment`](sending.md#storeattachment) and [`registerUpload`](sending.md#registerupload).
+
+**See also:** [`MessageId`](#messageid), [`SendInput`](#sendinput).
+
+## `InboundId`
+
+```ts
+export type InboundId = string;
+```
+
+The id of an inbound row, as a string. Returned by [`receiveRaw`](inbound.md#receiveraw) and taken by [`retryInbound`](inbound.md#retryinbound). It is not the id of the message.
+
+**See also:** [`InboundView`](#inboundview), [`MessageId`](#messageid).
+
+## `vInboundForApp`
+
+A Convex validator (`v.object`) with exactly the fields of [`InboundForApp`](#inboundforapp). Use it as the `args` of your `onInbound` mutation.
+
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5.
+
+**See also:** [`InboundForApp`](#inboundforapp), [`onInbound`](hooks.md#oninbound).
+
+## `vEventForApp`
+
+A Convex validator (`v.object`) with exactly the fields of [`EventForApp`](#eventforapp). Use it as the `args` of your `onEvent` mutation.
+
+**See also:** [`EventForApp`](#eventforapp), [`onEvent`](hooks.md#onevent).
+
+## `vUnsubscribeForApp`
+
+A Convex validator (`v.object`) with exactly the fields of [`UnsubscribeForApp`](#unsubscribeforapp). Use it as the `args` of your `onUnsubscribe` mutation.
+
+**Since:** 0.1.4.
+
+**See also:** [`UnsubscribeForApp`](#unsubscribeforapp), [`onUnsubscribe`](hooks.md#onunsubscribe).
+
+## `vCredentialPurpose`
+
+A Convex validator (`v.union` of literals) accepting each value of [`CredentialPurpose`](#credentialpurpose). Use it in the `args` of your `credentials` function.
+
+**See also:** [`CredentialPurpose`](#credentialpurpose).
+
+## `vProviderName`
+
+A Convex validator (`v.union` of literals) accepting each value of [`ProviderName`](#providername). Use it in the `args` of your `credentials` function.
+
+**See also:** [`ProviderName`](#providername).
