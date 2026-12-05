@@ -34,6 +34,7 @@ const guideMap: Record<string, string> = {
   "team-inbox": "teamInbox",
   "forward-to-a-person": "forwardToPerson",
   newsletter: "newsletter",
+  "audit-trail": "auditTrail",
 };
 
 const CONDENSED = "<!-- sample: condensed -->";
@@ -84,7 +85,7 @@ describe("documentation samples", () => {
         }
       }
     }
-    expect(checked).toBeGreaterThanOrEqual(51);
+    expect(checked).toBeGreaterThanOrEqual(56);
     expect(mismatched).toEqual([]);
   });
 
