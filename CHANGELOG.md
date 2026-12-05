@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.9 — unreleased
+## 0.1.9 — 2026-12-05
 
 No change to the published package's API or behaviour.
 
