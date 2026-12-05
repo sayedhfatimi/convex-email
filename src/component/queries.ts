@@ -42,7 +42,7 @@ const vMessageView = v.object({
   error: v.optional(v.string()),
   suppressedRecipients: v.array(v.string()),
   verdicts: v.optional(vVerdicts),
-  /** Short-lived URLs; null once `cleanup` has removed the body. */
+  /** URLs that serve the stored bodies; null once `cleanup` has removed them. */
   htmlUrl: v.union(v.string(), v.null()),
   textUrl: v.union(v.string(), v.null()),
   bodiesPurged: v.boolean(),

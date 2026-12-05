@@ -1,4 +1,9 @@
-import { vOnCompleteArgs, Workpool } from "@convex-dev/workpool";
+import {
+  vOnCompleteArgs,
+  vWorkId,
+  type WorkId,
+  Workpool,
+} from "@convex-dev/workpool";
 import { v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
 import { composeForward, originalFromRow } from "../shared/forward.js";
@@ -30,13 +35,32 @@ const pools: Record<Stream, Workpool> = {
 /** 5 s, 10 s, … 320 s between attempts: a provider outage of ~10 minutes. */
 const RETRY = { maxAttempts: 8, initialBackoffMs: 5000, base: 2 };
 
-/** Queue the send job on the pool for the message's stream. */
+/**
+ * First look of a delivery's watchdog, after the message was queued. The
+ * retries take about ten and a half minutes, so a normal run is long over.
+ */
+const WATCH_AFTER_MS = 60 * 60 * 1000;
+/**
+ * A finished job whose message is still in flight gets a second look this
+ * much later: when `finish` fails inline, Workpool deletes the job and
+ * schedules `finish`, so the job reads finished while `finish` is still due.
+ */
+const CONFIRM_AFTER_MS = 5 * 60 * 1000;
+
+/** Stored when a delivery job ended without settling its message. */
+export const STUCK =
+  "delivery ended without a recorded outcome; the provider may have accepted this message";
+
+/**
+ * Queue the send job on the pool for the message's stream, record its id on
+ * the message and schedule its watchdog.
+ */
 export async function enqueueDelivery(
   ctx: MutationCtx,
   messageId: Id<"messages">,
   stream: Stream,
 ): Promise<void> {
-  await pools[stream].enqueueAction(
+  const workId: WorkId = await pools[stream].enqueueAction(
     ctx,
     internal.deliver.run,
     { messageId },
@@ -46,7 +70,66 @@ export async function enqueueDelivery(
       context: { messageId },
     },
   );
+  await ctx.db.patch(messageId, { deliveryWorkId: workId });
+  await ctx.scheduler.runAfter(WATCH_AFTER_MS, internal.deliver.watch, {
+    messageId,
+    workId,
+  });
 }
+
+/**
+ * The net under `finish`: a message whose delivery job has ended but which
+ * is still `queued` or `sending` (`finish` threw inline and again when
+ * rescheduled, or Workpool dead-lettered the job) ends `failed` and
+ * ambiguous. It asks Workpool, never the clock, so a message queued behind a
+ * long backlog or between retries is left alone. A late `finish` still wins:
+ * `recordSent` upgrades a `failed` message with no provider id.
+ */
+export const watch = internalMutation({
+  args: {
+    messageId: v.id("messages"),
+    workId: vWorkId,
+    confirm: v.optional(v.literal(true)),
+  },
+  returns: v.null(),
+  handler: async (ctx, { messageId, workId, confirm }) => {
+    const message = await ctx.db.get(messageId);
+    if (
+      !message ||
+      (message.status !== "queued" && message.status !== "sending") ||
+      message.providerId !== undefined ||
+      message.deliveryWorkId !== workId
+    ) {
+      return null;
+    }
+    const { state } = await pools[message.stream].status(ctx, workId);
+    if (state !== "finished") {
+      await ctx.scheduler.runAfter(WATCH_AFTER_MS, internal.deliver.watch, {
+        messageId,
+        workId,
+      });
+      return null;
+    }
+    if (!confirm) {
+      await ctx.scheduler.runAfter(CONFIRM_AFTER_MS, internal.deliver.watch, {
+        messageId,
+        workId,
+        confirm: true,
+      });
+      return null;
+    }
+    console.error(
+      `[convex-email] message ${messageId}: its delivery job ended without settling it`,
+    );
+    await ctx.db.patch(messageId, {
+      status: "failed",
+      deliveryAmbiguous: true,
+      error: STUCK,
+      updatedAt: Date.now(),
+    });
+    return null;
+  },
+});
 
 /** Stored error text is cut to this many characters. */
 const MAX_ERROR = 1000;

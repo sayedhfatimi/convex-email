@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A message can no longer stay `queued` or `sending` for ever. If Workpool's completion step for a send fails (inline and on its retry) or Workpool dead-letters the job, a watchdog scheduled with each send marks the message `failed` and `deliveryAmbiguous` once the job has ended (the watchdog first looks an hour after the message was queued, then hourly, and confirms five minutes later), with the error "delivery ended without a recorded outcome; the provider may have accepted this message". It asks Workpool whether the job has ended, so a message waiting behind a long bulk queue or between retries is never touched. A late recorded acceptance still upgrades the message to `sent`.
+
 ## 0.1.9 — 2026-12-05
 
 No change to the published package's API or behaviour.

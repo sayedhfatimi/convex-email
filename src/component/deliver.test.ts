@@ -17,7 +17,7 @@ import type { RuntimeConfig, SendResult } from "../shared/types.js";
 import { verifyUnsubToken } from "../shared/unsubToken.js";
 import { register } from "../test.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
-import { RECORD_FAILED } from "./deliver.js";
+import { RECORD_FAILED, STUCK } from "./deliver.js";
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
 
@@ -1027,5 +1027,233 @@ describe("retrySend", () => {
       status: "failed",
       deliveryAmbiguous: true,
     });
+  });
+});
+
+describe("deliver.watch", () => {
+  type Watch = { deliver: { watch: never; finish: never } };
+  /** Watchdog runs still due, read from the component's scheduler. */
+  const pendingWatches = async (t: unknown) =>
+    (
+      await (
+        t as {
+          runInComponent: (
+            path: string,
+            f: (ctx: {
+              db: {
+                system: {
+                  query: (table: "_scheduled_functions") => {
+                    collect: () => Promise<
+                      { name: string; state: { kind: string } }[]
+                    >;
+                  };
+                };
+              };
+            }) => Promise<{ name: string; state: { kind: string } }[]>,
+          ) => Promise<{ name: string; state: { kind: string } }[]>;
+        }
+      ).runInComponent("email", (ctx) =>
+        ctx.db.system.query("_scheduled_functions").collect(),
+      )
+    ).filter((f) => f.name.includes("watch") && f.state.kind === "pending")
+      .length;
+  const watch = async (
+    t: { run: <R>(f: (ctx: never) => Promise<R>) => Promise<R> },
+    email: unknown,
+    args: { messageId: Id<"messages">; workId: string; confirm?: true },
+  ) =>
+    await t.run(
+      async (ctx: { runMutation: (f: never, a: never) => unknown }) => {
+        await ctx.runMutation((email as Watch).deliver.watch, args as never);
+      },
+    );
+
+  test("send stores the delivery job's id, and a retry stores a new one", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "x" },
+      { ok: true, providerId: "p2" },
+    ]);
+    const r = await send();
+    const first = (await get(r.messageId)).deliveryWorkId;
+    expect(typeof first).toBe("string");
+    await drain();
+    await t.mutation(email.send.retry, { messageId: r.messageId as never });
+    const second = (await get(r.messageId)).deliveryWorkId;
+    expect(typeof second).toBe("string");
+    expect(second).not.toBe(first);
+  });
+
+  test("leaves a settled message alone", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { send, get, drain } = await setup([{ ok: true, providerId: "p1" }]);
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m).toMatchObject({ status: "sent", providerId: "p1" });
+    expect(m.error).toBeUndefined();
+    expect(logged).not.toHaveBeenCalled();
+  });
+
+  test("fails a message whose job finished without settling it, after a confirming look", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { t, email, send, get, drain } = await setup([
+      { ok: true, providerId: "p1" },
+    ]);
+    const r = await send();
+    await drain();
+    const workId = (await get(r.messageId)).deliveryWorkId as string;
+    // As if `finish` had thrown both times: the job is over, the row is not.
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { status: "sending", providerId: undefined }),
+    );
+    await watch(t as never, email, { messageId: r.messageId, workId });
+    expect((await get(r.messageId)).status).toBe("sending");
+    await drain();
+    expect(await get(r.messageId)).toMatchObject({
+      status: "failed",
+      deliveryAmbiguous: true,
+      error: STUCK,
+    });
+    expect(logged).toHaveBeenCalledTimes(1);
+  });
+
+  test("reschedules while the job is still pending", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: true, providerId: "p1" },
+    ]);
+    const r = await send();
+    const workId = (await get(r.messageId)).deliveryWorkId as string;
+    const before = await pendingWatches(t);
+    await watch(t as never, email, { messageId: r.messageId, workId });
+    expect((await get(r.messageId)).status).toBe("queued");
+    // One more watchdog is due: the look rescheduled itself.
+    expect(await pendingWatches(t)).toBe(before + 1);
+    await drain();
+    expect(await get(r.messageId)).toMatchObject({
+      status: "sent",
+      providerId: "p1",
+    });
+    expect(await pendingWatches(t)).toBe(0);
+  });
+
+  test("stands down for a failed message, even one with no provider id", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "x" },
+    ]);
+    const r = await send();
+    await drain();
+    const m = await get(r.messageId);
+    expect(m).toMatchObject({ status: "failed", error: "x" });
+    expect(m.providerId).toBeUndefined();
+    await watch(t as never, email, {
+      messageId: r.messageId,
+      workId: m.deliveryWorkId as string,
+      confirm: true,
+    });
+    expect(await get(r.messageId)).toMatchObject({
+      status: "failed",
+      error: "x",
+    });
+    expect((await get(r.messageId)).deliveryAmbiguous).toBeUndefined();
+  });
+
+  test("stands down for a message in flight that carries a provider id", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: true, providerId: "p1" },
+    ]);
+    const r = await send();
+    await drain();
+    const workId = (await get(r.messageId)).deliveryWorkId as string;
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { status: "sending" }),
+    );
+    await watch(t as never, email, {
+      messageId: r.messageId,
+      workId,
+      confirm: true,
+    });
+    expect(await get(r.messageId)).toMatchObject({
+      status: "sending",
+      providerId: "p1",
+    });
+  });
+
+  test("a confirming look on a job that is not finished does not fail the message", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: true, providerId: "p1" },
+    ]);
+    const r = await send();
+    const workId = (await get(r.messageId)).deliveryWorkId as string;
+    await watch(t as never, email, {
+      messageId: r.messageId,
+      workId,
+      confirm: true,
+    });
+    expect((await get(r.messageId)).status).toBe("queued");
+    await drain();
+    expect((await get(r.messageId)).status).toBe("sent");
+  });
+
+  test("an earlier job's watchdog never touches a retried message", async () => {
+    const { t, email, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "x" },
+      { ok: true, providerId: "p2" },
+    ]);
+    const r = await send();
+    const oldWorkId = (await get(r.messageId)).deliveryWorkId as string;
+    await drain();
+    expect((await get(r.messageId)).status).toBe("failed");
+    await t.mutation(email.send.retry, { messageId: r.messageId as never });
+    await watch(t as never, email, {
+      messageId: r.messageId,
+      workId: oldWorkId,
+      confirm: true,
+    });
+    expect((await get(r.messageId)).status).toBe("queued");
+    await drain();
+    expect(await get(r.messageId)).toMatchObject({
+      status: "sent",
+      providerId: "p2",
+    });
+  });
+
+  test("a late successful finish upgrades a message the watchdog failed", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { t, email, send, get, drain } = await setup([
+      { ok: true, providerId: "p1" },
+    ]);
+    const r = await send();
+    await drain();
+    const workId = (await get(r.messageId)).deliveryWorkId as string;
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { status: "sending", providerId: undefined }),
+    );
+    await watch(t as never, email, {
+      messageId: r.messageId,
+      workId,
+      confirm: true,
+    });
+    expect((await get(r.messageId)).status).toBe("failed");
+    await t.run(async (ctx) => {
+      await ctx.runMutation((email as unknown as Watch).deliver.finish, {
+        workId,
+        context: { messageId: r.messageId },
+        result: { kind: "success", returnValue: { providerId: "p-late" } },
+      } as never);
+    });
+    const m = await get(r.messageId);
+    expect(m).toMatchObject({ status: "sent", providerId: "p-late" });
+    expect(m.error).toBeUndefined();
+    expect(m.deliveryAmbiguous).toBeUndefined();
+  });
+
+  test("the message view does not show the delivery job's id", async () => {
+    const { t, email, send } = await setup();
+    const r = await send();
+    const view = await t.query(email.queries.get, {
+      messageId: r.messageId as never,
+    });
+    expect(view).not.toBeNull();
+    expect(Object.keys(view as object)).not.toContain("deliveryWorkId");
   });
 });
