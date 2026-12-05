@@ -10,6 +10,7 @@ import {
 import { signUnsubToken } from "../../../src/shared/unsubToken.js";
 import { register } from "../../../src/test.js";
 import { api, internal } from "../_generated/api.js";
+import { mail } from "../email.js";
 import exampleSchema from "../schema.js";
 import { subscribers } from "./newsletter.js";
 
@@ -260,7 +261,7 @@ describe("newsletter guide: sendIssue", () => {
   });
 
   test("a suppressed address is dropped", async () => {
-    const { t, component, outbound, person, sendIssue, deliver } = setup();
+    const { t, outbound, person, sendIssue, deliver } = setup();
     await person("ann@example.org").mutation(
       api.guides.newsletter.setSubscribed,
       { on: true },
@@ -269,11 +270,9 @@ describe("newsletter guide: sendIssue", () => {
       api.guides.newsletter.setSubscribed,
       { on: true },
     );
+    // What an admin action of your app would call.
     await t.run(async (ctx) =>
-      ctx.runMutation(component.suppression.add, {
-        address: "bob@example.org",
-        reason: "manual",
-      }),
+      mail.suppressions.add(ctx, { address: "bob@example.org" }),
     );
 
     expect(await sendIssue()).toBe(2);
