@@ -174,3 +174,60 @@ describe("API reference coverage", () => {
     expect(quotes.filter((quote) => !code.includes(quote))).toEqual([]);
   });
 });
+
+const linkingDocs = raw(
+  import.meta.glob(["../../README.md", "../../docs/**/*.md"], {
+    query: "?raw",
+    import: "default",
+    eager: true,
+  }),
+);
+
+/** GitHub's heading slug: lower-case, anything but letters, digits, `-` and `_` dropped, spaces to `-`. */
+function slug(heading: string): string {
+  return heading
+    .toLowerCase()
+    .replace(/[^a-z0-9_\- ]/g, "")
+    .replace(/ /g, "-");
+}
+
+/** Resolve `target` against the directory of `from` (both `../../`-rooted glob keys). */
+function resolveLink(from: string, target: string): string {
+  const parts = from.split("/").slice(0, -1);
+  for (const part of target.split("/")) {
+    if (part === "..") parts.pop();
+    else if (part !== ".") parts.push(part);
+  }
+  return parts.join("/");
+}
+
+describe("links into the API reference", () => {
+  test("every reference link names an existing page and heading", () => {
+    const slugsByPage = new Map<string, Set<string>>();
+    for (const [path, text] of Object.entries(referencePages)) {
+      const slugs = new Set<string>();
+      for (const m of text.matchAll(/^#{2,3} `([^`]+)`$/gm)) {
+        slugs.add(slug(m[1] as string));
+      }
+      slugsByPage.set(path, slugs);
+    }
+    let checked = 0;
+    const broken: string[] = [];
+    for (const [path, text] of Object.entries(linkingDocs)) {
+      for (const m of text.matchAll(
+        /\]\(((?:\.\.?\/)*(?:[\w-]+\/)*reference\/[\w-]+\.md)#([^)\s]*)\)/g,
+      )) {
+        checked++;
+        const page = resolveLink(path, m[1] as string);
+        const slugs = slugsByPage.get(page);
+        if (slugs === undefined) {
+          broken.push(`${path}: no page ${m[1]}`);
+        } else if (!slugs.has(m[2] as string)) {
+          broken.push(`${path}: no heading for #${m[2]} in ${m[1]}`);
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(0);
+    expect(broken).toEqual([]);
+  });
+});

@@ -10,15 +10,15 @@ Every code block here is copied from [`example/convex/guides/supportDesk.ts`](..
 
 ## Before you start
 
-You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [What your app writes](../what-your-app-writes.md), [Inbound mail](../inbound.md), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
+You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and [`credentials`](../reference/hooks.md#credentials) callback, and a provider receiving mail for your domain (see [What your app writes](../what-your-app-writes.md), [Inbound mail](../inbound.md), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the six tables (the five below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server`, `internal` from `./_generated/api`, and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader`, `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the [`InboundForApp`](../reference/types.md#inboundforapp) type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the six tables (the five below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server`, `internal` from `./_generated/api`, and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader`, `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
 
 ## How it fits together
 
-- The component receives each message, parses and cleans it, resolves its thread, and calls your `onInbound` mutation with a `threadId`.
+- The component receives each message, parses and cleans it, resolves its thread, and calls your [`onInbound`](../reference/hooks.md#oninbound) mutation with a `threadId`.
 - Your `onInbound` mutation finds the ticket for that `threadId` (within the tenant) or opens one, and files the message on it.
-- An agent answers with `mail.send({ inReplyTo })`, which puts the reply in the same thread.
+- An agent answers with [`mail.send({ inReplyTo })`](../reference/sending.md#send), which puts the reply in the same thread.
 - When the customer answers, the answer arrives with the same `threadId`, and with a `parent` naming your reply, so it lands on the same ticket.
 
 Two kinds of state stay apart. A ticket's `open`, `pending` or `closed` status, and its assignee, are fields in your table. The component's `handled` and `unhandled` only say whether your `onInbound` mutation has processed a message: a handled message can belong to an open ticket, and closing a ticket changes nothing in the component.
@@ -241,7 +241,7 @@ A domain without a DMARC record never gets a pass. Mail from it is held before i
 
 ## Spam and held mail: handled or unhandled
 
-Returning `handled: false`, or throwing, keeps the component's copy `unhandled`. It shows in `listUnhandled`, `retryInbound` runs it through `onInbound` again, and `cleanup` never purges it: its body, attachments and row stay until someone acts. Your agents find it through the `supportHeld` row `fileSupportMail` writes, never through `listUnhandled`, which lists by the component's tenant. Mail that throws, or whose provider fetch failed, has no `supportHeld` row: leave it to your own operators, with the internal `unhandled` and `retry` from [Inbound mail](../inbound.md).
+Returning `handled: false`, or throwing, keeps the component's copy `unhandled`. It shows in [`listUnhandled`](../reference/inbound.md#listunhandled), [`retryInbound`](../reference/inbound.md#retryinbound) runs it through `onInbound` again, and [`cleanup`](../reference/housekeeping.md#cleanup) never purges it: its body, attachments and row stay until someone acts. Your agents find it through the `supportHeld` row `fileSupportMail` writes, never through `listUnhandled`, which lists by the component's tenant. Mail that throws, or whose provider fetch failed, has no `supportHeld` row: leave it to your own operators, with the internal `unhandled` and `retry` from [Inbound mail](../inbound.md).
 
 So use `handled: false` only for mail a person must look at. Here that is a new sender without a DMARC pass, which may well be a real customer.
 
@@ -251,7 +251,7 @@ The [`fileInbound` sample](../mailbox.md) in Build a mailbox returns `handled: f
 
 ## Auth and tenants
 
-The component's `get`, `inboundBody`, `attachmentUrl` and `listUnhandled` take bare ids or a tenant you pass, and the component has no notion of users. Your public functions decide who may see what. A `staff` table of your own and these helpers stand in for your own rules:
+The component's `get`, [`inboundBody`](../reference/inbound.md#inboundbody), [`attachmentUrl`](../reference/sending.md#attachmenturl) and `listUnhandled` take bare ids or a tenant you pass, and the component has no notion of users. Your public functions decide who may see what. A `staff` table of your own and these helpers stand in for your own rules:
 
 ```ts
 /** Who may work tickets, and for which tenant. Add it as `staff`. */
@@ -602,5 +602,5 @@ Admitting a message does not authenticate its sender. The ticket opens, but the 
 `cleanup` deletes the component's stored bodies and attachment files after its cut-off, and with `purge: true` handled messages too (see [Housekeeping](../housekeeping.md)). Your tickets and the text you stored stay, because they are in your tables.
 
 - A message over 256 KiB has no text in your table, so its body is gone once `cleanup` reaches it. Store what you need to keep.
-- `reply` answers `latestFromCustomer` through `mail.get`. After `purge` deletes that message, `reply` throws "the customer's message is gone". Keep the purge cut-off longer than a ticket stays open.
+- `reply` answers `latestFromCustomer` through [`mail.get`](../reference/sending.md#get). After `purge` deletes that message, `reply` throws "the customer's message is gone". Keep the purge cut-off longer than a ticket stays open.
 - A customer's answer to a purged message of yours gets no `parent` and may not join its thread (see Housekeeping), so it can open a new ticket instead of reopening the old one.

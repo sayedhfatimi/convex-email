@@ -2,7 +2,7 @@
 
 Someone asks whether a receipt reached the customer, or what became of a message sent months ago. Your staff open the message in your app and see every delivery event the provider reported for it, oldest first, long after the component has cleaned up.
 
-The key idea: the component keeps a message's status and event log for as long as you let it, and `cleanup({ purge: true })` deletes them. For a longer trail, copy each event into a table of your own as it arrives, in `onEvent`. Your app decides who may read that copy and for how long it is kept.
+The key idea: the component keeps a message's status and event log for as long as you let it, and [`cleanup({ purge: true })`](../reference/housekeeping.md#cleanup) deletes them. For a longer trail, copy each event into a table of your own as it arrives, in [`onEvent`](../reference/hooks.md#onevent). Your app decides who may read that copy and for how long it is kept.
 
 Every code block here is copied from [`example/convex/guides/auditTrail.ts`](../../example/convex/guides/auditTrail.ts), which `bun run check` type-checks against the component's real API.
 
@@ -10,13 +10,13 @@ Every code block here is copied from [`example/convex/guides/auditTrail.ts`](../
 
 You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client, and your provider's webhook route mounted, so delivery events arrive (see [What your app writes](../what-your-app-writes.md) and [Delivery events](../delivery-events.md)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vEventForApp` and the `SendInput` type come from `@sayedhfatimi/convex-email`, `v` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/auditTrail.ts`, add `auditedMessages`, `auditEvents` and `staff` to `defineSchema` under those names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader` and `GenericMutationCtx<DataModel>` is `MutationCtx` from `./_generated/server`).
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vEventForApp` and the [`SendInput`](../reference/types.md#sendinput) type come from `@sayedhfatimi/convex-email`, `v` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/auditTrail.ts`, add `auditedMessages`, `auditEvents` and `staff` to `defineSchema` under those names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader` and `GenericMutationCtx<DataModel>` is `MutationCtx` from `./_generated/server`).
 
 ## What the component keeps
 
 For each message it sends, the component keeps:
 
-- **The status.** One of the statuses in [Statuses](../sending.md#statuses). It only moves forward, so an event that arrives late cannot undo a later state. `mail.status` and `mail.get` return it.
+- **The status.** One of the statuses in [Statuses](../sending.md#statuses). It only moves forward, so an event that arrives late cannot undo a later state. [`mail.status`](../reference/sending.md#status) and [`mail.get`](../reference/sending.md#get) return it.
 - **The event log.** Every verified webhook event, normalized: `sent`, `delivered`, `delivery_delayed`, `bounced` (with `bounceType`), `complained`, `failed`, `rejected`. Redelivered events are stored once. `mail.get` returns the message with its events (type, `bounceType`, time and detail), up to 100 per message. See [Delivery events](../delivery-events.md).
 
 For inbound mail it also keeps the SPF, DKIM and DMARC verdicts, readable from `mail.get` as `verdicts` (see [Inbound mail](../inbound.md)).
@@ -35,7 +35,7 @@ How long it keeps them is up to your `cleanup` schedule (see [Housekeeping](../h
 
 ## How it fits together
 
-- Your code sends through `sendAudited`, which calls `mail.send` and writes a row of your own with the message id, its tenant and its subject.
+- Your code sends through `sendAudited`, which calls [`mail.send`](../reference/sending.md#send) and writes a row of your own with the message id, its tenant and its subject.
 - The provider reports an event. The component appends it to the message's log and then calls your `onEvent` mutation through a queue. That mutation copies the event, with the tenant from your row.
 - Staff open a message's timeline in your app. It merges the component's log, while the component still has the message, with your copies.
 - A purge deletes the component's rows. Yours stay until you delete them.
@@ -202,4 +202,4 @@ What matters here:
 - **Each event shows once.** While the component still has the message, most events are in both its log and your copy. The two are merged and de-duplicated by type and time, so two events of the same type at the same moment show as one.
 - **After a purge, your copies are the trail.** `mail.get` returns `null`, and the timeline shows what `recordEvent` copied. Events from before you set `onEvent` are not in it.
 
-For the message's current status, read `status` from `mail.get` while the component has the message. With tenants, pass `tenant` to `sendAudited` as you would to `mail.send` (see [Tenants](../tenants.md)). To keep inbound verdicts past a purge, copy what you need in `onInbound` the same way, as the [support desk](support-desk.md) does with its `verified` flag.
+For the message's current status, read `status` from `mail.get` while the component has the message. With tenants, pass `tenant` to `sendAudited` as you would to `mail.send` (see [Tenants](../tenants.md)). To keep inbound verdicts past a purge, copy what you need in [`onInbound`](../reference/hooks.md#oninbound) the same way, as the [support desk](support-desk.md) does with its `verified` flag.

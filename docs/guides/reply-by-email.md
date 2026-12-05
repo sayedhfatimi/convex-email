@@ -10,14 +10,14 @@ Every code block here is copied from [`example/convex/guides/replyByEmail.ts`](.
 
 ## Before you start
 
-You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for the domain you send notifications from (see [What your app writes](../what-your-app-writes.md), [Inbound mail](../inbound.md), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
+You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and [`credentials`](../reference/hooks.md#credentials) callback, and a provider receiving mail for the domain you send notifications from (see [What your app writes](../what-your-app-writes.md), [Inbound mail](../inbound.md), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/replyByEmail.ts`, add the tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericMutationCtx<DataModel>` is `MutationCtx` from `./_generated/server`, and `GenericId<"issueComments">` is `Id<"issueComments">`).
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the [`InboundForApp`](../reference/types.md#inboundforapp) type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/replyByEmail.ts`, add the tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericMutationCtx<DataModel>` is `MutationCtx` from `./_generated/server`, and `GenericId<"issueComments">` is `Id<"issueComments">`).
 
 ## How it fits together
 
 - When someone comments, the app sends each other member of the issue their own notification, with `tags` naming the issue and the member's user id.
-- The member presses reply. The answer comes back to the notification's address, and the component calls your `onInbound` mutation with a `parent`: the notification it answers, with the tags you set.
+- The member presses reply. The answer comes back to the notification's address, and the component calls your [`onInbound`](../reference/hooks.md#oninbound) mutation with a `parent`: the notification it answers, with the tags you set.
 - Your `onInbound` mutation checks that the reply came from the person the notification went to, finds the issue and the user from the tags, checks that the user may still comment there, cuts the quoted text off, and posts the rest as that user's comment.
 
 Nothing the sender wrote decides which issue the comment lands on or whose name it carries. Those come from the tags on your own outbound message.
@@ -322,9 +322,9 @@ The automatic-reply check reads the headers well-behaved autoresponders set. An 
 
 ## Mail you don't post: handled or unhandled
 
-Every reply `postReply` does not post is returned as `handled: true`, with a note saying why. The note is kept on the component's inbound row, and the component's copy is then handled, so the retention `cleanup` deletes it in time.
+Every reply `postReply` does not post is returned as `handled: true`, with a note saying why. The note is kept on the component's inbound row, and the component's copy is then handled, so the retention [`cleanup`](../reference/housekeeping.md#cleanup) deletes it in time.
 
-Returning `handled: false` instead would keep each ignored message `unhandled` until a person acts on it: it would show in `listUnhandled`, and `cleanup` would never purge it. The support-desk guide explains the trade-off in [Spam and held mail: handled or unhandled](support-desk.md#spam-and-held-mail-handled-or-unhandled). For replies to notifications, nobody needs to look at the ones that fail, so this guide drops them.
+Returning `handled: false` instead would keep each ignored message `unhandled` until a person acts on it: it would show in [`listUnhandled`](../reference/inbound.md#listunhandled), and `cleanup` would never purge it. The support-desk guide explains the trade-off in [Spam and held mail: handled or unhandled](support-desk.md#spam-and-held-mail-handled-or-unhandled). For replies to notifications, nobody needs to look at the ones that fail, so this guide drops them.
 
 A person whose reply was ignored hears nothing. If you want to tell them, email the address on their account, never the reply's `From`, and only after the checks that identify them have passed: answering an unauthenticated `From` sends your mail to whoever's address a forger used.
 
@@ -384,7 +384,7 @@ Mail from clients that send only HTML arrives with `text` derived from the HTML 
 
 A message whose text and HTML together are over 256 KiB arrives with `bodyByReference: true` and no `text`. A reply that large is almost always a long quoted thread or pasted content, so `postReply` ignores it.
 
-To post it anyway, read it in an action. In `postReply`, once the checks on `parent`, `senderWasRecipient`, DMARC and automatic replies have passed, schedule an internal action with the message id, the reply's `From` address (`m.from.address`), the tenant (`m.tenant`) and the user and issue ids from the tags, and return `handled: true`. The action reads the text with `mail.inboundBody(ctx, messageId)` and passes it to an internal mutation that runs it through `replyText` and `commentBody`, runs the checks on the user, the `From` against their current address, the issue's tenant and the issue again, since they can change in between, and then posts it.
+To post it anyway, read it in an action. In `postReply`, once the checks on `parent`, `senderWasRecipient`, DMARC and automatic replies have passed, schedule an internal action with the message id, the reply's `From` address (`m.from.address`), the tenant (`m.tenant`) and the user and issue ids from the tags, and return `handled: true`. The action reads the text with [`mail.inboundBody(ctx, messageId)`](../reference/inbound.md#inboundbody) and passes it to an internal mutation that runs it through `replyText` and `commentBody`, runs the checks on the user, the `From` against their current address, the issue's tenant and the issue again, since they can change in between, and then posts it.
 
 ## Retention
 
