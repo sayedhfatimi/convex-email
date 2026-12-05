@@ -3,15 +3,8 @@ import { describe, expect, test } from "vitest";
 
 const raw = (glob: Record<string, unknown>) => glob as Record<string, string>;
 
-const readme = raw(
-  import.meta.glob("../../README.md", {
-    query: "?raw",
-    import: "default",
-    eager: true,
-  }),
-);
-const guideDocs = raw(
-  import.meta.glob("../../docs/guides/*.md", {
+const docs = raw(
+  import.meta.glob(["../../README.md", "../../docs/**/*.md"], {
     query: "?raw",
     import: "default",
     eager: true,
@@ -43,6 +36,22 @@ const guideMap: Record<string, string> = {
 };
 
 const CONDENSED = "<!-- sample: condensed -->";
+/** Condensed blocks across README.md and docs/**; update when one is added or removed. */
+const CONDENSED_TOTAL = 3;
+
+/** Repo-relative path of a glob key, e.g. docs/guides/support-desk.md. */
+const repoPath = (path: string) => path.replace(/^(\.\.\/)+/, "");
+
+/** The source text a docs page's ts blocks are copied from, if it has one. */
+function sourceFor(path: string): string | undefined {
+  const rel = repoPath(path);
+  const guide = rel.match(/^docs\/guides\/([^/]+)\.md$/);
+  if (guide) {
+    const name = guideMap[guide[1] as string];
+    return name === undefined ? undefined : guideSources[`./guides/${name}.ts`];
+  }
+  return readmeSource;
+}
 
 /** Every ```ts block: its body, its opening fence line (1-based), and the line above it. */
 function tsBlocks(markdown: string) {
@@ -60,55 +69,48 @@ function tsBlocks(markdown: string) {
 }
 
 describe("documentation samples", () => {
-  test("every README ts block is copied verbatim from readmeExamples.ts", () => {
-    const text = Object.values(readme)[0] as string;
-    let markers = 0;
+  test("every docs ts block is copied verbatim from its source", () => {
     let checked = 0;
     const mismatched: string[] = [];
-    for (const block of tsBlocks(text)) {
-      if (block.prev === CONDENSED) {
-        markers++;
-        continue;
-      }
-      checked++;
-      if (!readmeSource.includes(block.body)) {
-        mismatched.push(`README.md:${block.line}`);
-      }
-    }
-    expect(markers).toBe(3);
-    expect(text.split("\n").filter((l) => l === CONDENSED).length).toBe(3);
-    expect(checked).toBeGreaterThanOrEqual(24);
-    expect(mismatched).toEqual([]);
-  });
-
-  test("every guide ts block is copied verbatim from its .ts", () => {
-    let guides = 0;
-    let checked = 0;
-    const mismatched: string[] = [];
-    for (const [path, text] of Object.entries(guideDocs)) {
-      const file = path.split("/").pop() as string;
-      const name = file.replace(/\.md$/, "");
-      const blocks = tsBlocks(text);
-      if (blocks.length === 0) continue;
-      const source = guideMap[name];
-      const code =
-        source === undefined
-          ? undefined
-          : guideSources[`./guides/${source}.ts`];
-      if (code === undefined) {
-        mismatched.push(`docs/guides/${file}: no source mapped`);
-        continue;
-      }
-      guides++;
-      for (const block of blocks) {
+    for (const [path, text] of Object.entries(docs)) {
+      const source = sourceFor(path);
+      if (source === undefined) continue; // reported by the "has a source" test
+      for (const block of tsBlocks(text)) {
+        if (block.prev === CONDENSED) continue;
         checked++;
-        if (!code.includes(block.body)) {
-          mismatched.push(`docs/guides/${file}:${block.line}`);
+        if (!source.includes(block.body)) {
+          mismatched.push(`${repoPath(path)}:${block.line}`);
         }
       }
     }
-    expect(guides).toBeGreaterThanOrEqual(4);
-    expect(checked).toBeGreaterThanOrEqual(23);
+    expect(checked).toBeGreaterThanOrEqual(47);
     expect(mismatched).toEqual([]);
+  });
+
+  test("every docs file with ts blocks has a source", () => {
+    const unmapped = Object.entries(docs)
+      .filter(
+        ([path, text]) =>
+          tsBlocks(text).length > 0 && sourceFor(path) === undefined,
+      )
+      .map(([path]) => repoPath(path));
+    expect(unmapped).toEqual([]);
+  });
+
+  test("condensed markers", () => {
+    let total = 0;
+    const misplaced: string[] = [];
+    for (const [path, text] of Object.entries(docs)) {
+      const lines = text.split("\n");
+      lines.forEach((l, i) => {
+        if (l !== CONDENSED) return;
+        total++;
+        if (lines[i + 1] !== "```ts") {
+          misplaced.push(`${repoPath(path)}:${i + 1}`);
+        }
+      });
+    }
+    expect(misplaced).toEqual([]);
+    expect(total).toBe(CONDENSED_TOTAL);
   });
 });
