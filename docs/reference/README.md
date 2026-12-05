@@ -46,8 +46,8 @@ Each method of `Email` takes a Convex `ctx` as its first argument, except the tw
 ## Conventions
 
 - Ids are strings. `MessageId`, `AttachmentId` and `InboundId` are all `string`, and you store them as such.
-- Times are epoch milliseconds, as numbers, in arguments and in returned values. Durations such as `olderThanMs` are milliseconds too.
-- Addresses are normalised as stored: the bare address, lower-cased, with any display name and angle brackets removed. Pass them in any form; compare them in that form.
+- The time fields on returned messages (`createdAt`, `updatedAt`) and inbound rows (`receivedAt`) are numbers of epoch milliseconds. Durations such as `olderThanMs` are milliseconds too.
+- Address handling differs by entry, so each entry states its own. Addresses given to `suppressions.*` and `unsubscribes.*` are reduced to the bare, lower-cased address (display name and angle brackets removed) before they are stored or matched; so are the `to`, `cc` and `bcc` addresses of an outbound message. An outbound message's `from` is stored as given, trimmed.
 - The `tenant` option of `EmailOptions` is the default tenant for calls that do not pass one; each entry says how its own `tenant` argument behaves.
 
 ## Entry format
