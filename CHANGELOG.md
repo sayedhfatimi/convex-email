@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.10 — 2026-12-05
+
+No change to the published package's API or behaviour.
+
+### Added
+
+- An [API reference](https://github.com/sayedhfatimi/convex-email/tree/main/docs/reference) for every public export, published at [convex-email.dev/reference](https://convex-email.dev/reference/): the `Email` client, mounting, sending, inbound mail, suppressions and unsubscribes, HTTP handlers, hooks and callbacks, housekeeping, types and validators, and testing. Each entry gives its signature, parameters, return value, errors, behaviour, the version it arrived in, an example and related entries.
+- Checks that keep the reference true: every name exported from every `package.json` subpath has an entry and every entry names an export; documented signatures are type-checked against the real `Email` members; every reference sample matches its source in `example/convex`; every quoted error message occurs in `src/`; and every link into or between reference pages resolves to a real heading.
+
+### Changed
+
+- The topic pages and guides link their first mention of an export to its reference entry.
+- More tests (758 → 765).
+
 ## 0.1.9 — 2026-12-05
 
 No change to the published package's API or behaviour.
