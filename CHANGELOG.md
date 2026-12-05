@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.9 — unreleased
+
+No change to the published package's API or behaviour.
+
+### Changed
+
+- The documentation moved out of the README into pages under [`docs/`](https://github.com/sayedhfatimi/convex-email/tree/main/docs) (get started, sending, inbound mail, delivery events, tenants, security, housekeeping and more), published at [convex-email.dev](https://convex-email.dev). The README is now a short front door that links to them, and the pages stay plain markdown, readable on GitHub.
+- The npm package's homepage is [convex-email.dev](https://convex-email.dev).
+- The live demo moved to [demo.convex-email.dev](https://demo.convex-email.dev).
+- The sample check covers every page under `docs/`, not only the README and the guides: each `ts` block must match its source in `example/convex`.
+- More tests (742 → 758).
+
+### Added
+
+- Two guides, each with a type-checked sample under `example/convex/guides/`: [Send a newsletter](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/newsletter.md) (your app keeps the subscriber list; the component sends on the bulk lane and keeps opt-outs) and [Keep a delivery audit trail](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/audit-trail.md) (your app copies each event in `onEvent`, so the trail outlives `cleanup({ purge: true })`).
+
 ## 0.1.8 — 2026-12-04
 
 No change to the published package's API or behaviour.
