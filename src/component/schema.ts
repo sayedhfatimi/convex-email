@@ -101,6 +101,12 @@ export default defineSchema({
      * after an earlier ambiguous attempt, meaning a duplicate may exist.
      */
     deliveryAmbiguous: v.optional(v.literal(true)),
+    /**
+     * Outbound only: the Workpool job of the current delivery attempt. Its
+     * watchdog (`deliver.watch`) acts only while this still names its job, so
+     * the watchdog of a job that `retrySend` replaced stands down.
+     */
+    deliveryWorkId: v.optional(v.string()),
     /** Recipients dropped by suppression or an unsubscribe, normalised. */
     suppressedRecipients: v.array(v.string()),
     /**
