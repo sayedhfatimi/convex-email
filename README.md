@@ -17,7 +17,7 @@ Send **and receive** email in [Convex](https://convex.dev), on Resend or Amazon 
 
 Live demo: [demo.convex-email.dev](https://demo.convex-email.dev) is a public inbox: email it and watch your message arrive, parsed and verified, grouped into tickets by thread. It also sends to Resend's test addresses. Its source is [convex-email-demo](https://github.com/sayedhfatimi/convex-email-demo).
 
-Guides: [build a support desk, reply-by-email and a team inbox per tenant](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/README.md).
+Guides: [build a support desk, reply-by-email, a team inbox per tenant, forwarding to a person, a newsletter and a delivery audit trail](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/README.md).
 
 ## Why convex-email
 
@@ -78,7 +78,7 @@ export default app;
 Everything is at [convex-email.dev](https://convex-email.dev/), and the same pages are in [`docs/`](https://github.com/sayedhfatimi/convex-email/tree/main/docs).
 
 - [Get started](https://convex-email.dev/get-started/): install, a provider, test mode.
-- [Guides](https://convex-email.dev/guides/): a support desk, reply-by-email, a team inbox per tenant, and forwarding to a person.
+- [Guides](https://convex-email.dev/guides/): a support desk, reply-by-email, a team inbox per tenant, forwarding to a person, a newsletter, and a delivery audit trail.
 - [Sending](https://convex-email.dev/sending/): `mail.send`, attachments, statuses.
 - [Inbound mail](https://convex-email.dev/inbound/): parsing, threading, verdicts, purge and forward.
 - [Providers](https://convex-email.dev/providers/): what Resend and SES each support, and moving between them.
