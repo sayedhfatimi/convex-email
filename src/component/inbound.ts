@@ -282,7 +282,9 @@ async function enqueueProcess(
 
 /**
  * Record an inbound notification and queue its processing. A second
- * notification for the same `(tenant, provider, providerId)` is a no-op.
+ * notification for the same `(tenant, provider, providerId)` is a no-op, and
+ * so is one with no tenant for a row that took its tenant from the message it
+ * answers: only a row that arrived with no tenant adopts one.
  */
 export const accept = internalMutation({
   args: {
@@ -302,6 +304,18 @@ export const accept = internalMutation({
       )
       .first();
     if (seen) return { created: false };
+    if (tenant === undefined) {
+      const adopted = await ctx.db
+        .query("inbound")
+        .withIndex("by_provider_providerId_tenantAdopted", (q) =>
+          q
+            .eq("provider", provider)
+            .eq("providerId", notification.providerId)
+            .eq("tenantAdopted", true),
+        )
+        .first();
+      if (adopted) return { created: false };
+    }
     const inboundId = await ctx.db.insert("inbound", {
       provider,
       providerId: notification.providerId,

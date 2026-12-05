@@ -242,6 +242,12 @@ export default defineSchema({
       "provider",
       "providerId",
     ])
+    /** `accept`: a no-tenant redelivery of mail that adopted a tenant. */
+    .index("by_provider_providerId_tenantAdopted", [
+      "provider",
+      "providerId",
+      "tenantAdopted",
+    ])
     .index("by_tenant_state", ["tenant", "state"])
     /** `purge.inbound`: every row that points at a message. */
     .index("by_messageId", ["messageId"]),
