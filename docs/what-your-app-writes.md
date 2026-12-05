@@ -33,7 +33,7 @@ export const mail = new Email(components.email, {
   // Mail only really leaves for the allowlist until EMAIL_LIVE=true.
   testMode: process.env.EMAIL_LIVE !== "true",
   testAllowlist: ["me@example.com"],
-  resend: { ownDomains: ["example.com"] }, // Resend inbound only, see below
+  resend: { ownDomains: ["example.com"] }, // Resend inbound only: see Resend set-up
   unsubscribe: { url: `${process.env.CONVEX_SITE_URL}/email/unsubscribe` },
 });
 
