@@ -233,6 +233,35 @@ describe("audit-trail guide: recordEvent", () => {
     ).toEqual([]);
   });
 
+  test("recordEvent copies the tenant from the app's row", async () => {
+    const { t } = await setup();
+    const messageId = await t.run(async (ctx) =>
+      sendAudited(ctx, {
+        tenant: "acme",
+        from: "Shop <shop@example.com>",
+        to: "customer@example.org",
+        subject: "Your receipt",
+        text: "Thanks for your order.",
+      }),
+    );
+    // What `onEvent` receives: no tenant on the event.
+    await t.mutation(internal.guides.auditTrail.recordEvent, {
+      messageId,
+      type: "delivered",
+      at: 2_000,
+      tags: {},
+    });
+    expect(
+      await t.run(async (ctx) => ctx.db.query("auditEvents").collect()),
+    ).toEqual([
+      expect.objectContaining({
+        tenant: "acme",
+        messageId,
+        type: "delivered",
+      }),
+    ]);
+  });
+
   test("recordEvent rows survive a purge", async () => {
     const { t, ann, inComponent, sendReceipt, webhook } = await setup();
     const { messageId, rowId } = await sendReceipt();
