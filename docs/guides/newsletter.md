@@ -2,7 +2,7 @@
 
 People subscribe on your settings page, you write an issue, and every subscriber gets their own copy. Anyone can leave with one click from their mail client, and an address that bounces hard or complains stops getting mail.
 
-The key idea: your app owns the list, and the component owns delivery and opt-outs. Who is subscribed is a table of your own, changed only by the person it belongs to. The component sends each issue on its own lane, adds the one-click unsubscribe link, and drops any address that has opted out or is suppressed, whatever your table says.
+The key idea: your app owns the list, and the component owns delivery and opt-outs. Who is subscribed is a table of your own, changed only by the person it belongs to. The component sends each issue on its own lane, adds the one-click unsubscribe headers (`List-Unsubscribe` and `List-Unsubscribe-Post`), and drops any address that has opted out or is suppressed, whatever your table says.
 
 Every code block here is copied from [`example/convex/guides/newsletter.ts`](../../example/convex/guides/newsletter.ts), which `bun run check` type-checks against the component's real API.
 
