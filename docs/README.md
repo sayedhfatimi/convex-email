@@ -19,6 +19,20 @@ These are the pages of the convex-email documentation. They are plain markdown, 
 - [Tenants](tenants.md): one deployment serving several customers.
 - [Housekeeping](housekeeping.md): `cleanup` and `purge`.
 
+## API reference
+
+- [API reference](reference/README.md): what is public, which `ctx` each method takes, and the entry format.
+- [Email client](reference/email-client.md): the `Email` constructor and every option.
+- [Mounting](reference/mounting.md): `convex.config` and `ComponentApi`.
+- [Sending](reference/sending.md): `send`, `forward`, `retrySend`, `status`, `get`, attachments.
+- [Inbound](reference/inbound.md): `listUnhandled`, `retryInbound`, `purgeInbound`, `inboundBody`, `receiveRaw`.
+- [Suppressions and unsubscribes](reference/suppressions-and-unsubscribes.md): `suppressions.*` and `unsubscribes.*`.
+- [HTTP handlers](reference/http-handlers.md): `webhookHandler`, `handleWebhook`, `unsubscribeHandler`.
+- [Hooks and callbacks](reference/hooks.md): `credentials`, `onInbound`, `onEvent`, `onUnsubscribe`.
+- [Housekeeping](reference/housekeeping.md): `cleanup`.
+- [Types and validators](reference/types.md): every exported type and validator.
+- [Testing](reference/testing.md): the `@sayedhfatimi/convex-email/test` helper.
+
 ## Guides
 
 - [Guides](guides/README.md): a support desk, reply-by-email, a team inbox per tenant, forwarding to a person, a newsletter, and a delivery audit trail.

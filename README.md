@@ -82,6 +82,7 @@ Everything is at [convex-email.dev](https://convex-email.dev/), and the same pag
 - [Sending](https://convex-email.dev/sending/): `mail.send`, attachments, statuses.
 - [Inbound mail](https://convex-email.dev/inbound/): parsing, threading, verdicts, purge and forward.
 - [Providers](https://convex-email.dev/providers/): what Resend and SES each support, and moving between them.
+- [Reference](https://convex-email.dev/reference/): every public method, option, type and validator, with its signature, arguments, return value and errors.
 
 <!-- END: Include on https://convex.dev/components -->
 

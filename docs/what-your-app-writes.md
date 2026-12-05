@@ -1,6 +1,6 @@
 # What your app writes
 
-This page shows the two files your app writes to use the component: the `Email` client and the `credentials` callback, with the pieces around them.
+This page shows the two files your app writes to use the component: the [`Email`](reference/email-client.md#email) client and the [`credentials`](reference/hooks.md#credentials) callback, with the pieces around them.
 
 The example app in [`example/convex`](../example/convex) is the working version of the next two files (shown here slightly condensed), and every other sample in these docs is copied from [`example/convex/readmeExamples.ts`](../example/convex/readmeExamples.ts). Both are type-checked against the real API by `bun run check`.
 
@@ -154,7 +154,7 @@ export default http;
 
 The webhook URLs are on your deployment's HTTP actions domain (`https://<deployment>.convex.site/email/webhook/resend`).
 
-To filter or route requests yourself (for example when the provider account is shared with other apps), call `mail.handleWebhook(ctx, request, provider)` from your own `httpAction`; pass `{ tenant }` as the fourth argument to scope the event to a tenant. `tenant` also selects which webhook secret verifies the request, so it must come from your app (for example from the route), never from the request body or headers. Read the body for your own check with `request.clone()`, because a body can be read only once.
+To filter or route requests yourself (for example when the provider account is shared with other apps), call [`mail.handleWebhook(ctx, request, provider)`](reference/http-handlers.md#handlewebhook) from your own `httpAction`; pass `{ tenant }` as the fourth argument to scope the event to a tenant. `tenant` also selects which webhook secret verifies the request, so it must come from your app (for example from the route), never from the request body or headers. Read the body for your own check with `request.clone()`, because a body can be read only once.
 
 ```ts
 /**

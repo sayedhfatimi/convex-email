@@ -2,7 +2,7 @@
 
 This page explains how credentials reach the component and what the component keeps and does not keep.
 
-The `credentials` callback is an `internalAction` of yours. The component calls it with `{ provider, tenant, purpose }` every time it needs a secret (`send`, `fetchInbound`, `verifyWebhook`, `unsubscribe`), uses the result in memory, and discards it. No API key, AWS secret, webhook secret or unsubscribe secret is written to a table, a log line or an error message. What the component stores is a function handle for your callback (a reference, not a secret).
+The [`credentials`](reference/hooks.md#credentials) callback is an `internalAction` of yours. The component calls it with `{ provider, tenant, purpose }` every time it needs a secret (`send`, `fetchInbound`, `verifyWebhook`, `unsubscribe`), uses the result in memory, and discards it. No API key, AWS secret, webhook secret or unsubscribe secret is written to a table, a log line or an error message. What the component stores is a function handle for your callback (a reference, not a secret).
 
 For one set of credentials from environment variables, see `email.ts` in [What your app writes](what-your-app-writes.md). For per-tenant secrets, look them up by tenant:
 
@@ -61,7 +61,7 @@ export const tenantCredentials = internalAction({
 
 Throw for a tenant you do not know: a message whose credentials cannot be fetched is recorded as `failed`, and a webhook for it gets a 500 and is not stored (the provider retries it).
 
-**Your app authorises reads.** The component has no notion of users. `status`, `get`, `inboundBody` and `attachmentUrl` take bare ids, so anything you expose to a client must first check that the id belongs to the caller (and tenant) in your own tables. Take the id of your own row, as `rowOfCaller` does, not a message id:
+**Your app authorises reads.** The component has no notion of users. [`status`](reference/sending.md#status), [`get`](reference/sending.md#get), [`inboundBody`](reference/inbound.md#inboundbody) and [`attachmentUrl`](reference/sending.md#attachmenturl) take bare ids, so anything you expose to a client must first check that the id belongs to the caller (and tenant) in your own tables. Take the id of your own row, as `rowOfCaller` does, not a message id:
 
 ```ts
 /** A message's status, reached through the caller's own row for it. */

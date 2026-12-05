@@ -2,9 +2,9 @@
 
 This page covers delivery events and what the component does with them: suppression and unsubscribe.
 
-Each webhook is verified, parsed into normalized events and appended to the message's event log: `sent`, `delivered`, `delivery_delayed`, `bounced` (with `bounceType`: `hard`, `soft` or `undetermined`), `complained`, `failed`, `rejected`. Duplicates (providers redeliver) are ignored. An event for a message this component did not send, for example from another product on a shared Resend account, is stored as an orphan and otherwise ignored. An event that arrives before the send is recorded (a fast provider can report one before the component stores its provider id) is held the same way and applied once the send is recorded, from the tenant's own route or an account-level one. Orphan events stay until `cleanup` runs with `purge: true`, which removes those older than its cut-off. Use a cut-off of hours or more, not minutes: an early event waits as an orphan until its send is recorded, and a short cut-off could purge it first.
+Each webhook is verified, parsed into normalized events and appended to the message's event log: `sent`, `delivered`, `delivery_delayed`, `bounced` (with `bounceType`: `hard`, `soft` or `undetermined`), `complained`, `failed`, `rejected`. Duplicates (providers redeliver) are ignored. An event for a message this component did not send, for example from another product on a shared Resend account, is stored as an orphan and otherwise ignored. An event that arrives before the send is recorded (a fast provider can report one before the component stores its provider id) is held the same way and applied once the send is recorded, from the tenant's own route or an account-level one. Orphan events stay until [`cleanup`](reference/housekeeping.md#cleanup) runs with `purge: true`, which removes those older than its cut-off. Use a cut-off of hours or more, not minutes: an early event waits as an orphan until its send is recorded, and a short cut-off could purge it first.
 
-`onEvent` is called through a queue for each event that matched a message (not for orphans; for an early event, once it is applied), so a slow handler never blocks the webhook:
+[`onEvent`](reference/hooks.md#onevent) is called through a queue for each event that matched a message (not for orphans; for an early event, once it is applied), so a slow handler never blocks the webhook:
 
 ```ts
 export const onEvent = internalMutation({
@@ -33,11 +33,11 @@ export const unsuppress = internalMutation({
 });
 ```
 
-`mail.suppressions.add` adds one by hand.
+[`mail.suppressions.add`](reference/suppressions-and-unsubscribes.md#suppressionsadd) adds one by hand.
 
 ## Unsubscribe
 
-Send with a `category` and, if you configured `unsubscribe: { url, mailto? }`, the message carries `List-Unsubscribe` (your URL with a signed token `t`, plus a `mailto:` when set) and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. The token is signed with the `unsubscribeSecret` from your credentials callback, which is asked with `{ provider: null, tenant, purpose: "unsubscribe" }` both when signing and when checking a link, so links survive a provider cutover. The token names the tenant, address and category. The URL and `mailto` are those configured when the message was sent. A bulk send with a category and no `unsubscribe` option is rejected; on the transactional stream the header is simply left off.
+Send with a `category` and, if you configured the [`unsubscribe`](reference/email-client.md#unsubscribe) option (`{ url, mailto? }`), the message carries `List-Unsubscribe` (your URL with a signed token `t`, plus a `mailto:` when set) and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. The token is signed with the `unsubscribeSecret` from your [`credentials`](reference/hooks.md#credentials) callback, which is asked with `{ provider: null, tenant, purpose: "unsubscribe" }` both when signing and when checking a link, so links survive a provider cutover. The token names the tenant, address and category. The URL and `mailto` are those configured when the message was sent. A bulk send with a category and no `unsubscribe` option is rejected; on the transactional stream the header is simply left off.
 
 ```ts
 /**
@@ -58,7 +58,7 @@ export const sendNewsletter = internalMutation({
 });
 ```
 
-How `unsubscribeHandler` behaves:
+How [`unsubscribeHandler`](reference/http-handlers.md#unsubscribehandler) behaves:
 
 - **POST** is the RFC 8058 one-click path used by mail clients. It records the unsubscribe and answers `200 ok`, or `400` for a bad link. The token is read from the query string or from a form field `t`.
 - **GET** never records anything (link scanners fetch GETs). With `redirectTo` it redirects to your page with `t`, `category` and `ok` (`ok=1`, or `ok=0` for a bad link) appended; your page should send `Referrer-Policy: no-referrer`, show a confirm button and POST `t` back to the unsubscribe route. Without `redirectTo` it serves a built-in page with one confirm button that posts the token back.
@@ -85,7 +85,7 @@ export const resubscribe = internalMutation({
 });
 ```
 
-When a recipient's one-click unsubscribe stores a new opt-out, the component can tell your app, so a preference you keep yourself stays in step. Set `onUnsubscribe` in the `Email` options to an `internalMutation` that takes `vUnsubscribeForApp` (`{ tenant?, address, category, at }`: `address` is normalised as stored, `at` is when the opt-out was stored in epoch milliseconds, and `tenant` is the verified token's tenant, present only when there is one):
+When a recipient's one-click unsubscribe stores a new opt-out, the component can tell your app, so a preference you keep yourself stays in step. Set [`onUnsubscribe`](reference/hooks.md#onunsubscribe) in the `Email` options to an `internalMutation` that takes `vUnsubscribeForApp`, the validator for [`UnsubscribeForApp`](reference/types.md#unsubscribeforapp) (`tenant` is the verified token's tenant, present only when there is one):
 
 ```ts
 /** Your table: add it to `defineSchema` in `convex/schema.ts` as `notificationPreferences`. */
@@ -144,7 +144,7 @@ export const setNewsletter = mutation({
 ```
 
 - **When it is called:** after a POST to `unsubscribeHandler` stores a new opt-out, once per stored opt-out: after a re-subscribe, a later one-click unsubscribe calls it again. It runs later, from a queue, so a slow or failing handler never delays the unsubscribe response and never undoes the stored opt-out.
-- **When it is not called:** a repeat POST for an address already opted out of that category, a GET (which records nothing), a bad or forged link, and anything you do through `mail.unsubscribes.set`, in either direction, so there is no echo loop.
+- **When it is not called:** a repeat POST for an address already opted out of that category, a GET (which records nothing), a bad or forged link, and anything you do through [`mail.unsubscribes.set`](reference/suppressions-and-unsubscribes.md#unsubscribesset), in either direction, so there is no echo loop.
 - **Tenants:** with tenants, key your own table by (tenant, address) and pass `tenant` to `unsubscribes.set`.
-- **Not replayed:** opt-outs stored before you configured `onUnsubscribe` do not call it. To backfill, walk your addresses with `mail.unsubscribes.list` once.
-- Inbound `mailto:` unsubscribes arrive as ordinary inbound mail for `onInbound`, and suppressions (bounces and complaints) are reported by `onEvent`; neither calls `onUnsubscribe`.
+- **Not replayed:** opt-outs stored before you configured `onUnsubscribe` do not call it. To backfill, walk your addresses with [`mail.unsubscribes.list`](reference/suppressions-and-unsubscribes.md#unsubscribeslist) once.
+- Inbound `mailto:` unsubscribes arrive as ordinary inbound mail for [`onInbound`](reference/hooks.md#oninbound), and suppressions (bounces and complaints) are reported by `onEvent`; neither calls `onUnsubscribe`.
