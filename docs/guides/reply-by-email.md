@@ -4,13 +4,13 @@ Your app emails people when something happens, here a new comment on an issue. T
 
 This guide is about doing that safely. Anyone can send your app an email that looks like a reply, with any `From` they like, so the reply is posted only when the component shows it answers a notification you sent to that person, and only as the user the notification names.
 
-The live demo at [convex-email.dev](https://convex-email.dev) shows the receiving side of the component: incoming mail, grouped by thread.
+The live demo at [demo.convex-email.dev](https://demo.convex-email.dev) shows the receiving side of the component: incoming mail, grouped by thread.
 
 Every code block here is copied from [`example/convex/guides/replyByEmail.ts`](../../example/convex/guides/replyByEmail.ts), which `bun run check` type-checks against the component's real API.
 
 ## Before you start
 
-You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for the domain you send notifications from (see [What your app writes](../../README.md#what-your-app-writes), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
+You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for the domain you send notifications from (see [What your app writes](../what-your-app-writes.md), [Inbound mail](../inbound.md), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
 
 In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/replyByEmail.ts`, add the tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericMutationCtx<DataModel>` is `MutationCtx` from `./_generated/server`, and `GenericId<"issueComments">` is `Id<"issueComments">`).
 
@@ -218,13 +218,13 @@ What matters in the `send`:
 
 - **One message per recipient.** The component sets `senderWasRecipient` when the reply's `From` is one of the notification's recipients. With one recipient per message, the tags name the only person who can pass that check. Sent to several people at once, any of them could answer and post as the user the tags name.
 - **`tags`** are stored with the message and come back as `parent.tags` on a reply. Keep them to ids: keys start with a letter, values match `[A-Za-z0-9_-]{1,256}` (Convex ids do), and the `cx_` prefix is reserved. They are also sent to the provider as its own message tags, so keep secrets and personal data out of them.
-- **`tenant`** is the issue's tenant. On one shared Resend account mounted with one account-level route, a reply arrives with no tenant and takes the notification's tenant when its sender was a recipient (`tenantAdopted`); see [Tenants](../../README.md#tenants). With per-tenant routes (each tenant its own provider account, or its own SES SNS subscription), it arrives in the route's tenant. An app with one tenant per deployment (`tenant` in the `Email` options) stores issues without a tenant; its notifications, and the replies to them, are in that default tenant.
+- **`tenant`** is the issue's tenant. On one shared Resend account mounted with one account-level route, a reply arrives with no tenant and takes the notification's tenant when its sender was a recipient (`tenantAdopted`); see [Tenants](../tenants.md). With per-tenant routes (each tenant its own provider account, or its own SES SNS subscription), it arrives in the route's tenant. An app with one tenant per deployment (`tenant` in the `Email` options) stores issues without a tenant; its notifications, and the replies to them, are in that default tenant.
 - **`Auto-Submitted: auto-generated`** asks autoresponders not to answer the notification.
 - **The marker line** at the top of the text marks where the quoted notification starts in a reply (see below).
 
 Replies go to the `From` address unless you set `replyTo`. Either way that address must be on a domain you receive mail for (for Resend, listed in `resend.ownDomains`).
 
-`send` only queues each message; delivery happens in the background. While the component is in test mode, only allowlisted addresses really receive them. Each `send` is a call into the component inside your mutation, and `postComment` notifies at most 100 members; for larger issues, send from a scheduled function in batches instead. To let people turn notifications off, add a `category` and configure [unsubscribe links](../../README.md#unsubscribe).
+`send` only queues each message; delivery happens in the background. While the component is in test mode, only allowlisted addresses really receive them. Each `send` is a call into the component inside your mutation, and `postComment` notifies at most 100 members; for larger issues, send from a scheduled function in batches instead. To let people turn notifications off, add a `category` and configure [unsubscribe links](../delivery-events.md#unsubscribe).
 
 ## Receiving the reply
 
@@ -309,14 +309,14 @@ The checks, in order, and why each one is there:
 - **`parent.senderWasRecipient`.** A notification's Message-ID is not a secret: it is in every copy of the notification, and anyone who sees a forwarded copy, or guesses it, can cite it. `senderWasRecipient` is `true` only when the reply's `From` is one of the notification's recipients, so a stranger citing the Message-ID is ignored. The component also gives a stranger no tenant from it.
 - **`verdicts.dmarc === "pass"`.** `From` is just a header the sender writes; `senderWasRecipient` compares addresses and authenticates nothing. A DMARC pass means the sender's domain vouches for the `From` address. Without it, anyone who knows a member's address could post as them.
 - **Not an automatic reply.** An out-of-office reply passes every other check. Posted, it would notify the other members, whose own out-of-office replies would be posted in turn.
-- **Not truncated.** The component marks a message `truncated` when it cut something to fit its limits (see Limits in [Inbound mail](../../README.md#inbound-mail)), and headers past its cap are dropped: an `Auto-Submitted` header among them would be lost, and `isAutomatic` would miss it. A person's reply is rarely that large, so a truncated one is ignored.
+- **Not truncated.** The component marks a message `truncated` when it cut something to fit its limits (see Limits in [Inbound mail](../inbound.md)), and headers past its cap are dropped: an `Auto-Submitted` header among them would be lost, and `isAutomatic` would miss it. A person's reply is rarely that large, so a truncated one is ignored.
 - **Inline text.** See [Large replies](#large-replies).
 - **The user and the issue from the tags,** with `normalizeId`, since a tag is a plain string. The comment is posted as the user the tag names, never as whoever the `From` claims to be.
 - **The user's current address.** The notification went to the address the user had when it was sent. If they have changed it since, whoever now holds the old address could otherwise still post as them. The comparison expects `users.email` to be a bare address, without a display name; both sides are lower-cased.
 - **The issue's tenant.** A reply is in the tenant of the notification it answers, so it must match the issue's. An issue stored without a tenant is in the `tenant` set in your `Email` options (`mail.options.tenant`, `undefined` when you set none), as the component treats a send without one, so that is what the reply's tenant is compared with.
 - **The same rule as the app:** the issue may have been locked, or the user removed from it, since the notification went out.
 
-A DMARC pass authenticates the domain, not the mailbox: it does not stop a domain that lets its own users send as each other. A domain with no DMARC record never gets a pass, so its users' replies are ignored; tell them to comment in the app. If the component recorded no verdicts for a message (see Verdicts in [Inbound mail](../../README.md#inbound-mail)), it never gets a pass either.
+A DMARC pass authenticates the domain, not the mailbox: it does not stop a domain that lets its own users send as each other. A domain with no DMARC record never gets a pass, so its users' replies are ignored; tell them to comment in the app. If the component recorded no verdicts for a message (see Verdicts in [Inbound mail](../inbound.md)), it never gets a pass either.
 
 The automatic-reply check reads the headers well-behaved autoresponders set. An autoresponder that sets none still gets through, so keep the notification's own `Auto-Submitted` header, which most autoresponders respect.
 
@@ -388,6 +388,6 @@ To post it anyway, read it in an action. In `postReply`, once the checks on `par
 
 ## Retention
 
-`cleanup` with `purge: true` deletes handled inbound mail and old outbound messages, notifications included (see [Housekeeping](../../README.md#housekeeping)). A reply to a purged notification gets no `parent`, and on a shared Resend account no tenant, so `postReply` ignores it. Keep the purge cut-off longer than people take to answer a notification.
+`cleanup` with `purge: true` deletes handled inbound mail and old outbound messages, notifications included (see [Housekeeping](../housekeeping.md)). A reply to a purged notification gets no `parent`, and on a shared Resend account no tenant, so `postReply` ignores it. Keep the purge cut-off longer than people take to answer a notification.
 
 Comments are in your own table and stay. A comment's `messageId` names the reply it came from, which the purge may delete later.

@@ -1,0 +1,141 @@
+# Inbound mail
+
+This page covers inbound mail: how it arrives, what is stored, and how to purge or forward it.
+
+Mail arrives from a provider webhook (Resend receiving, an SES receipt rule) or from `mail.receiveRaw`. Each one gets a stored row. A queued job gets the full message: for Resend it fetches the message from Resend's API as JSON, and for SES (and `receiveRaw`) it parses the raw MIME. It then cleans the HTML, stores bodies and attachments in file storage, resolves the thread, and calls your `onInbound` function with a normalized message. You return `{ handled: boolean, note?: string }`. If the function throws or returns `handled: false`, the message is kept as `unhandled`.
+
+```ts
+export const routeInbound = internalMutation({
+  args: vInboundForApp,
+  handler: async (
+    _ctx,
+    message,
+  ): Promise<{ handled: boolean; note?: string }> => {
+    if (message.verdicts.dmarc !== "pass") {
+      return { handled: false, note: "DMARC did not pass" };
+    }
+    // `parent.tags` are the tags this app set when it sent the original. A
+    // reply from someone who was not a recipient only quotes our Message-ID,
+    // so check `senderWasRecipient` before trusting them.
+    const ticket = message.parent?.senderWasRecipient
+      ? message.parent.tags.ticket
+      : undefined;
+    if (ticket === undefined) {
+      return { handled: false, note: "not a reply to a ticket" };
+    }
+    return { handled: true };
+  },
+});
+```
+
+What the handler receives (`InboundForApp`): `messageId`, `tenant`, `provider` (`"resend"`, `"ses"` or `"raw"`), `from`, `to`, `cc`, `deliveredTo`, `subject`, `text`, `textFromHtml`, cleaned `html`, `bodyByReference`, `hasRemoteImages`, `attachments` (`id`, `filename`, `contentType`, `size`), `verdicts` (`spf`, `dkim`, `dmarc`), `threadId`, `parent`, `truncated`, `tenantAdopted`, and the stored `headers`. The `note` you return is kept on the inbound row (`appNote` in `listUnhandled`), handled or not.
+
+- **Bodies.** Text plus HTML over 256 KiB are not passed inline (`bodyByReference: true`); read them in an action with `mail.inboundBody(ctx, messageId)`. Attachment bytes: `mail.attachmentUrl(ctx, attachmentId)` returns a URL that serves the file while it is stored. Treat these URLs, and `get`'s body URLs, as secrets: anyone with one can fetch the file until `cleanup` deletes it, so hand them only to authorised users.
+- **Text.** `text` is present whenever the message had any body. When the sender sent no text part (absent, empty or only whitespace) but did send HTML (common for automated senders), the component derives `text` from the HTML (read before cleaning, so `<title>`, `<noscript>`, `<template>`, `<svg>`, `hidden` and `display:none` content such as preheaders is left out) and sets `textFromHtml: true` on the `onInbound` message and on the `get` view. Blocks and `<br>` become line breaks, list items get `- `, a link reads `text [url]` (just the text when it equals the URL), entities are decoded, and images, styles, scripts, zero-width padding and tracking pixels are dropped. A real text part is kept verbatim and `textFromHtml` is absent. A message with no readable content in either part has no `text`. Derived text is cut at 1 MiB (and the message marked `truncated`), and the HTML it is read from at 2 MiB.
+- **HTML** is cleaned with an allow-list. Remote images are kept but flagged (`hasRemoteImages`, and each one carries `data-remote-image`) so you can block or allow them; block them by default. Inline raster `data:` images (png, jpeg, gif, webp; base64 only) are kept and not flagged, since Resend's Receiving API may inline `cid:` images as data URIs; every other `data:` source is dropped. Bodies and attachments served by these URLs come from the deployment's storage origin with the sender's content type: never open them on a sensitive origin (one that holds your session).
+- **Delivered to.** `deliveredTo` lists the addresses the provider delivered the message to (at most 500), lower-cased and de-duplicated, unlike `to` and `cc`, which are the headers the sender wrote. On SES it is the envelope recipients. On Resend it is `received_for` (Resend takes it from the `for` clause of the message's `Received` headers), or `to`, `cc` and `bcc` when Resend sends no `received_for`, keeping only addresses at your `ownDomains`, so it is empty when the mail was delivered to none of them. Route by it to reach Bcc'd and mailing-list mail. It can name Bcc'd addresses: show a tenant only its own addresses from it, never the whole list. It is absent for `receiveRaw`.
+- **Parent.** When the message answers one of ours, `parent` has the outbound message id, its `threadId` and its `tags`. `parent` is the nearest of our messages it cites that is in the thread the message is filed under, so `parent.threadId` is always the message's own `threadId`. A message of ours from another thread is never the `parent`, even when the mail cites it. `senderWasRecipient` is `true` only when the inbound `From` was one of that message's recipients; check it before trusting `parent.tags` (ticket ids, say), because anyone can quote our Message-ID.
+- **Adopted tenant.** `tenantAdopted: true` (also readable from `get`) means the message arrived with no tenant (an account-level route) and took `tenant` from the outbound message it answers, because its `From` was one of that message's recipients. `From` is not authenticated by itself: check `verdicts` (DMARC) before acting on an adopted tenant. An adopted reply filed in another of that tenant's threads has no `parent`; don't assume one.
+- **Message-IDs** are stored in `<…>` form whatever the provider hands over, so replies thread to your outbound mail on every adapter.
+- **Verdicts.** SPF, DKIM and DMARC come from the provider where it gives them and those always win: SES always does, and Resend does too, from the `authentication` block of its Receiving API (read when the message is fetched). So `trustedAuthServIds` is not needed for Resend. Its receiving host signs `Authentication-Results` as `receive.forge.rmta.net` (observed 2026-12-03), should you ever want the header instead. Otherwise they are read from an `Authentication-Results` header, but only when `trustedAuthServIds` lists the id of the host that added it. Set that list only for a receiving service that adds its own header and strips forged ones carrying its id; only the topmost header is considered. With no match, no verdicts are recorded.
+- **Duplicates.** A second notification for the same provider id does nothing. Inbound mail with the same Message-ID, sender and content as a stored message is a duplicate; a Message-ID reused by a different message is stored separately and flagged.
+- **Limits.** Sender-controlled fields are bounded so a row always fits Convex's 1 MiB document limit: subject 2000 bytes, 200 headers (8 KiB per value, 64 KiB in total), 500 addresses per list, 100 attachments, filenames 255 bytes. Anything cut marks the stored message `truncated`, except `deliveredTo`: it is capped at 500 addresses, and addresses over 320 characters are dropped, without setting `truncated`. The flag is `truncated` on the `onInbound` message (present only when `true`) and on the `get` view. A message over 10 MiB fails permanently on SES. On Resend, an attachment over the limit is skipped and the message is marked `truncated`.
+- **Failures.** A provider fetch that fails is retried after 30 s, 2 min and 10 min, then the row becomes `failed`. Nothing is dropped silently: failed and unhandled rows stay listable.
+- **Fetch rate.** Resend inbound is fetched about once a second by default, so a burst of 60 messages takes about a minute to reach `onInbound`. A Resend fetch costs 1 + one API call per attachment, against a team request limit your sends share. Messages past the budget wait for their slot: deferred, never dropped, and the wait is not a failed attempt. SES (one S3 read per message) and `receiveRaw` are not limited. Set `inboundFetchRate: { resend: { perSecond: 1, burst: 3 } }` in the `Email` options to change it (`burst`, default 1, is how many may start at once), or `{ resend: false }` to turn it off; `ses` takes the same shape. Raising `perSecond` does not free a backlog already reserved at the old rate: mail arriving after the change still waits behind it. The budget is per provider, shared by all tenants.
+
+```ts
+/** Bodies over 256 KiB arrive `bodyByReference`: read them in an action. */
+export const readBody = internalAction({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<{ text?: string; html?: string }> =>
+    await mail.inboundBody(ctx, id),
+});
+
+/**
+ * A support screen: unhandled and failed inbound mail, and a retry. Internal:
+ * call them from your own functions, after checking who is asking.
+ */
+export const unhandled = internalQuery({
+  args: {},
+  handler: async (ctx) => await mail.listUnhandled(ctx, { limit: 50 }),
+});
+
+export const retry = internalAction({
+  args: { id: v.string() },
+  handler: async (ctx, { id }) => await mail.retryInbound(ctx, id),
+});
+```
+
+`retryInbound` re-runs a `failed` message from the start, and calls `onInbound` again for an `unhandled` one. For any other state it does nothing and returns `{ acted: false, state }`. The id to pass is the inbound row's `id` from `listUnhandled`.
+
+If you already hold the raw message (for example your own mail router), hand it in; it runs the same pipeline:
+
+```ts
+export const receiveFromRouter = internalAction({
+  args: { mime: v.bytes() },
+  handler: async (ctx, { mime }): Promise<string> =>
+    // Call this from your own authenticated route or function, the one that
+    // actually receives the raw message. `verdicts` is omitted on purpose: the
+    // component then reads a trusted Authentication-Results header, or records
+    // no verdict. Pass `verdicts` only if your own router computed them.
+    await mail.receiveRaw(ctx, { mime, source: "console-router" }),
+});
+```
+
+Without `verdicts`, the component reads a trusted Authentication-Results header (see `trustedAuthServIds`) and otherwise records none. Verdicts you pass are recorded with `source` as their origin, never as the provider's, and are authoritative: no header is read, even when you pass `{}`. The `keepRawMime` option applies to `receiveRaw` only: the raw bytes are stored for it and deleted after parsing unless `keepRawMime` is `true`. Provider-delivered mail is never kept raw by the component.
+
+## Purge one inbound message
+
+`mail.purgeInbound` removes one inbound message now, without waiting for `cleanup`. Pass the message id or the inbound row's `id` from `listUnhandled`.
+
+```ts
+/**
+ * Remove one inbound message now (abuse, a privacy request). Internal: call
+ * it from your own functions, after checking who is asking.
+ */
+export const purgeMessage = internalMutation({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<boolean> =>
+    (await mail.purgeInbound(ctx, { id })).purged,
+});
+```
+
+- **What goes.** The message, its attachments and its stored bodies. Each inbound row for it becomes a tombstone: `handled`, `appNote: "purged"`, keeping only the provider, provider id and the tenant the notification came with, so the same notification delivered again is still a no-op. `cleanup({ purge: true })` deletes tombstones after its cut-off. `mail.get` then returns `null`, and a later reply citing it starts a new thread.
+- **What stays.** The provider's own copy is untouched: the SES object in your S3 bucket, or the email Resend stores. A forward of the message, sent or not, keeps its own copy (its subject, its default Reply-To, which is the original's Reply-To, else its From, and its attachment files; once composed, also its body: your note, then the original's From/Date/Subject/To/Cc block and its full body) until `cleanup` removes it.
+- **Forwards.** A file a forward shares stays with the forward. A queued forward that has not been composed yet fails permanently.
+- **A queued `onInbound` call still runs** with the message's content when you purge from elsewhere, but a `bodyByReference` body and the attachments can no longer be read; `mail.get(messageId)` returns `null` after the purge.
+- **Rows without a message** (`failed`, still being fetched, or a duplicate) become tombstones. A duplicate's id never removes the stored message.
+- **`{ purged: false }`** means nothing was left to purge in this tenant: an unknown, malformed or already purged id, an outbound message, or another tenant's.
+- **You authorize the caller.** The component cannot tell who is asking.
+
+## Forward a message
+
+`mail.forward` sends a received message on to a person. It returns at once with the new message's id; delivery happens in the background, as for `send`. The sample uses the `staff` table and `requireStaff` from [Build a mailbox](mailbox.md).
+
+```ts
+/** The signed-in staff member forwards a received message to themselves. */
+export const forwardToMe = mutation({
+  args: { rowId: v.id("mailbox") },
+  handler: async (ctx, { rowId }): Promise<string> => {
+    // Who gets it comes from your own table, never from an argument.
+    const { staff: me } = await requireStaff(ctx);
+    const row = await rowOfCaller(ctx, rowId);
+    if (row.direction !== "inbound") throw new Error("not a received message");
+    return await mail.forward(ctx, {
+      inbound: row.messageId,
+      from: "Support <support@example.com>",
+      to: me.email,
+      note: { text: "Forwarded from the support inbox." },
+      tenant: row.tenant,
+    });
+  },
+});
+```
+
+- **The body is inline.** It is your optional `note`, then a `---------- Forwarded message ---------` block (From, Date, Subject, To, Cc), then the original's body. It is composed when the message is delivered and stored, so a retry sends the same body.
+- **Attachments are shared, not copied.** The original's attachments go with the forward by default, and use the files already in storage. `attachments: false` leaves them off. A file that would push the message past the provider's size limit (10 MiB on both Resend and SES) is left off and listed in the body under "Not attached (too large):".
+- **Defaults.** The subject is "Fwd: " plus the original's, never doubled. Reply-To is the original's Reply-To, else its From; invalid addresses are dropped, and it is unset when none is valid. Every forward carries `Auto-Submitted: auto-forwarded`.
+- **Every send rule applies**: test mode, suppression, unsubscribes (`category`), `tenant`, `idempotencyKey` and `stream`.
+- **It throws** when the message is not an inbound message of this tenant (a missing message and another tenant's both get "forward: no such message"), has had its body purged by `cleanup`, or is too large for the provider even without its attachments. The size check is a worst-case estimate (it counts HTML escaping at its largest), so a forward within a few percent of the provider's limit can be refused although it would have fit. If `cleanup` purges the original after the forward is queued, the forward fails permanently.
+- **`get` returns `forwardOf`** on a forward: the id of the original.
+- **You authorize the caller.** The component cannot tell who is asking. The sample takes the id of the caller's own `mailbox` row and nothing else: `rowOfCaller` loads it only when it is in the caller's tenant, the row must be a received message, and the message to forward is the one the row names, never a message id from the client. The recipient is the signed-in member's own address from their `staff` row, and `forward` is given the row's tenant. Never take the recipient from an argument. For forwarding without a person pressing a button, see the [Forward to a person](guides/forward-to-a-person.md) guide.

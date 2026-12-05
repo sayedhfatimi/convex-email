@@ -37,7 +37,7 @@ const guideMap: Record<string, string> = {
 
 const CONDENSED = "<!-- sample: condensed -->";
 /** Condensed blocks across README.md and docs/**; update when one is added or removed. */
-const CONDENSED_TOTAL = 3;
+const CONDENSED_TOTAL = 4;
 
 /** Repo-relative path of a glob key, e.g. docs/guides/support-desk.md. */
 const repoPath = (path: string) => path.replace(/^(\.\.\/)+/, "");

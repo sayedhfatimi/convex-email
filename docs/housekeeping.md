@@ -1,0 +1,34 @@
+# Housekeeping
+
+This page covers `cleanup`, which deletes stored bodies and, with `purge`, old messages.
+
+`cleanup({ olderThanMs })` deletes stored bodies, attachment rows and files (a file another message still uses, such as a forward's, stays until the last one goes), and the kept raw MIME of handled inbound mail, for messages older than the cut-off. It keeps message rows and events, so history and threading survive. It never touches `queued` or `sending` messages, or inbound mail that is unhandled or failed. It is global (not per tenant) and bounded per call: when it returns `more: true`, call it again. A duplicate inbound row never purges the message it points at; only the row that stored that message does.
+
+`cleanup({ olderThanMs, purge: true })` does the same and then deletes the rows as well: outbound messages in a final status (`test`, `suppressed`, `sent`, `delivery_delayed`, `delivered`, `bounced`, `complained`, `failed`, `rejected`) not updated since the cut-off, with their events and attachments; handled inbound rows older than the cut-off, with the message each one stored and its raw MIME (a duplicate row deletes only itself); and orphan events older than the cut-off. A message is kept when its status (or its Message-ID) changed after the cut-off; an event that changes neither, such as a second recipient's `delivered`, does not extend its life, and the purge deletes that event with the message. A delivery still delayed after the cut-off counts as final. It never touches `queued` or `sending` messages, inbound mail that is received, fetched, unhandled or failed, suppressions or unsubscribes. It is global and bounded the same way: call it again while it returns `more: true`. Deleting the rows has costs. A reply to a purged message no longer joins its thread: `inReplyTo` with the purged message's Message-ID starts a new thread from that id, and with its component id it throws. An inbound reply to a purged message gets no `parent` and does not adopt its tenant. A `send` with a purged message's `idempotencyKey` sends again. A late event for a purged message is stored as an orphan, which a later purge removes. A provider that redelivers a purged inbound notification has it processed again, because the row that de-duplicated it is gone. A suppression keeps the id of a message that may be gone.
+
+```ts
+/** Runs `cleanup` again while it reports `more`. */
+export const cleanupAll = internalAction({
+  args: {},
+  handler: async (ctx): Promise<number> => {
+    let removed = 0;
+    for (;;) {
+      const batch: { removed: number; more: boolean } = await ctx.runMutation(
+        internal.email.cleanup,
+        {},
+      );
+      removed += batch.removed;
+      if (!batch.more) return removed;
+    }
+  },
+});
+
+/** Export this as the default from `convex/crons.ts`. */
+export const exampleCrons = () => {
+  const crons = cronJobs();
+  crons.interval("clean email", { hours: 24 }, internal.email.cleanup);
+  return crons;
+};
+```
+
+where `internal.email.cleanup` is the `internalMutation` in the example app that calls `mail.cleanup(ctx, { olderThanMs: 90 * 24 * 60 * 60 * 1000 })`.

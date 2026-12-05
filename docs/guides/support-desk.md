@@ -2,15 +2,15 @@
 
 Mail to `support@example.com` becomes a ticket. Follow-ups join it, agents answer from your app, and the customer's answer comes back into the same ticket.
 
-This guide goes further than the README's [Build a mailbox](../../README.md#build-a-mailbox): a ticket per thread, with its own status and assignee, replies in the thread, large bodies and attachments, and spam and forged mail handled before anything acts on a message.
+This guide goes further than [Build a mailbox](../mailbox.md): a ticket per thread, with its own status and assignee, replies in the thread, large bodies and attachments, and spam and forged mail handled before anything acts on a message.
 
-The live demo at [convex-email.dev](https://convex-email.dev) shows the same idea: incoming mail as tickets, grouped by thread.
+The live demo at [demo.convex-email.dev](https://demo.convex-email.dev) shows the same idea: incoming mail as tickets, grouped by thread.
 
 Every code block here is copied from [`example/convex/guides/supportDesk.ts`](../../example/convex/guides/supportDesk.ts), which `bun run check` type-checks against the component's real API.
 
 ## Before you start
 
-You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [What your app writes](../../README.md#what-your-app-writes), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
+You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [What your app writes](../what-your-app-writes.md), [Inbound mail](../inbound.md), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
 
 In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the six tables (the five below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server`, `internal` from `./_generated/api`, and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader`, `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
 
@@ -241,13 +241,13 @@ A domain without a DMARC record never gets a pass. Mail from it is held before i
 
 ## Spam and held mail: handled or unhandled
 
-Returning `handled: false`, or throwing, keeps the component's copy `unhandled`. It shows in `listUnhandled`, `retryInbound` runs it through `onInbound` again, and `cleanup` never purges it: its body, attachments and row stay until someone acts. Your agents find it through the `supportHeld` row `fileSupportMail` writes, never through `listUnhandled`, which lists by the component's tenant. Mail that throws, or whose provider fetch failed, has no `supportHeld` row: leave it to your own operators, with the README's internal `unhandled` and `retry`.
+Returning `handled: false`, or throwing, keeps the component's copy `unhandled`. It shows in `listUnhandled`, `retryInbound` runs it through `onInbound` again, and `cleanup` never purges it: its body, attachments and row stay until someone acts. Your agents find it through the `supportHeld` row `fileSupportMail` writes, never through `listUnhandled`, which lists by the component's tenant. Mail that throws, or whose provider fetch failed, has no `supportHeld` row: leave it to your own operators, with the internal `unhandled` and `retry` from [Build a mailbox](../mailbox.md).
 
 So use `handled: false` only for mail a person must look at. Here that is a new sender without a DMARC pass, which may well be a real customer.
 
-For mail you just want gone, store it in your own table as spam and return `handled: true`, as `fileSupportMail` does for a DMARC fail. The component's copy is then handled, and the retention `cleanup` deletes its body and attachments, and with `purge: true` the message itself (see [Housekeeping](../../README.md#housekeeping)). Your spam row keeps the sender and subject, so a false positive can still be found.
+For mail you just want gone, store it in your own table as spam and return `handled: true`, as `fileSupportMail` does for a DMARC fail. The component's copy is then handled, and the retention `cleanup` deletes its body and attachments, and with `purge: true` the message itself (see [Housekeeping](../housekeeping.md)). Your spam row keeps the sender and subject, so a false positive can still be found.
 
-The README's own [`fileInbound` sample](../../README.md#build-a-mailbox) returns `handled: false` on a DMARC fail. That keeps every forged message until a person deals with it; this guide drops forged mail instead. Choose the README's way if a person must see every forged message, for example because forwarding and mailing lists can break DMARC for real customers.
+The [`fileInbound` sample](../mailbox.md) in Build a mailbox returns `handled: false` on a DMARC fail. That keeps every forged message until a person deals with it; this guide drops forged mail instead. Choose that way if a person must see every forged message, for example because forwarding and mailing lists can break DMARC for real customers.
 
 ## Auth and tenants
 
@@ -332,7 +332,7 @@ Every public query, mutation and action below calls `requireStaff`. Being signed
 
 No tenant means the `tenant` in your `Email` options, on both sides: the component stores that default on every message that has no tenant of its own, and `listUnhandled` reads it when given none. So `requireStaff` fills the default in for a staff row with no tenant, and `requireTenant` does the same for a ticket's or a message's tenant before it compares them. Without that, a staff member with no tenant would see the tickets on a list but fail the check on each one. A single-tenant app with no default has no tenant anywhere, and the check passes.
 
-The tenant here is the one the component stored. With per-tenant webhook routes, or SES, that is the route's tenant. On one shared Resend account mounted with one account-level route, inbound mail arrives with no tenant (see [Tenants](../../README.md#tenants)); an app that serves several customers from such an account works out the tenant from the recipient address in its own code instead.
+The tenant here is the one the component stored. With per-tenant webhook routes, or SES, that is the route's tenant. On one shared Resend account mounted with one account-level route, inbound mail arrives with no tenant (see [Tenants](../tenants.md)); an app that serves several customers from such an account works out the tenant from the recipient address in its own code instead.
 
 ## The agent's screens
 
@@ -599,7 +599,7 @@ Admitting a message does not authenticate its sender. The ticket opens, but the 
 
 ## Retention
 
-`cleanup` deletes the component's stored bodies and attachment files after its cut-off, and with `purge: true` handled messages too (see [Housekeeping](../../README.md#housekeeping)). Your tickets and the text you stored stay, because they are in your tables.
+`cleanup` deletes the component's stored bodies and attachment files after its cut-off, and with `purge: true` handled messages too (see [Housekeeping](../housekeeping.md)). Your tickets and the text you stored stay, because they are in your tables.
 
 - A message over 256 KiB has no text in your table, so its body is gone once `cleanup` reaches it. Store what you need to keep.
 - `reply` answers `latestFromCustomer` through `mail.get`. After `purge` deletes that message, `reply` throws "the customer's message is gone". Keep the purge cut-off longer than a ticket stays open.
