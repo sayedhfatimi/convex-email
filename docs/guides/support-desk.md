@@ -241,7 +241,7 @@ A domain without a DMARC record never gets a pass. Mail from it is held before i
 
 ## Spam and held mail: handled or unhandled
 
-Returning `handled: false`, or throwing, keeps the component's copy `unhandled`. It shows in `listUnhandled`, `retryInbound` runs it through `onInbound` again, and `cleanup` never purges it: its body, attachments and row stay until someone acts. Your agents find it through the `supportHeld` row `fileSupportMail` writes, never through `listUnhandled`, which lists by the component's tenant. Mail that throws, or whose provider fetch failed, has no `supportHeld` row: leave it to your own operators, with the internal `unhandled` and `retry` from [Build a mailbox](../mailbox.md).
+Returning `handled: false`, or throwing, keeps the component's copy `unhandled`. It shows in `listUnhandled`, `retryInbound` runs it through `onInbound` again, and `cleanup` never purges it: its body, attachments and row stay until someone acts. Your agents find it through the `supportHeld` row `fileSupportMail` writes, never through `listUnhandled`, which lists by the component's tenant. Mail that throws, or whose provider fetch failed, has no `supportHeld` row: leave it to your own operators, with the internal `unhandled` and `retry` from [Inbound mail](../inbound.md).
 
 So use `handled: false` only for mail a person must look at. Here that is a new sender without a DMARC pass, which may well be a real customer.
 
