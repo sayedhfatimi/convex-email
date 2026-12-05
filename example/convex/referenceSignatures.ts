@@ -10,6 +10,7 @@ import type {
   Email,
   EmailOptions,
   EventForApp,
+  FetchRate,
   ForwardInput,
   InboundForApp,
   InboundId,
@@ -96,13 +97,19 @@ interface EmailConstructor {
   new (component: ComponentApi, options: EmailOptions): Email;
 }
 
+/** The `inboundFetchRate` option written out, because `RuntimeConfig` is not exported. */
+// biome-ignore format: documented signatures are copied verbatim into docs/reference
+interface InboundFetchRateOption {
+  inboundFetchRate?: { resend?: FetchRate | false; ses?: FetchRate | false };
+}
+
 type Rest<F> = F extends (ctx: never, ...rest: infer R) => unknown ? R : never;
 type Ret<F> = F extends (...args: never[]) => infer R ? R : never;
 type HasCtx<F> = Parameters<
   F extends (...a: never[]) => unknown ? F : never
 >[0];
 
-/** Members whose first parameter is a ctx. */
+/** Members whose first parameter is not a ctx: the two HTTP handler factories. */
 type CtxFree = "webhookHandler" | "unsubscribeHandler";
 
 /** Parameters after `ctx` and the return type match `Actual[K]`; each documented ctx kind is accepted. */
@@ -159,5 +166,11 @@ export type _hookOptions = Expect<
       EmailOptions,
       "credentials" | "onInbound" | "onEvent" | "onUnsubscribe"
     >
+  >
+>;
+export type _inboundFetchRate = Expect<
+  Equals<
+    InboundFetchRateOption["inboundFetchRate"],
+    EmailOptions["inboundFetchRate"]
   >
 >;

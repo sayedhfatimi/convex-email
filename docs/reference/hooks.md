@@ -2,7 +2,7 @@
 
 The four Convex functions of your own that the component calls. Each is an option of `Email`, given as a reference to an `internal` function of your app: [`credentials`](#credentials) is an action, and [`onInbound`](#oninbound), [`onEvent`](#onevent) and [`onUnsubscribe`](#onunsubscribe) are mutations. Construct `Email` as described in [Email client](email-client.md#email). Types are in [Types](types.md).
 
-The component turns each reference into a function handle on every call to `Email`, so the function must exist in your deployment when the component calls it. Declare a hook's `args` with the validator that matches its type ([`vInboundForApp`](types.md#inboundforapp), [`vEventForApp`](types.md#eventforapp) or [`vUnsubscribeForApp`](types.md#unsubscribeforapp)) rather than by hand: a validator written by hand has to list every field the component sends, and Convex refuses a call that has a field it does not list.
+The component turns each reference into a function handle each time `send`, `forward`, `receiveRaw`, `handleWebhook` or the handler from `unsubscribeHandler` sends it the configuration (other methods use the configuration stored by the last of these), so the function must exist in your deployment when the component calls it. Declare a hook's `args` with the validator that matches its type ([`vInboundForApp`](types.md#inboundforapp), [`vEventForApp`](types.md#eventforapp) or [`vUnsubscribeForApp`](types.md#unsubscribeforapp)) rather than by hand: a validator written by hand has to list every field the component sends, and Convex refuses a call that has a field it does not list.
 
 The three mutation hooks run on the component's `callbacks` Workpool, which also carries inbound processing. Each is enqueued once, in the transaction that caused it, and runs later in a transaction of its own. The component sets no retry for them. What a failed run leaves behind is part of each entry. `credentials` is not run on the pool: the component calls it from inside its own actions, each time it needs a secret, and never stores or logs what it returns.
 
@@ -44,7 +44,7 @@ The action that returns the secrets for one use: a provider's API credentials, a
 **Behaviour:**
 
 - `"send"`: called by delivery, with the provider the message goes out on and the tenant of the message. A throw is retried with the rest of delivery (8 attempts in all, as described on the [Sending](sending.md) page), and then the message is `failed` with `credentials callback failed` as its `error`. A provider mismatch fails the message at once.
-- `"fetchInbound"`: called when the component fetches a received message from Resend or SES, with that provider and the tenant of the notification. It is not called for [`receiveRaw`](inbound.md#receiveraw). A throw or a provider mismatch is a failed fetch: it is tried again 30 seconds, 2 minutes and 10 minutes after the first attempt, and then the inbound row is `failed`, with `credentials callback failed` or the mismatch text as its `failure`. [`retryInbound`](inbound.md#retryinbound) runs it again.
+- `"fetchInbound"`: called when the component fetches a received message from Resend or SES, with that provider and the tenant of the notification. It is not called for [`receiveRaw`](inbound.md#receiveraw). A throw or a provider mismatch is a failed fetch: it is tried again after waits of 30 seconds, 2 minutes and 10 minutes (one after each failed attempt), and then the inbound row is `failed`, with `credentials callback failed` or the mismatch text as its `failure`. [`retryInbound`](inbound.md#retryinbound) runs it again.
 - `"verifyWebhook"`: called for each webhook request, with the provider of the route and the tenant of the route, else the [`tenant`](email-client.md#tenant) option. A throw or a provider mismatch makes the route answer `500` `verification error`. See [`webhookHandler`](http-handlers.md#webhookhandler).
 - `"unsubscribe"`: called with `provider: null`, both when a message with a `category` is delivered, to sign its link (tenant of the message), and when [`unsubscribeHandler`](http-handlers.md#unsubscribehandler) checks a token (the tenant named in the token, which only chooses the secret). A throw while signing is retried like `"send"`. A throw while checking makes the link invalid, so the handler answers `400` `invalid link` or redirects with `ok=0`.
 - The component passes the tenant as given and uses what you return. Choose the credentials for each tenant in your own function, and throw for a tenant you do not know, as the example does.
@@ -108,7 +108,8 @@ The mutation that receives each inbound message once it is stored. It decides wh
 
 - `no onInbound handler configured`: the option is not set, so no call is made. If the component had a note of its own, it comes first, as in `<note>; no onInbound handler configured`.
 - `handler was canceled`: the call was canceled before it finished.
-- When your mutation throws, the `appNote` is its error message, cut to its first line, with each `http://` or `https://` URL that has a query string (a `?`) replaced by `[url]`, and at most 500 characters long. A URL without a query string stays as written.
+
+When your mutation throws, the row also ends `unhandled`, and its `appNote` is the error message, cut to its first line, with each `http://` or `https://` URL that has a query string (a `?`) replaced by `[url]`, and at most 500 characters long. A URL without a query string stays as written.
 
 **Behaviour:**
 

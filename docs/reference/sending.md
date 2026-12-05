@@ -2,7 +2,7 @@
 
 Queue outbound mail, read it back, retry a failed one, forward a received message and manage attachments. Every method here is on `Email`; construct it as described in [Email client](email-client.md#email). Types are in [Types](types.md).
 
-A message is stored when you call `send` or `forward`, and the call returns its id at once. Delivery happens in the background on one of two lanes, chosen by `stream`: `"transactional"` (up to 4 deliveries at a time) and `"bulk"` (up to 2). A delivery that fails with a retryable error is attempted up to 8 times in all, 5 seconds after the first attempt and doubling after each (5 s, 10 s, 20 s, up to 320 s). A message that cannot be delivered ends with the status `failed` and a stored `error`; this is a status, not an error thrown to your code. Later statuses (`sent`, `delivered`, `bounced` and the rest) come from the provider; see [`MessageStatus`](types.md#messagestatus).
+A message is stored when you call `send` or `forward`, and the call returns its id at once. Delivery happens in the background on one of two lanes, chosen by `stream`: `"transactional"` (up to 4 deliveries at a time) and `"bulk"` (up to 2). A delivery that fails with a retryable error is attempted up to 8 times in all, about 5 seconds after the first attempt, with the wait doubling after each and a random jitter applied by [`@convex-dev/workpool`](https://www.npmjs.com/package/@convex-dev/workpool). A message that cannot be delivered ends with the status `failed` and a stored `error`; this is a status, not an error thrown to your code. Later statuses (`sent`, `delivered`, `bounced` and the rest) come from the provider; see [`MessageStatus`](types.md#messagestatus).
 
 ## `send`
 
@@ -43,7 +43,7 @@ Queue one message. It works from a mutation or an action, and returns as soon as
 - `must not contain control characters`: `subject`, `from` or the value of a header contains a control character (a tab is allowed in a header value only). The message names the field first, for example `subject must not contain control characters`.
 - `more than`: a count is over its limit. The message reads `more than 50 tags`, `more than 50 headers` or `more than 100 recipients` (To, Cc and Bcc together, after repeats within a list are dropped).
 - `uses the reserved "cx_" prefix`: a tag key starts with `cx_`. The message reads `tag key "<key>" uses the reserved "cx_" prefix`.
-- `must match`: a tag key does not fit the key rule. The message reads `tag key "<key>" must match <pattern>`.
+- `" must match`: a tag key does not fit the key rule. The message reads `tag key "<key>" must match <pattern>`.
 - `value must match`: a tag value does not fit the value rule. The message reads `tag "<key>" value must match <pattern>`.
 - `is not a valid field name`: a header name has characters a header name cannot have. The message reads `header name "<name>" is not a valid field name`.
 - `is given more than once`: two headers have the same name, whatever the case. The message reads `header "<name>" is given more than once`.
@@ -74,6 +74,8 @@ Queue one message. It works from a mutation or an action, and returns as soon as
 - Streams: the `"transactional"` and `"bulk"` lanes have separate queues, so a bulk send does not delay a transactional one. See [`Stream`](types.md#stream).
 - `attachments` must be ids of the component's attachments table; Convex's argument validation refuses other strings.
 - The component cannot tell who is calling. Decide in your own function who may send and to whom, and take addresses from your own data rather than from client arguments.
+
+**Since:** another tenant's `inReplyTo` or `attachments` id has given the same error as a missing one since 0.1.7.
 
 **Example:**
 
@@ -135,7 +137,8 @@ Queue a forward of a received message, in the inline-forward style. It is a norm
 - `forward: only an inbound message can be forwarded`: `inbound` is an outbound message of your tenant.
 - `forward: the original's body was removed by cleanup`: [`cleanup`](housekeeping.md#cleanup) has already removed the original's bodies.
 - `forward: the original message is too large to forward`: the original's bodies, the note and a worst-case allowance for the forwarded block, escaping and the list of left-off files are over the provider's message limit before any attachment is counted. The message ends `(<size> bytes; <provider> allows <limit>)`. The size is an estimate, so a forward a few percent under the limit can be refused.
-- The rules of [`send`](#send) for what a forward shares with it also apply, with the same messages: `is not among the configured providers`, `subject is over the`, `must not contain control characters`, `uses the reserved "cx_" prefix`, `must match`, `value must match`, `more than`, `a bulk message with a category needs an unsubscribe configuration`, `from is not a valid address`, `no domain for the Message-ID`, `a message needs a recipient`, `a message with a category needs exactly one recipient across to, cc and bcc` and `is not a valid address`.
+
+The rules of [`send`](#send) for what a forward shares with it also apply, with the same messages: `is not among the configured providers`, `subject is over the`, `must not contain control characters`, `uses the reserved "cx_" prefix`, `" must match`, `value must match`, `more than`, `a bulk message with a category needs an unsubscribe configuration`, `from is not a valid address`, `no domain for the Message-ID`, `a message needs a recipient`, `a message with a category needs exactly one recipient across to, cc and bcc` and `is not a valid address`.
 
 **Behaviour:**
 
@@ -203,9 +206,12 @@ Queue a `failed` outbound message again. It works from a mutation or an action.
 **Behaviour:**
 
 - Suppressions and unsubscribes are checked again. Recipients suppressed or unsubscribed since the send move into `suppressedRecipients`.
-- Test mode is applied again from the stored configuration, as on a first send.
-- A retry that queues clears `deliveryAmbiguous` and the stored `error`, and queues delivery on the message's own stream.
+- Test mode is applied again, as on a first send, from the configuration stored by the last call that sends it; see [`Email`](email-client.md#email).
+- The stored `error` is cleared whatever the result: `queued`, `suppressed` or `test`.
+- `deliveryAmbiguous` is cleared only when the retry queues the message, and only then is delivery queued, on the message's own stream. With `suppressed` or `test` the flag stays as it was.
 - The call takes the message id only: there is no `tenant` argument and the component does not check one. Authorize the caller yourself.
+
+**Since:** the result `"test"` since 0.1.2.
 
 **Example:**
 
@@ -309,6 +315,8 @@ Store bytes in the component's file storage and register them as an attachment, 
 - The size is the byte length of `bytes`. The provider's attachment limit is checked when the attachment is passed to `send`, not here.
 - An attachment links to one message only. One that is never linked to a message is deleted by [`cleanup`](housekeeping.md#cleanup) once it is older than `olderThanMs`.
 
+**Since:** the errors for control characters since 0.1.7.
+
 **Example:**
 
 ```ts
@@ -382,6 +390,8 @@ Register a file uploaded to the URL from [`attachmentUploadUrl`](#attachmentuplo
 **Behaviour:**
 
 - Register under the caller's own tenant, so that only mail in that tenant can attach the file.
+
+**Since:** the error for control characters since 0.1.7.
 
 **Example:**
 
