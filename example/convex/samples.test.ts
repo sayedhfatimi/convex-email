@@ -33,6 +33,7 @@ const guideMap: Record<string, string> = {
   "reply-by-email": "replyByEmail",
   "team-inbox": "teamInbox",
   "forward-to-a-person": "forwardToPerson",
+  newsletter: "newsletter",
 };
 
 const CONDENSED = "<!-- sample: condensed -->";
@@ -83,7 +84,7 @@ describe("documentation samples", () => {
         }
       }
     }
-    expect(checked).toBeGreaterThanOrEqual(47);
+    expect(checked).toBeGreaterThanOrEqual(51);
     expect(mismatched).toEqual([]);
   });
 
