@@ -1,0 +1,214 @@
+# Inbound
+
+Read, retry, remove and hand in received mail. Every method here is on `Email`; construct it as described in [Email client](email-client.md#email). Types are in [Types](types.md). The handler that receives each message is [`onInbound`](hooks.md#oninbound).
+
+Received mail is stored as a message with the status `received`, and a separate inbound row tracks its progress through these states:
+
+- `received`: the notification or raw message is stored and waiting to be processed.
+- `fetched`: the message is stored and your `onInbound` call is queued or running.
+- `handled`: `onInbound` returned `handled: true`.
+- `unhandled`: `onInbound` returned `handled: false` or threw, was canceled, or is not configured (the row's `appNote` then reads `no onInbound handler configured`).
+- `failed`: the message could not be fetched or processed; the row's `failure` says why.
+
+[`listUnhandled`](#listunhandled) shows the last two states, and [`retryInbound`](#retryinbound) acts on them.
+
+## `listUnhandled`
+
+```ts
+listUnhandled(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; limit: number }): Promise<InboundView[]>;
+```
+
+List inbound mail that your app did not handle or that could not be processed. It works from a query, mutation or action.
+
+**Parameters:**
+
+- `ctx` (`QueryCtx | MutationCtx | ActionCtx`), required.
+- `a` (object), required:
+  - `tenant` (`string`), optional. Defaults to the [`tenant`](email-client.md#tenant) option. With neither, only rows without a tenant are listed.
+  - `limit` (`number`), required. A positive integer: the most rows to return.
+
+**Returns:** `Promise<InboundView[]>`: rows in the state `unhandled` or `failed`, oldest first, at most `limit` of them. Each [`InboundView`](types.md#inboundview) has the row's `id` (an [`InboundId`](types.md#inboundid), which [`retryInbound`](#retryinbound) takes), `provider`, `providerId`, `tenant`, `source`, `state`, `receivedAt` (epoch milliseconds), and, when they exist, `messageId`, `from`, `subject`, `failure` and `appNote`.
+
+**Errors:**
+
+- `limit must be a positive integer`: `limit` is not an integer of at least 1.
+
+**Behaviour:**
+
+- `messageId`, `from` and `subject` are present once the message has been stored. A `failed` row that never stored one has only the `failure`.
+- `source` is the label passed to [`receiveRaw`](#receiveraw), and is absent for provider mail.
+
+**Example:**
+
+```ts
+export const unhandled = internalQuery({
+  args: {},
+  handler: async (ctx) => await mail.listUnhandled(ctx, { limit: 50 }),
+});
+```
+
+**See also:** [`retryInbound`](#retryinbound), [`InboundView`](types.md#inboundview), [`onInbound`](hooks.md#oninbound).
+
+## `retryInbound`
+
+```ts
+retryInbound(ctx: ActionCtx, id: InboundId): Promise<{ acted: boolean; state: InboundView["state"] }>;
+```
+
+Try an `unhandled` or `failed` inbound message again. It needs an action `ctx`.
+
+**Parameters:**
+
+- `ctx` (`ActionCtx`), required.
+- `id` ([`InboundId`](types.md#inboundid)), required. The `id` of an [`InboundView`](types.md#inboundview) from [`listUnhandled`](#listunhandled), the id of the inbound row. It is not the message id.
+
+**Returns:** `Promise<{ acted: boolean; state: InboundView["state"] }>`.
+
+- `acted`: `true` when a retry was queued, `false` when nothing was done.
+- `state`: the state the row was in when the call was made, not the state after the retry. It is one of `received`, `fetched`, `handled`, `unhandled` and `failed`.
+
+**Errors:**
+
+- `no such inbound message`: no inbound row has that id.
+
+**Behaviour:**
+
+- A `failed` row runs the whole pipeline again (fetch, parse, store, `onInbound`), with its attempt count reset.
+- An `unhandled` row that has a stored message calls your [`onInbound`](hooks.md#oninbound) again and does nothing else. The message is passed with its bodies inline, or `bodyByReference` when text and HTML together are over 256 KiB.
+- A row in any other state, or an `unhandled` row with no stored message, is left alone: `acted` is `false`.
+- The call takes the row id only: there is no `tenant` argument and the component does not check one. Authorize the caller yourself.
+
+**Example:**
+
+```ts
+export const retry = internalAction({
+  args: { id: v.string() },
+  handler: async (ctx, { id }) => await mail.retryInbound(ctx, id),
+});
+```
+
+**See also:** [`listUnhandled`](#listunhandled), [`onInbound`](hooks.md#oninbound).
+
+## `purgeInbound`
+
+```ts
+purgeInbound(ctx: MutationCtx | ActionCtx, a: { id: MessageId | InboundId; tenant?: string }): Promise<{ purged: boolean }>;
+```
+
+Remove one inbound message now, for example after an abuse report or a privacy request. It works from a mutation or an action.
+
+**Parameters:**
+
+- `ctx` (`MutationCtx | ActionCtx`), required.
+- `a` (object), required:
+  - `id` ([`MessageId`](types.md#messageid) or [`InboundId`](types.md#inboundid)), required. The message id, or the `id` of its inbound row from [`listUnhandled`](#listunhandled).
+  - `tenant` (`string`), optional. Defaults to the [`tenant`](email-client.md#tenant) option. The message must be in this tenant.
+
+**Returns:** `Promise<{ purged: boolean }>`. `purged` is `true` when something was removed. It is `false` when there was nothing to remove in this tenant: an unknown or malformed id, a message already purged, an outbound message, or another tenant's message. These cases cannot be told apart.
+
+**Errors:**
+
+- `inbound message too large to purge`: the message has more attachments or events than one call can delete (1000 of each).
+
+**Behaviour:**
+
+- The message is deleted with its events, its attachments and its stored bodies. A file that a forward shares stays until the forward's own copy goes.
+- Every inbound row that points at the message becomes a tombstone: state `handled`, `appNote` `"purged"`, keeping only the provider, the provider id and the tenant the notification came with (none for a message that took its tenant from the message it answers). A redelivery of the same notification is therefore still a no-op. [`cleanup`](housekeeping.md#cleanup) with `purge: true` deletes the tombstones later.
+- An id of an inbound row that stored no message of its own (a `failed`, in-flight or duplicate row) becomes a tombstone on its own, and nothing else changes.
+- A forward of the message that has not been composed yet fails. A forward already queued or sent keeps its own copy: its subject, its default Reply-To, its attachment files and, once composed, its body.
+- An `onInbound` call that is already queued still runs with the message's content, but a `bodyByReference` body and the attachments can no longer be read.
+- The provider's own copy is not touched: the SES object in your S3 bucket and the stored email at Resend stay.
+- The component cannot tell who is asking. Authorize the caller before you call it.
+
+**Since:** 0.1.6.
+
+**Example:**
+
+```ts
+export const purgeMessage = internalMutation({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<boolean> =>
+    (await mail.purgeInbound(ctx, { id })).purged,
+});
+```
+
+**See also:** [`cleanup`](housekeeping.md#cleanup), [`listUnhandled`](#listunhandled).
+
+## `inboundBody`
+
+```ts
+inboundBody(ctx: ActionCtx, id: MessageId): Promise<{ text?: string; html?: string }>;
+```
+
+Read the text and HTML of a stored message. It needs an action `ctx`, because only actions can read file storage.
+
+**Parameters:**
+
+- `ctx` (`ActionCtx`), required.
+- `id` ([`MessageId`](types.md#messageid)), required. The message id, for example the `messageId` of an `onInbound` message that arrived `bodyByReference`.
+
+**Returns:** `Promise<{ text?: string; html?: string }>`. A part that was never stored, or that [`cleanup`](housekeeping.md#cleanup) or [`purgeInbound`](#purgeinbound) removed, is left out. An id with no message gives an empty object.
+
+**Behaviour:**
+
+- It reads any stored message, inbound or outbound, by its id and does not check a tenant. Reach the id through your own rows for the caller.
+- For a small message, the bodies are already on the `onInbound` message; [`get`](sending.md#get) returns URLs for them instead.
+
+**Example:**
+
+```ts
+export const readBody = internalAction({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<{ text?: string; html?: string }> =>
+    await mail.inboundBody(ctx, id),
+});
+```
+
+**See also:** [`onInbound`](hooks.md#oninbound), [`InboundForApp`](types.md#inboundforapp), [`get`](sending.md#get).
+
+## `receiveRaw`
+
+```ts
+receiveRaw(ctx: ActionCtx, a: { mime: ArrayBuffer; tenant?: string; source: string; verdicts?: Verdicts }): Promise<InboundId>;
+```
+
+Hand in a raw RFC 822 message your app already holds. It runs the same pipeline as mail that arrives through a provider. It needs an action `ctx`.
+
+**Parameters:**
+
+- `ctx` (`ActionCtx`), required.
+- `a` (object), required:
+  - `mime` (`ArrayBuffer`), required. The raw message.
+  - `tenant` (`string`), optional. Defaults to the [`tenant`](email-client.md#tenant) option.
+  - `source` (`string`), required. A label you choose for where the message came from. It is stored on the inbound row and returned as `source` by [`listUnhandled`](#listunhandled).
+  - `verdicts` ([`Verdicts`](types.md#verdicts)), optional. SPF, DKIM and DMARC results your own router computed. When omitted, the verdicts are read from a trusted `Authentication-Results` header (see [`trustedAuthServIds`](email-client.md#trustedauthservids)), or none are recorded.
+
+**Returns:** `Promise<InboundId>`, the id of the new inbound row ([`InboundId`](types.md#inboundid)), as soon as the bytes are stored. Parsing, storing the message and calling `onInbound` happen afterwards in the background; a failure there is recorded on the row, not thrown.
+
+**Behaviour:**
+
+- The bytes are stored first, because processing reads them back. They are deleted afterwards unless [`keepRawMime`](email-client.md#keeprawmime) is `true`.
+- It is never rate limited; see [`inboundFetchRate`](email-client.md#inboundfetchrate).
+- Every call stores a new row. A raw row has no provider id, so a repeat call is not a no-op the way a repeated provider notification is; during processing a message with the same `Message-ID`, sender and content as one already stored is marked `handled` with the note `duplicate of a stored message with the same Message-ID`, and is not stored again.
+- `deliveredTo` is absent on messages handed in this way.
+- Call it only from your own authenticated route or function, the one that actually receives the raw message.
+
+**Example:**
+
+```ts
+export const receiveFromRouter = internalAction({
+  args: { mime: v.bytes() },
+  handler: async (ctx, { mime }): Promise<string> =>
+    // Call this from your own authenticated route or function, the one that
+    // actually receives the raw message. `verdicts` is omitted on purpose: the
+    // component then reads a trusted Authentication-Results header, or records
+    // no verdict. Pass `verdicts` only if your own router computed them.
+    await mail.receiveRaw(ctx, { mime, source: "console-router" }),
+});
+```
+
+**See also:** [`onInbound`](hooks.md#oninbound), [`InboundForApp`](types.md#inboundforapp), [`listUnhandled`](#listunhandled).
+
+## Attachment downloads
+
+[`attachmentUrl`](sending.md#attachmenturl) has one entry, on the Sending page. It takes the id of an inbound or an outbound attachment, from the `attachments` of a [`MessageView`](types.md#messageview) or of an `onInbound` message.
