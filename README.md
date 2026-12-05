@@ -40,7 +40,7 @@ Sending:
 - **Test mode**, on by default: only addresses you allowlist are really sent to.
 - **Resend to SES cutover** (and back) by flipping `sendVia`, keeping suppressions, unsubscribes and threads.
 
-Credentials never enter the component: your app supplies them from a callback, per use.
+Your app supplies credentials from a callback, per use; the component uses them in memory and never stores them.
 
 Status: released (0.1.x) and tested live against Resend and Amazon SES. What was confirmed, and what is still open, is under [Verified live, and what is not yet](https://convex-email.dev/verified-live/).
 
