@@ -58,11 +58,11 @@ export const OPTIONS = [
   "inboundFetchRate",
 ] as const;
 
-type Equals<A, B> =
+export type Equals<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
     ? true
     : false;
-type Expect<T extends true> = T;
+export type Expect<T extends true> = T;
 
 export type _members = Expect<
   Equals<keyof Email, (typeof EMAIL_MEMBERS)[number]>
