@@ -6,24 +6,24 @@ This guide is about where a message's tenant comes from. That depends on how you
 
 Tickets, statuses and assignees, the trust rules for acting on a message (DMARC, `senderWasRecipient`), and spam are covered in the [support-desk guide](support-desk.md); this guide links to it rather than repeating them. Reply by email is in its [own guide](reply-by-email.md).
 
-The live demo at [convex-email.dev](https://convex-email.dev) shows the receiving side of the component: incoming mail, grouped by thread.
+The live demo at [demo.convex-email.dev](https://demo.convex-email.dev) shows the receiving side of the component: incoming mail, grouped by thread.
 
 Every code block here is copied from [`example/convex/guides/teamInbox.ts`](../../example/convex/guides/teamInbox.ts), which `bun run check` type-checks against the component's real API.
 
 ## Before you start
 
-You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your inbox domain (see [What your app writes](../../README.md#what-your-app-writes), [Tenants](../../README.md#tenants), [Inbound mail](../../README.md#inbound-mail), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)).
+You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your inbox domain (see [What your app writes](../what-your-app-writes.md), [Tenants](../tenants.md), [Inbound mail](../inbound.md), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
 
 In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `httpRouter`, `Auth` and `GenericDatabaseReader` from `convex/server`. In your app, put the code in `convex/teamInbox.ts`, add the four tables (the three below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericId<"inboxMessages">` is `Id<"inboxMessages">`).
 
 ## Two set-ups
 
-**(a) One shared Resend account (the common case).** Every tenant's inbox is on the one account. Resend sends every event to every webhook endpoint, so you mount one account-level route (`mail.webhookHandler("resend")`, no `tenantPathPrefix`) and leave the default `tenant` unset in the `Email` options (see [Tenants](../../README.md#tenants) and step 3 of [Resend set-up](../../README.md#resend-set-up)). If you set one anyway, the component gives every message on that route the default tenant, and `fileTeamMail` treats the default like no tenant and routes by recipient, so the default tenant never collects the other tenants' mail; replies then adopt no tenant and get no `parent`, so threads can split. Then:
+**(a) One shared Resend account (the common case).** Every tenant's inbox is on the one account. Resend sends every event to every webhook endpoint, so you mount one account-level route (`mail.webhookHandler("resend")`, no `tenantPathPrefix`) and leave the default `tenant` unset in the `Email` options (see [Tenants](../tenants.md) and step 3 of [Resend set-up](../get-started/resend.md)). If you set one anyway, the component gives every message on that route the default tenant, and `fileTeamMail` treats the default like no tenant and routes by recipient, so the default tenant never collects the other tenants' mail; replies then adopt no tenant and get no `parent`, so threads can split. Then:
 
 - Inbound mail arrives with no tenant. The one exception is a reply to a message you sent with a `tenant`, from one of that message's recipients: it takes that message's tenant, and `onInbound` gets `tenantAdopted: true`.
 - Your `onInbound` mutation maps the recipient address to a tenant in your own `tenantInboxes` table, and stores the tenant on your own rows. The component's message keeps its own tenant (none, or the adopted one), which is not necessarily the tenant your app filed it for.
 - So every read of the component's message (`get`, `inboundBody`, `attachmentUrl`) is authorised through your own row, never through the `tenant` that `get` returns.
-- Your `credentials` callback returns the shared account's credentials whatever the tenant, including `tenant: null` (the account-level route's webhook verification and inbound fetch), as the README's `credentials` in [What your app writes](../../README.md#what-your-app-writes) does.
+- Your `credentials` callback returns the shared account's credentials whatever the tenant, including `tenant: null` (the account-level route's webhook verification and inbound fetch), as the `credentials` in [What your app writes](../what-your-app-writes.md) does.
 
 **(b) Per-tenant provider accounts, or per-tenant SES SNS subscriptions.** Each tenant's webhooks arrive on their own route, mounted with `tenantPathPrefix`, and your `credentials` callback returns each tenant's own secrets (the callback receives `tenant`). The component verifies each request with the tenant's credentials and stores its inbound mail and events in that tenant, so the component's tenant is authoritative.
 
@@ -257,11 +257,11 @@ Routing by `deliveredTo` is safe for tenants: a tenant gets a message only when 
 
 A message can reach the inboxes of several tenants, for example a customer who writes to two of your tenants at once. It is filed once for each of them, at the first of each tenant's inboxes it was delivered to. Each of those tenants was a recipient the sender chose, so each gets only what was sent to it. Holding the message for a person instead would make them decide what the delivery already says. The rows all point at the same component message, which is handled once.
 
-The component keeps at most 500 addresses in each of `to`, `cc` and `deliveredTo` (see [Inbound mail](../../README.md#inbound-mail)), so the lookups are bounded. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
+The component keeps at most 500 addresses in each of `to`, `cc` and `deliveredTo` (see [Inbound mail](../inbound.md)), so the lookups are bounded. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
 
 ### What `tenantAdopted` means here
 
-On the account-level route, a reply to a message you sent with a `tenant` takes that tenant when its `From` was one of the message's recipients, and arrives with `tenantAdopted: true` (see [Tenants](../../README.md#tenants)). It says which tenant's message the reply answers, not whom the sender wrote to: a customer can answer one tenant's mail and address it to another tenant's inbox. So `fileTeamMail` does not route by an adopted tenant; it routes by the inboxes the reply was delivered to, as for any other mail.
+On the account-level route, a reply to a message you sent with a `tenant` takes that tenant when its `From` was one of the message's recipients, and arrives with `tenantAdopted: true` (see [Tenants](../tenants.md)). It says which tenant's message the reply answers, not whom the sender wrote to: a customer can answer one tenant's mail and address it to another tenant's inbox. So `fileTeamMail` does not route by an adopted tenant; it routes by the inboxes the reply was delivered to, as for any other mail.
 
 The adopted tenant still matters in two places:
 
@@ -280,7 +280,7 @@ Threading follows the `In-Reply-To` and `References` headers the sender wrote, s
 
 Mail delivered to no inbox is stored in `unroutedMail` and returned as `handled: true`. That is a choice, with a cost either way:
 
-- **Handled (this guide).** The component's copy is handled, so the retention `cleanup` deletes its body and attachments after the cut-off, and with `purge: true` the message itself (see [Housekeeping](../../README.md#housekeeping)). Nobody is asked to look at it. Your `unroutedMail` row keeps the sender, the recipients and the subject, so an operator can find a misaddressed message, add the missing inbox for future mail, or tell the sender.
+- **Handled (this guide).** The component's copy is handled, so the retention `cleanup` deletes its body and attachments after the cut-off, and with `purge: true` the message itself (see [Housekeeping](../housekeeping.md)). Nobody is asked to look at it. Your `unroutedMail` row keeps the sender, the recipients and the subject, so an operator can find a misaddressed message, add the missing inbox for future mail, or tell the sender.
 - **Unhandled.** Returning `handled: false` instead keeps it in `listUnhandled` for a person, and `retryInbound` runs `onInbound` again once you have added the inbox. But `cleanup` never purges unhandled mail, so every misaddressed and spam message keeps its body and attachments until someone acts on it.
 
 The support-desk guide explains the same trade-off in [Spam and held mail: handled or unhandled](support-desk.md#spam-and-held-mail-handled-or-unhandled).
@@ -507,7 +507,7 @@ http.route({
 
 Exactly one path segment after the prefix is the tenant, matching `[A-Za-z0-9._~-]{1,128}`, so tenant ids must fit that; anything else is a 400. Point each tenant's own Resend webhook, or its SES SNS subscription, at its own URL, and never the shared account's: Resend would send the shared account's every event to it.
 
-The component verifies each request with that tenant's credentials, so your `credentials` callback must return the tenant's own secrets for its `tenant`, and, if you also have a shared account, that account's for `tenant: null` and for the tenants on it. The README's `tenantCredentials` in [Credentials and the security model](../../README.md#credentials-and-the-security-model) shows a per-tenant lookup; throw for a tenant you do not know, and the webhook gets a 500 and is not stored.
+The component verifies each request with that tenant's credentials, so your `credentials` callback must return the tenant's own secrets for its `tenant`, and, if you also have a shared account, that account's for `tenant: null` and for the tenants on it. The `tenantCredentials` in [Credentials and the security model](../security.md) shows a per-tenant lookup; throw for a tenant you do not know, and the webhook gets a 500 and is not stored.
 
 On Resend, the adapter's `ownDomains` filter applies on every route, so list the receiving domains of the tenants' own accounts too.
 
@@ -515,7 +515,7 @@ Replies go out through `sendVia`, the same provider for every tenant, with the c
 
 ## Retention
 
-`cleanup` deletes the component's stored bodies and attachment files after its cut-off, and with `purge: true` handled messages too (see [Housekeeping](../../README.md#housekeeping)). Your rows, and the text you stored on them, stay.
+`cleanup` deletes the component's stored bodies and attachment files after its cut-off, and with `purge: true` handled messages too (see [Housekeeping](../housekeeping.md)). Your rows, and the text you stored on them, stay.
 
 - A message over 256 KiB has no text on its row, so its body is gone once `cleanup` reaches it.
 - `reply` reads the original with `get`. After `purge` deletes it, `reply` throws "the message is gone". Keep the purge cut-off longer than your teams take to answer.

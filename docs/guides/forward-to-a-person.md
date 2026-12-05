@@ -8,7 +8,7 @@ Every code block here is copied from [`example/convex/guides/forwardToPerson.ts`
 
 ## Before you start
 
-You need the set-up from the README: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [Inbound mail](../../README.md#inbound-mail), [Forward a message](../../README.md#forward-a-message), and [Resend set-up](../../README.md#resend-set-up) or [Amazon SES set-up](../../README.md#amazon-ses-set-up)). Forwards go out from a domain you send from.
+You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and `credentials` callback, and a provider receiving mail for your domain (see [Inbound mail](../inbound.md), [Forward a message](../inbound.md#forward-a-message), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)). Forwards go out from a domain you send from.
 
 In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the `InboundForApp` type come from `@sayedhfatimi/convex-email`, `v` from `convex/values`, and `defineTable`, `Auth` and `GenericDatabaseReader` from `convex/server`. In your app, put the code in `convex/forwardToPerson.ts`, add the tables to `defineSchema` under their names, and use the builders from `./_generated/server` and `Doc` and `DataModel` from `./_generated/dataModel`.
 
@@ -213,6 +213,6 @@ The subject is "Fwd: " plus the original's, never doubled. The attachments are t
 
 ## Retention
 
-`cleanup` removes the bodies of handled inbound mail older than its cut-off, in any run (see [Housekeeping](../../README.md#housekeeping)); with `purge: true` it deletes the message too. A forward of a message whose body is gone throws, and of one that is deleted throws "no such message". A forward already queued when its original is purged fails permanently, with an error saying the body was removed, and is not retried: forward from `onInbound`, or soon after the mail arrives, and keep the purge cut-off longer than people take to press the button.
+`cleanup` removes the bodies of handled inbound mail older than its cut-off, in any run (see [Housekeeping](../housekeeping.md)); with `purge: true` it deletes the message too. A forward of a message whose body is gone throws, and of one that is deleted throws "no such message". A forward already queued when its original is purged fails permanently, with an error saying the body was removed, and is not retried: forward from `onInbound`, or soon after the mail arrives, and keep the purge cut-off longer than people take to press the button.
 
 A forward that has been delivered does not depend on the original any more: its body was composed and stored when it was sent.

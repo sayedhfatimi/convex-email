@@ -2,7 +2,7 @@
 
 These guides are walkthroughs of building products on the receiving side of the component. Every code sample in them is type-checked, because it comes from `example/convex/guides/`.
 
-The live demo at [convex-email.dev](https://convex-email.dev) shows the same ideas running: incoming mail as tickets, grouped by thread.
+The live demo at [demo.convex-email.dev](https://demo.convex-email.dev) shows the same ideas running: incoming mail as tickets, grouped by thread.
 
 - [Build a support desk](support-desk.md): mail to one address becomes a ticket per thread with a status and an assignee, and the key idea is that the thread, not the sender, decides which ticket a message belongs to.
 - [Reply by email](reply-by-email.md): people answer your notification emails and the answer is posted as their comment, and the key idea is to act only when the component shows the message answers a notification you sent to that person.
