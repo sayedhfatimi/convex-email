@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.12 — 2026-12-09
+
+No change to the published package's API. One fix to what is sent.
 
 ### Fixed
 
