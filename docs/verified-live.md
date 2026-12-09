@@ -11,9 +11,17 @@ Checked against the real services on 2026-12-03, on Resend and on SES in eu-nort
 - **Inbound on SES** works end to end (MX, receipt rule, S3, SNS, the component), with SES's own SPF/DKIM/DMARC verdicts.
 - **Switching providers** (`sendVia` from SES back to Resend) keeps suppressions.
 
+Checked on 2026-12-09, in production on SES in us-east-1 (out of the sandbox) and on Resend:
+
+- **SES in us-east-1** delivers the header `<MessageId@email.amazonses.com>`, which the component records, and a reply to it threads.
+- **A send with `html` and no `text`** goes out as `multipart/alternative` with a derived `text/plain` part (since 0.1.12).
+- **Forwarding on Resend:** `mail.forward` of a received message arrives with its attachments and the original's From, Date, Subject, To and Cc above its body.
+- **Bcc'd mail on Resend** is accepted, and `deliveredTo` names the Bcc'd address. Since 0.1.13, `to` and `cc` show the visible recipients from the message's headers.
+- **Inline images on Resend:** an inline `cid:` image arrives as a `data:` URI, which the HTML cleaner keeps.
+
 Not yet verified live:
 
-- The us-east-1 SES header host (`email.amazonses.com`), which is covered by tests only.
 - A send for a tenant on SES (SES `TenantName`).
 - A late Resend event arriving after switching to SES.
+- Forwarding mail received on SES.
 - How large a message the default runtime can send and receive. The 10 MiB cap is deliberately conservative until then.
