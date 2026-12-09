@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+No change to the published package's API or behaviour. Documentation only.
+
+### Changed
+
+- The README opens with links to the docs, the API reference, the guides, the live demo, npm and this changelog, as the first line the Convex Components Directory shows (PR 24).
+- *Verified live* adds what was checked on 2026-12-09: SES in us-east-1 out of the sandbox (its `Message-ID` host, recorded, replies thread), HTML-only sends as `multipart/alternative`, forwarding, Bcc'd mail and inline images on Resend. The us-east-1 host moves off the not-yet-verified list, and forwarding mail received on SES joins it.
+
 ## 0.1.13 — 2026-12-09
 
 No change to the published package's API. One fix to what inbound mail records.
