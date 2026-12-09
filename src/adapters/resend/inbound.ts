@@ -1,5 +1,6 @@
 import { parseAddressList } from "../../shared/address.js";
 import { toVerdict } from "../../shared/authResults.js";
+import { addressesFromHeaders } from "../../shared/mime.js";
 import { discardBody, readCapped } from "../../shared/readCapped.js";
 import type {
   Addr,
@@ -245,8 +246,10 @@ export async function fetchResendInbound(
     ...(inReplyTo ? { inReplyTo } : {}),
     references,
     from: from ?? { address: "" },
-    to: addrs(full.to),
-    cc: addrs(full.cc),
+    // The headers carry the visible To and Cc. The payload's `to` is the
+    // delivery recipient, so for Bcc'd mail it names our address instead.
+    to: addressesFromHeaders(headers, "To") ?? addrs(full.to),
+    cc: addressesFromHeaders(headers, "Cc") ?? addrs(full.cc),
     replyTo: addrs(full.reply_to),
     subject: str(full.subject),
     ...(str(full.text) ? { text: str(full.text) } : {}),

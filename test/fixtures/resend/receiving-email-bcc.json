@@ -1,0 +1,48 @@
+{
+  "attachments": [],
+  "authentication": {
+    "dkim": "pass",
+    "dmarc": "pass",
+    "spf": "pass"
+  },
+  "bcc": [],
+  "cc": [],
+  "created_at": "2026-12-03T13:41:57.814Z",
+  "from": "sender@example.org",
+  "headers": {
+    "authentication-results": "receive.forge.rmta.net; spf=pass smtp.mailfrom=sender@example.org; dkim=pass header.d=example.org header.i=@example.org; dmarc=pass header.from=example.org",
+    "content-type": "multipart/signed",
+    "date": "\"2026-12-03T13:41:52.000Z\"",
+    "dkim-signature": "v=1",
+    "feedback-id": "00000000:user:example",
+    "from": "\"Example Sender\" <sender@example.org>",
+    "message-id": "<bcc123example@example.org>",
+    "mime-version": "1.0",
+    "received": "from mail.example.org (192.0.2.10) by receive.forge.rmta.net (KumoMTA 10.1.1.12)  with ESMTPS (TLSv1_3:TLS13_AES_256_GCM_SHA384)  id 4e51c14bef1f11f198a10afff3a6c63d for <bcc-probe@resend-test.convex-email.dev>; Thu, 3 Dec 2026 13:41:56 +0000",
+    "received-spf": "pass (receive.forge.rmta.net: domain of example.org designates 192.0.2.10 as permitted sender) client-ip=192.0.2.10; envelope-from=sender@example.org; helo=mail.example.org;",
+    "return-path": "sender@example.org",
+    "subject": "convex-email probe: bcc",
+    "to": "\"Visible Recipient\" <recipient@example.org>",
+    "x-kumoref": "REDACTED",
+    "x-pm-message-id": "0000000000000000000000000000000000000000",
+    "cc": "copy@example.org, \"Second Copy\" <copy2@example.org>"
+  },
+  "html": "<div>This is a convex-email probe, sent with the probe address in Bcc only.</div>",
+  "html_format": "data_uri",
+  "id": "5b1e2c3d-4f50-4a61-8b72-93a4b5c6d7e8",
+  "message_id": "<bcc123example@example.org>",
+  "object": "email",
+  "raw": {
+    "download_url": "https://cdn.resend.app/receiving/raw/REDACTED?Signature=REDACTED",
+    "expires_at": "2026-12-03T14:43:50.493Z"
+  },
+  "received_for": [
+    "bcc-probe@resend-test.convex-email.dev"
+  ],
+  "reply_to": [],
+  "subject": "convex-email probe: bcc",
+  "text": "This is a convex-email probe, sent with the probe address in Bcc only.",
+  "to": [
+    "bcc-probe@resend-test.convex-email.dev"
+  ]
+}

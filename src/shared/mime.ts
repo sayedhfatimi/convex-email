@@ -1,4 +1,4 @@
-import PostalMime from "postal-mime";
+import PostalMime, { addressParser } from "postal-mime";
 import { parseAddressList } from "./address";
 import type { Addr, ParsedInbound } from "./types";
 
@@ -27,6 +27,29 @@ function headerValue(
   name: string,
 ): string | undefined {
   return headers.find((h) => h.key === name)?.value;
+}
+
+/**
+ * The addresses of every header called `name` (case-insensitive), parsed as
+ * the MIME path parses them: encoded names decoded, groups flattened.
+ * Undefined when no such header names an address or a group, so the caller
+ * can fall back; an empty group such as `undisclosed-recipients:;` is `[]`.
+ */
+export function addressesFromHeaders(
+  headers: { name: string; value: string }[],
+  name: string,
+): Addr[] | undefined {
+  const lower = name.toLowerCase();
+  const parsed: PmAddress[] = [];
+  for (const h of headers) {
+    if (h.name.toLowerCase() === lower && h.value.trim()) {
+      parsed.push(...(addressParser(h.value) as PmAddress[]));
+    }
+  }
+  const usable = parsed.filter(
+    (a) => a.group !== undefined || (a.address ?? "").includes("@"),
+  );
+  return usable.length > 0 ? toAddrs(usable) : undefined;
 }
 
 /** Parse raw RFC 822 bytes. HTML is returned raw; callers sanitize separately. */

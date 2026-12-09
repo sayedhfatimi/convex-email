@@ -8,6 +8,7 @@ import received from "../../../test/fixtures/resend/email-received.json";
 import sent from "../../../test/fixtures/resend/email-sent.json";
 import receivingAttachment from "../../../test/fixtures/resend/receiving-attachment.json";
 import receivingEmail from "../../../test/fixtures/resend/receiving-email.json";
+import receivingEmailBcc from "../../../test/fixtures/resend/receiving-email-bcc.json";
 import type { OutboundPayload } from "../../shared/types.js";
 import { getAdapter } from "../index.js";
 import { resendAdapter } from "./index.js";
@@ -616,7 +617,7 @@ describe("fetchInbound", () => {
       references: [
         "<010201a23ba57308-7f5476e8-0b46-4aef-a4e9-7d49e92c56af-000000@eu-west-1.amazonses.com>",
       ],
-      to: [{ address: "probe@resend-test.convex-email.dev" }],
+      to: [{ address: "probe@resend-test.convex-email.dev", name: "Probe" }],
       subject: "Re: convex-email probe: attachment",
     });
     expect(parsed.text).toContain("Sent with Proton Mail");
@@ -749,6 +750,70 @@ describe("fetchInbound", () => {
     expect(
       (await resendAdapter.fetchInbound(creds, notification)).from.name,
     ).toBe("Example Sender");
+  });
+
+  test("Bcc'd mail keeps the visible To and Cc from the headers, not the delivery recipient", async () => {
+    route({ [EMAIL_URL]: () => jsonResponse(receivingEmailBcc) });
+    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    expect(parsed.to).toEqual([
+      { address: "recipient@example.org", name: "Visible Recipient" },
+    ]);
+    expect(parsed.cc).toEqual([
+      { address: "copy@example.org" },
+      { address: "copy2@example.org", name: "Second Copy" },
+    ]);
+  });
+
+  test("an empty To group (undisclosed recipients) stays empty", async () => {
+    noAttachments({
+      to: ["bcc-probe@resend-test.convex-email.dev"],
+      headers: { ...receivingEmail.headers, to: "undisclosed-recipients:;" },
+    });
+    expect((await resendAdapter.fetchInbound(creds, notification)).to).toEqual(
+      [],
+    );
+  });
+
+  test("To and Cc fall back to the payload when the header is missing or unparseable", async () => {
+    const { to: _to, ...withoutTo } = receivingEmail.headers;
+    noAttachments({
+      headers: withoutTo,
+      cc: ["fallback-cc@example.org"],
+    });
+    let parsed = await resendAdapter.fetchInbound(creds, notification);
+    expect(parsed.to).toEqual([
+      { address: "probe@resend-test.convex-email.dev" },
+    ]);
+    expect(parsed.cc).toEqual([{ address: "fallback-cc@example.org" }]);
+    noAttachments({
+      headers: { ...receivingEmail.headers, to: "not an address", cc: "" },
+      cc: ["fallback-cc@example.org"],
+    });
+    parsed = await resendAdapter.fetchInbound(creds, notification);
+    expect(parsed.to).toEqual([
+      { address: "probe@resend-test.convex-email.dev" },
+    ]);
+    expect(parsed.cc).toEqual([{ address: "fallback-cc@example.org" }]);
+  });
+
+  test("encoded display names and repeated To headers are read like SES's MIME parse", async () => {
+    route({
+      [EMAIL_URL]: () =>
+        jsonResponse({
+          ...receivingEmail,
+          attachments: [],
+          to: ["bcc-probe@resend-test.convex-email.dev"],
+          headers: [
+            { name: "To", value: "=?UTF-8?B?SsO8cmdlbg==?= <j@example.org>" },
+            { name: "to", value: "Group: a@example.org, B <b@example.org>;" },
+          ],
+        }),
+    });
+    expect((await resendAdapter.fetchInbound(creds, notification)).to).toEqual([
+      { address: "j@example.org", name: "J\u00fcrgen" },
+      { address: "a@example.org" },
+      { address: "b@example.org", name: "B" },
+    ]);
   });
 
   test("accepts headers as an array", async () => {
