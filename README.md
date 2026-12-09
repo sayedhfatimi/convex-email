@@ -13,6 +13,8 @@
 
 <!-- START: Include on https://convex.dev/components -->
 
+**[Docs](https://convex-email.dev)** · **[API reference](https://convex-email.dev/reference/)** · **[Guides](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/README.md)** · **[Live demo](https://demo.convex-email.dev)** · **[npm](https://www.npmjs.com/package/@sayedhfatimi/convex-email)** · **[Changelog](https://github.com/sayedhfatimi/convex-email/blob/main/CHANGELOG.md)**
+
 Send **and receive** email in [Convex](https://convex.dev), on Resend or Amazon SES, so you can build inboxes, support desks and reply-by-email into your app. One client class, `Email`, stores every message and delivery event and keeps suppressions, unsubscribes and threads in one place, so you can move from one provider to the other without losing any of it.
 
 Live demo: [demo.convex-email.dev](https://demo.convex-email.dev) is a public inbox: email it and watch your message arrive, parsed and verified, grouped into tickets by thread. It also sends to Resend's test addresses. Its source is [convex-email-demo](https://github.com/sayedhfatimi/convex-email-demo).
