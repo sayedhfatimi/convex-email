@@ -17,7 +17,7 @@ import type { RuntimeConfig, SendResult } from "../shared/types.js";
 import { verifyUnsubToken } from "../shared/unsubToken.js";
 import { register } from "../test.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
-import { RECORD_FAILED, STUCK } from "./deliver.js";
+import { MAX_DERIVE_HTML_BYTES, RECORD_FAILED, STUCK } from "./deliver.js";
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
 
@@ -1255,5 +1255,171 @@ describe("deliver.watch", () => {
     });
     expect(view).not.toBeNull();
     expect(Object.keys(view as object)).not.toContain("deliveryWorkId");
+  });
+});
+
+describe("derived text", () => {
+  const HTML =
+    '<p>Hello <b>Ada</b>,</p><p><a href="https://app.example/verify">Verify your email</a></p>';
+  const DERIVED =
+    "Hello Ada,\n\nVerify your email [https://app.example/verify]";
+
+  const readStored = async (t: unknown, id: Id<"_storage"> | undefined) =>
+    id === undefined
+      ? undefined
+      : await (
+          t as {
+            runInComponent: (
+              path: string,
+              f: (ctx: {
+                storage: { get: (id: Id<"_storage">) => Promise<Blob | null> };
+              }) => Promise<string | undefined>,
+            ) => Promise<string | undefined>;
+          }
+        ).runInComponent(
+          "email",
+          async (ctx) => await (await ctx.storage.get(id))?.text(),
+        );
+
+  test("an HTML-only send goes out with text derived from the HTML, stored on the row", async () => {
+    const { t, fake, send, get, drain } = await setup();
+    const r = await send({ html: HTML, text: undefined });
+    expect((await get(r.messageId)).textStorageId).toBeUndefined();
+    await drain();
+    expect(fake.sent[0]?.html).toBe(HTML);
+    expect(fake.sent[0]?.text).toBe(DERIVED);
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(await readStored(t, m.textStorageId)).toBe(DERIVED);
+  });
+
+  test("the app's own text wins over the HTML", async () => {
+    const { t, fake, send, get, drain } = await setup();
+    const r = await send({ html: HTML, text: "the app's text" });
+    await drain();
+    expect(fake.sent[0]?.text).toBe("the app's text");
+    const m = await get(r.messageId);
+    expect(await readStored(t, m.textStorageId)).toBe("the app's text");
+  });
+
+  test("a retry sends the text the first attempt stored", async () => {
+    const { t, fake, send, get, drain } = await setup([
+      { ok: false, retryable: true, error: "429 slow down" },
+      { ok: true, providerId: "p2" },
+    ]);
+    const r = await send({ html: HTML, text: undefined });
+    await drain();
+    expect(fake.sent.map((p) => p.text)).toEqual([DERIVED, DERIVED]);
+    const m = await get(r.messageId);
+    expect(m.status).toBe("sent");
+    expect(await readStored(t, m.textStorageId)).toBe(DERIVED);
+  });
+
+  test("HTML with no text goes out alone", async () => {
+    const { fake, send, get, drain } = await setup();
+    const r = await send({
+      html: '<img src="https://app.example/logo.png" alt="Logo">',
+      text: undefined,
+    });
+    await drain();
+    expect(fake.sent[0]?.text).toBeUndefined();
+    expect((await get(r.messageId)).textStorageId).toBeUndefined();
+  });
+
+  test("HTML over the derive limit goes out alone", async () => {
+    const { fake, send, get, drain } = await setup();
+    const html = `<p>${"a".repeat(MAX_DERIVE_HTML_BYTES)}</p>`;
+    const r = await send({ html, text: undefined });
+    await drain();
+    expect(fake.sent[0]?.html).toBe(html);
+    expect(fake.sent[0]?.text).toBeUndefined();
+    expect((await get(r.messageId)).textStorageId).toBeUndefined();
+  });
+
+  test("no text is derived when it would take the message over the provider's limit", async () => {
+    const { fake, send, get, drain } = await setup();
+    // 1000 bytes allowed: the HTML fits, HTML plus its text does not.
+    const small = createFakeAdapter({
+      capabilities: { maxMessageBytes: 1000 },
+    });
+    setAdapterForTesting("resend", small);
+    const html = `<p>${"a".repeat(600)}</p>`;
+    const r = await send({ html, text: undefined });
+    await drain();
+    expect(fake.sent).toHaveLength(0);
+    expect(small.sent[0]?.text).toBeUndefined();
+    expect((await get(r.messageId)).textStorageId).toBeUndefined();
+  });
+
+  test("a message in test mode is never derived", async () => {
+    const { config, send, get, drain } = await setup();
+    const r = await send(
+      { html: HTML, text: undefined },
+      { ...config, testMode: true },
+    );
+    await drain();
+    expect((await get(r.messageId)).textStorageId).toBeUndefined();
+  });
+});
+
+describe("derived text through the real adapters", () => {
+  const HTML = "<h1>Welcome</h1><p>Thanks for signing up.</p>";
+  const DERIVED = "Welcome\n\nThanks for signing up.";
+  const SES = {
+    provider: "ses",
+    region: "eu-west-1",
+    accessKeyId: "AKIATESTACCESSKEY1234",
+    secretAccessKey: "test/secret+access/key/value0123456789abcdef",
+    configurationSets: {},
+    trustedTopicArns: [],
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  test("SES gets both an Html and a Text body for an HTML-only send", async () => {
+    const { send, get, drain, config } = await setup();
+    resetAdaptersForTesting();
+    script.respond = (call) =>
+      call.purpose === "unsubscribe" ? { unsubscribeSecret: SECRET } : SES;
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ MessageId: "0100abc-000000" }), {
+          status: 200,
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const r = await send(
+      { html: HTML, text: undefined },
+      { ...config, providers: ["ses"], sendVia: "ses" },
+    );
+    await drain();
+    expect((await get(r.messageId)).status).toBe("sent");
+    const req = (fetchMock.mock.calls.at(-1) as unknown as [Request])[0];
+    const body = JSON.parse(await req.clone().text());
+    expect(body.Content.Simple.Body).toEqual({
+      Html: { Data: HTML, Charset: "UTF-8" },
+      Text: { Data: DERIVED, Charset: "UTF-8" },
+    });
+  });
+
+  test("Resend gets both html and text for an HTML-only send", async () => {
+    const { send, get, drain } = await setup();
+    resetAdaptersForTesting();
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ id: "re_1" }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const r = await send({ html: HTML, text: undefined });
+    await drain();
+    expect((await get(r.messageId)).status).toBe("sent");
+    const [, init] = fetchMock.mock.calls.at(-1) as unknown as [
+      string,
+      RequestInit,
+    ];
+    const body = JSON.parse(init.body as string);
+    expect(body.html).toBe(HTML);
+    expect(body.text).toBe(DERIVED);
   });
 });

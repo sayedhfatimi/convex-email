@@ -7,6 +7,7 @@ import {
 import { v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
 import { composeForward, originalFromRow } from "../shared/forward.js";
+import { htmlToText } from "../shared/htmlToText.js";
 import type { OutboundPayload, SendResult, Stream } from "../shared/types.js";
 import { signUnsubToken } from "../shared/unsubToken.js";
 import { components, internal } from "./_generated/api.js";
@@ -214,6 +215,29 @@ export const setForwardBodies = internalMutation({
         await ctx.storage.delete(id);
       }
     }
+    return true;
+  },
+});
+
+/**
+ * Record the text derived from an HTML-only message's body, once. When the
+ * row already has text (an earlier attempt stored it) or its bodies were
+ * purged, the passed file is deleted and this returns false.
+ */
+export const setDerivedText = internalMutation({
+  args: { messageId: v.id("messages"), textStorageId: v.id("_storage") },
+  returns: v.boolean(),
+  handler: async (ctx, { messageId, textStorageId }) => {
+    const message = await ctx.db.get(messageId);
+    if (
+      !message ||
+      message.textStorageId !== undefined ||
+      message.bodiesPurgedAt !== undefined
+    ) {
+      await ctx.storage.delete(textStorageId);
+      return false;
+    }
+    await ctx.db.patch(messageId, { textStorageId });
     return true;
   },
 });
@@ -513,6 +537,59 @@ async function ensureForwardBodies(
   return "ok";
 }
 
+/**
+ * HTML above this many UTF-8 bytes is sent without a derived text part:
+ * `htmlparser2` is quadratic on hostile nesting, and real mail HTML is far
+ * smaller (Gmail clips a message at about 102 KB).
+ */
+export const MAX_DERIVE_HTML_BYTES = 2 * 1024 * 1024;
+
+const utf8Bytes = (s: string) => new TextEncoder().encode(s).byteLength;
+
+/**
+ * Plain text for a message the app sent with HTML only, so every provider
+ * sends `multipart/alternative` (SES sends single-part HTML otherwise). It is
+ * stored on the row, as a text part the app passed would be, so a retry
+ * reuses it and the message view shows it. Runs here, in the delivery action,
+ * not at enqueue: on hostile HTML the parser could outrun a mutation's time
+ * limit. Nothing is derived when the HTML is over `MAX_DERIVE_HTML_BYTES`,
+ * when it holds no text, or when the text would take the message over the
+ * provider's size limit.
+ */
+async function deriveText(
+  ctx: ActionCtx,
+  message: Doc<"messages">,
+  html: string,
+  attachments: Doc<"attachments">[],
+  maxMessageBytes: number,
+): Promise<string | undefined> {
+  const htmlBytes = utf8Bytes(html);
+  if (htmlBytes > MAX_DERIVE_HTML_BYTES) return undefined;
+  const text = htmlToText(html);
+  if (text === "") return undefined;
+  const total =
+    htmlBytes + utf8Bytes(text) + attachments.reduce((n, a) => n + a.size, 0);
+  if (total > maxMessageBytes) return undefined;
+  const textStorageId = await ctx.storage.store(
+    new Blob([text], { type: "text/plain" }),
+  );
+  try {
+    // False when an earlier attempt stored it first: same text, file deleted.
+    await ctx.runMutation(internal.deliver.setDerivedText, {
+      messageId: message._id,
+      textStorageId,
+    });
+  } catch (e) {
+    try {
+      await ctx.storage.delete(textStorageId);
+    } catch {
+      // best effort: the original error matters
+    }
+    throw e;
+  }
+  return text;
+}
+
 /** Compose a forward that is never sent (test mode), so it can be inspected. */
 export const composeOnly = internalAction({
   args: { messageId: v.id("messages") },
@@ -597,6 +674,19 @@ export const run = internalAction({
       throw e;
     }
 
+    const adapter = getAdapter(providerName);
+    const html = await readText(ctx, message.htmlStorageId);
+    const text =
+      message.textStorageId !== undefined || html === undefined
+        ? await readText(ctx, message.textStorageId)
+        : await deriveText(
+            ctx,
+            message,
+            html,
+            attachments,
+            adapter.capabilities.maxMessageBytes,
+          );
+
     const payload: OutboundPayload = {
       from: message.from,
       to: message.to,
@@ -604,8 +694,8 @@ export const run = internalAction({
       bcc: message.bcc,
       replyTo: message.replyTo,
       subject: message.subject,
-      html: await readText(ctx, message.htmlStorageId),
-      text: await readText(ctx, message.textStorageId),
+      html,
+      text,
       headers,
       attachments: await Promise.all(
         attachments.map(async (a) => {
@@ -632,7 +722,7 @@ export const run = internalAction({
 
     let result: SendResult;
     try {
-      result = await getAdapter(providerName).send(creds, payload);
+      result = await adapter.send(creds, payload);
     } catch (e) {
       // An exception is a transient fault; Workpool retries it. Nothing says
       // whether the provider got the message, so it counts as ambiguous.
