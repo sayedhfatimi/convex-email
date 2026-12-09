@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.14 — 2026-12-09
 
 No change to the published package's API or behaviour. Documentation only.
 
