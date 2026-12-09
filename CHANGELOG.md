@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.13 — 2026-12-09
 
 No change to the published package's API. One fix to what inbound mail records.
 
