@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+No change to the published package's API. One fix to what inbound mail records.
+
+### Fixed
+
+- Resend inbound mail now records the `to` and `cc` the sender wrote, read from the message's `To` and `Cc` headers, as SES inbound mail already does. Before, they came from Resend's API fields, whose `to` is the delivery recipient: for mail that named your address only in Bcc, `to` showed your Bcc'd address instead of the visible recipients, and so did the forwarded block and reply-all built from it. The API fields are used only when a header is missing or names no address. An empty group such as `undisclosed-recipients:;` gives an empty `to`. `deliveredTo` is unchanged: it still lists the delivery recipients from `received_for`.
+
+### Changed
+
+- The API reference checks pin the overview's context table to the method signatures, and match error quotes only against string literals in the code, with short quotes anchored at the start of a message (PR 22).
+- More tests (787 → 798).
+
 ## 0.1.12 — 2026-12-09
 
 No change to the published package's API. One fix to what is sent.
