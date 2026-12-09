@@ -48,7 +48,7 @@ Queue one message. It works from a mutation or an action, and returns as soon as
 - `is not a valid field name`: a header name has characters a header name cannot have. The message reads `header name "<name>" is not a valid field name`.
 - `is given more than once`: two headers have the same name, whatever the case. The message reads `header "<name>" is given more than once`.
 - `is set by the component`: a header name is one the component sets (From, To, Cc, Bcc, Sender, Reply-To, Subject, Date, Return-Path, MIME-Version, Message-ID, In-Reply-To, References, List-Unsubscribe, List-Unsubscribe-Post) or starts with `Content-`. The message reads `header "<name>" is set by the component`.
-- `value is over`: a header value is longer than 998 characters. The message reads `header "<name>" value is over 998 characters`.
+- `" value is over`: a header value is longer than 998 characters. The message reads `header "<name>" value is over 998 characters`.
 - `a bulk message with a category needs an unsubscribe configuration`: `stream` is `"bulk"`, `category` is set and the [`unsubscribe`](email-client.md#unsubscribe) option is missing.
 - `from is not a valid address`: `from` has no usable address.
 - `no domain for the Message-ID`: `messageIdDomain` is unset and `from` has no domain.
