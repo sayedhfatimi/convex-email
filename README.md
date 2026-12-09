@@ -33,6 +33,7 @@ Receiving, from Resend receiving, an SES receipt rule, or raw MIME you already h
 Sending:
 
 - **An outbox.** `mail.send` returns a message id at once; delivery runs in the background, with retries, on separate transactional and bulk queues.
+- **A text part for HTML-only mail.** A send with `html` and no `text` gets plain text derived from the HTML, so it goes out as `multipart/alternative` on Resend and SES alike.
 - **Suppression.** Hard bounces and complaints suppress the address for later sends.
 - **One-click unsubscribe.** RFC 8058 `List-Unsubscribe` headers with signed links, per category.
 - **Events.** Sent, delivered, bounced, complained and the rest update the message, with an optional `onEvent` hook. An optional `onUnsubscribe` hook tells your app when a recipient unsubscribes.

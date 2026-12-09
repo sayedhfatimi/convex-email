@@ -6,6 +6,8 @@ Being signed in is not enough to send. Every public sample from here on checks i
 
 `mail.send(ctx, input)` works from a mutation or an action and returns the message id. It validates, writes the message row and the bodies, and queues delivery; it does not wait for the provider.
 
+Pass `html`, `text` or both. With `html` alone, the component derives a plain-text part from the HTML when it delivers, so the mail goes out as `multipart/alternative` on both providers and the text is stored with the message. Pass your own `text` when you want to write it yourself; it is always sent as given. The limits are under [`send`](reference/sending.md#send) (Behaviour).
+
 ```ts
 /** A reply to a stored message, with a tag the app can read back. */
 export const sendTicketReply = mutation({

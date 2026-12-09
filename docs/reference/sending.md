@@ -23,7 +23,7 @@ Queue one message. It works from a mutation or an action, and returns as soon as
   - `replyTo` (`string | string[]`), optional. Same rules as `to`. No default.
   - `subject` (`string`), required. At most 998 characters, no control characters.
   - `html` (`string`), optional. The HTML body.
-  - `text` (`string`), optional. The plain-text body. At least one of `html` and `text` is required.
+  - `text` (`string`), optional. The plain-text body. At least one of `html` and `text` is required. With `html` and no `text`, the component derives the text from the HTML when it delivers; see Behaviour.
   - `attachments` ([`AttachmentId[]`](types.md#attachmentid)), optional. Ids from [`storeAttachment`](#storeattachment) or [`registerUpload`](#registerupload) in the same tenant as the message. An attachment links to one message only.
   - `inReplyTo` (`string`), optional. Either the id of a message the component stores or an RFC `Message-ID` such as `<id@example.com>`. See Behaviour.
   - `category` (`string`), optional. An unsubscribe category. Recipients who unsubscribed from it are dropped. See Behaviour.
@@ -69,13 +69,14 @@ Queue one message. It works from a mutation or an action, and returns as soon as
 - Idempotency: when a message with the same `idempotencyKey` exists in the same tenant, `send` returns its id and stores nothing, whatever the new call contains; nothing else is validated or compared. Keys are per tenant. A key can be used again once `cleanup({ purge: true })` has deleted its message.
 - Threading: `inReplyTo` as a component id sets the reply headers from that message and puts the reply in its thread. `inReplyTo` as an RFC `Message-ID` is looked up in the same tenant; when a stored message has it, the reply joins that thread, and when none does, the value is used as given for `In-Reply-To` and `References`, and starts a thread named by it. Without `inReplyTo`, the message starts its own thread.
 - Headers: the component adds `Message-ID`, and `In-Reply-To` and `References` for a reply, when it delivers. The headers you pass are sent as given.
+- Text for HTML-only mail: a message with `html` and no `text` is sent with a plain-text part derived from the HTML, so both providers send `multipart/alternative`. The text is derived when the message is delivered, not when `send` is called, and is stored on the message as if you had passed it, so a retry sends the same text and [`get`](#get) shows it. Links keep their URL in brackets and images are dropped. Nothing is derived when the HTML is over 2 MiB, when it has no visible text, or when the text would take the message over the provider's size limit; the message then goes out as HTML only. A message that is never delivered (`test`, `suppressed`) gets no derived text. Your own `text` is always sent as given.
 - Category headers: with `category` and the [`unsubscribe`](email-client.md#unsubscribe) option, the message must have exactly one recipient, and carries `List-Unsubscribe` and `List-Unsubscribe-Post` headers built when it is delivered. Without the option, a `category` still drops unsubscribed recipients and adds no headers, and a `"bulk"` message with a `category` is refused.
 - Tenant scoping: `suppressions`, `unsubscribes`, idempotency keys, `attachments` and an `inReplyTo` id are all looked up in the message's own tenant, so a message without a tenant sees only rows without one.
 - Streams: the `"transactional"` and `"bulk"` lanes have separate queues, so a bulk send does not delay a transactional one. See [`Stream`](types.md#stream).
 - `attachments` must be ids of the component's attachments table; Convex's argument validation refuses other strings.
 - The component cannot tell who is calling. Decide in your own function who may send and to whom, and take addresses from your own data rather than from client arguments.
 
-**Since:** another tenant's `inReplyTo` or `attachments` id has given the same error as a missing one since 0.1.7.
+**Since:** another tenant's `inReplyTo` or `attachments` id has given the same error as a missing one since 0.1.7. Text derived for HTML-only mail since 0.1.12.
 
 **Example:**
 

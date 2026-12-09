@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A message sent with `html` and no `text` now goes out with a plain-text part derived from the HTML (by the converter inbound mail uses for `textFromHtml`), so both providers send `multipart/alternative`. Before, SES sent such mail as single-part `text/html`; Resend had been generating a text part itself. The text is derived in the delivery job, not in `send`, and stored on the message like a `text` you pass, so a retry sends the same text and `get` shows it. Your own `text` always wins. Nothing is derived when the HTML is over 2 MiB, has no visible text, or the text would take the message over the provider's size limit; such mail goes out as HTML only, as before. Messages already queued when you upgrade get the text when they are delivered.
+
+### Changed
+
+- More tests (778 → 787).
+
 ## 0.1.11 — 2026-12-05
 
 No change to the published package's API. Two fixes to how the component behaves.
