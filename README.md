@@ -7,7 +7,7 @@
 
 <p align="center"><strong>Email for Convex, both ways.</strong></p>
 
-<p align="center"><a href="https://www.convex.dev/components/sayedhfatimi/convex-email"><img alt="Convex Component" src="https://www.convex.dev/components/badge/sayedhfatimi/convex-email"></a></p>
+<p align="center"><a href="https://www.convex.dev/components/sayedhfatimi/convex-email"><img alt="Convex Component" src="https://www.convex.dev/components/badge/sayedhfatimi/convex-email"></a> <a href="https://www.npmjs.com/package/@sayedhfatimi/convex-email"><img alt="npm" src="https://img.shields.io/npm/v/@sayedhfatimi/convex-email?logo=npm&label=npm&color=cb3837"></a></p>
 
 # @sayedhfatimi/convex-email
 
