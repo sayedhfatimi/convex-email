@@ -6,7 +6,7 @@ Receiving does not depend on [`sendVia`](../reference/email-client.md#sendvia). 
 
 ## Declare both providers
 
-List both in `providers`, point `sendVia` at the one that sends, and keep `resend.ownDomains` for Resend inbound:
+List both in `providers`, point `sendVia` at the one that sends, and set `resend.ownDomains`: with `"resend"` in `providers` and `onInbound` set, the constructor requires it, even in the reverse split where Resend only sends. With SES sending:
 
 ```ts
 /** The same options as the main example, with SES as the sending provider. */
@@ -46,8 +46,8 @@ Your [`credentials`](../reference/hooks.md#credentials) callback is asked with `
 
 For the split in this page:
 
-- **Resend, receiving only.** It needs `webhookSecret`, to verify the webhook, and `apiKey`, even though nothing is sent on Resend: the webhook gives the component only the message's id, sender and recipients, so it fetches the content and attachments from Resend's Receiving API with that key. The key must be one that can read received mail (in Resend's terms a full-access key; a sending-access key cannot).
-- **SES, sending only.** It needs the AWS keys, region and `configurationSets` to send, and `trustedTopicArns` listing the topics your configuration sets publish events to. Leave `inboundBuckets` out: with none listed, the adapter refuses every inbound fetch. The IAM policy needs `ses:SendEmail` only, not the `s3:GetObject` statement.
+- **Resend, receiving only.** It needs `webhookSecret`, to verify the webhook, and `apiKey`, even though nothing is sent on Resend: the component keeps only the message's id, sender and recipients from the webhook, so it fetches the content and attachments from Resend's Receiving API with that key. The key must be one that can read received mail (in Resend's terms a full-access key; a sending-access key cannot).
+- **SES, sending only.** It needs the AWS keys, region and `configurationSets` to send, and `trustedTopicArns` listing the topics your configuration sets publish events to. Leave `inboundBuckets` out: with none listed, the adapter refuses every inbound fetch. The IAM policy needs `ses:SendEmail` (plus what AWS requires for SES tenants, if you use them), not the `s3:GetObject` statement.
 - **The unsubscribe secret** is asked with `provider: null`, so it belongs to neither provider and signed links keep working whichever one sends.
 
 The callback may return the same object for every purpose of a provider; the component uses only what the purpose needs and keeps nothing.
