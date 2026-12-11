@@ -76,7 +76,10 @@ The argument of [`forward`](sending.md#forward). Each field is documented there,
 export type EmailOptions = {
   /** Every provider this deployment talks to. */
   providers: ProviderName[];
-  /** The provider new mail goes out on; flipping it is the cutover. */
+  /**
+   * The provider that sends new mail. Receiving doesn't depend on it: send on
+   * one provider while the other receives, or change it to move sending.
+   */
   sendVia: ProviderName;
   /** App function returning the credentials for `{ provider, tenant, purpose }`. */
   credentials: FunctionReference<

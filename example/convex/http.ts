@@ -7,7 +7,7 @@ const http = httpRouter();
 // back to /email/unsubscribe to complete the unsubscribe.
 const unsubscribedPage = `${need("EMAIL_APP_URL")}/unsubscribed`;
 
-// Each configured provider keeps its own route; both stay mounted in a cutover.
+// Each configured provider keeps its own route, whichever one sendVia names.
 http.route({
   path: "/email/webhook/resend",
   method: "POST",
