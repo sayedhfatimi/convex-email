@@ -23,6 +23,7 @@ export const mailOnSes = new Email(components.email, {
 
 - `sendVia` must be one of `providers`, or the constructor throws.
 - With `"resend"` in `providers` and `onInbound` set, the constructor throws unless `resend.ownDomains` names at least one domain: without it every Resend inbound message would be ignored.
+- Leaving `"resend"` out of `providers` doesn't turn its route off: Resend events for mail it sent earlier still apply. But the constructor then doesn't check `ownDomains`, and with none set every Resend inbound message is dropped, with a logged error naming the fix. To keep receiving on Resend, keep `"resend"` in `providers`.
 - Mount a webhook route for each provider, as in [What your app writes](../what-your-app-writes.md): `mail.webhookHandler("resend")` and `mail.webhookHandler("ses")`.
 
 ## What each webhook does

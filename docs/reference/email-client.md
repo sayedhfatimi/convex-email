@@ -136,6 +136,7 @@ Settings for the Resend adapter.
 - `ownDomains` (`string[]`): the domains you receive mail at. Each entry is trimmed, a leading `@` is removed, it is lower-cased, and an empty one is dropped.
 - A Resend inbound notification is accepted only when its `to`, `cc`, `bcc` or `received_for` names an address at one of these domains, and the `deliveredTo` of the message keeps only addresses at them. Mail for other domains on the same Resend account is ignored.
 - The constructor throws when `providers` includes `"resend"`, `onInbound` is set and no domain is left in `ownDomains`.
+- With no domain in `ownDomains` and no constructor error (`"resend"` not in `providers`, or no `onInbound`), a Resend route still applies delivery events, but drops every inbound message and logs an error with `console.error` that names the fix. Mail for other domains, with `ownDomains` set, is ignored without a log.
 
 **See also:** [`onInbound`](hooks.md#oninbound), [`InboundForApp`](types.md#inboundforapp).
 

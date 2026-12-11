@@ -4,11 +4,14 @@ import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import appSchema from "../../test/app/schema.js";
 import { received, resetScript, script } from "../../test/app/script.js";
+import resendDelivered from "../../test/fixtures/resend/email-delivered.json";
+import resendReceived from "../../test/fixtures/resend/email-received.json";
 import { createFakeAdapter } from "../adapters/fake.js";
 import {
   resetAdaptersForTesting,
   setAdapterForTesting,
 } from "../adapters/registry.js";
+import { resendAdapter } from "../adapters/resend/index.js";
 import { sesAdapter } from "../adapters/ses/index.js";
 import type {
   InboundNotification,
@@ -181,6 +184,31 @@ async function withMessage(
 }
 
 describe("webhooks.ingest and events.apply", () => {
+  test('without "resend" in providers or ownDomains, Resend events still apply and inbound is dropped with a logged error', async () => {
+    // An app that moved sending to SES and removed "resend" from providers:
+    // late events for its old Resend sends must keep working.
+    const s = await withMessage();
+    s.config.providers = ["ses"];
+    s.config.sendVia = "ses";
+    s.fake.parseWebhook = resendAdapter.parseWebhook;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const delivered = structuredClone(resendDelivered);
+    delivered.data.email_id = "p1";
+    s.setVerify({ ok: true, payload: delivered, deliveryId: "msg_1" });
+    expect(await s.ingest([])).toEqual({ status: 200, body: "ok" });
+    expect((await s.get(s.id)).status).toBe("delivered");
+    expect(await s.all("events")).toHaveLength(1);
+    expect(logged).not.toHaveBeenCalled();
+
+    s.setVerify({ ok: true, payload: resendReceived, deliveryId: "msg_2" });
+    expect(await s.ingest([])).toEqual({ status: 200, body: "ok" });
+    expect(await s.all("inbound")).toHaveLength(0);
+    expect(logged).toHaveBeenCalledTimes(1);
+    expect(String(logged.mock.calls[0]?.[0])).toContain("resend.ownDomains");
+    logged.mockRestore();
+  });
+
   test("delivered event advances status", async () => {
     const { ingest, get, id, all } = await withMessage();
     const r = await ingest([ev()]);
