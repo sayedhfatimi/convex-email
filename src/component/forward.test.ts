@@ -5,15 +5,19 @@ import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import appSchema from "../../test/app/schema.js";
 import { resetScript, script } from "../../test/app/script.js";
+import receivingAttachment from "../../test/fixtures/resend/receiving-attachment.json";
+import receivingEmail from "../../test/fixtures/resend/receiving-email.json";
 import { createFakeAdapter } from "../adapters/fake.js";
 import {
   resetAdaptersForTesting,
   setAdapterForTesting,
 } from "../adapters/registry.js";
+import { resendAdapter } from "../adapters/resend/index.js";
 import { composeForward, FORWARD_SEPARATOR } from "../shared/forward.js";
 import type {
   Capabilities,
   OutboundPayload,
+  ResendCredentials,
   RuntimeConfig,
   SendResult,
 } from "../shared/types.js";
@@ -232,6 +236,7 @@ async function setup(
 }
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   resetAdaptersForTesting();
   resetScript();
@@ -812,6 +817,92 @@ describe("delivery composes a forward's body", () => {
     // The forward keeps the rewritten body; the original is never changed.
     const m = await s.get(r.messageId);
     expect(await s.blobText(m.htmlStorageId)).toBe(sent.html);
+    expect(await s.blobText((await s.get(inbound)).htmlStorageId)).toBe(
+      storedHtml,
+    );
+  });
+
+  test("a Resend inline image (data: in the HTML, an inline part with a content id) is sent as cid:", async () => {
+    const s = await setup();
+    const api = "https://api.resend.com/emails/receiving/em-pic";
+    const cdn = "https://cdn.resend.app/att/pic";
+    // The Receiving API's shape for a `cid:` image: the HTML holds it as a
+    // `data:` URI, and the attachment is inline with a content id.
+    const email = {
+      ...receivingEmail,
+      id: "em-pic",
+      html: `<p>Look:</p><img alt="photo" src="data:image/jpeg;base64,${b64(PICTURE)}">`,
+      attachments: [
+        {
+          id: "att-pic",
+          filename: "photo.jpg",
+          content_type: "image/jpeg",
+          content_disposition: "inline",
+          content_id: "170b339f@pm.example",
+          size: PICTURE.length,
+        },
+      ],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === api) return new Response(JSON.stringify(email));
+        if (url === `${api}/attachments/att-pic`) {
+          return new Response(
+            JSON.stringify({
+              ...receivingAttachment,
+              ...email.attachments[0],
+              download_url: cdn,
+            }),
+          );
+        }
+        if (url === cdn) return new Response(PICTURE);
+        throw new Error(`unexpected fetch ${url}`);
+      }),
+    );
+    s.fake.parseWebhook = () => ({
+      events: [],
+      inbound: [
+        {
+          providerId: "em-pic",
+          recipients: ["support@example.com"],
+          location: { kind: "resend", emailId: "em-pic" },
+        },
+      ],
+      ignored: 0,
+    });
+    s.fake.fetchInbound = (creds, n) =>
+      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n);
+    await s.t.action(makeFunctionReference<"action">("webhook:hit"), {
+      config: s.config,
+      provider: "resend",
+      request: { headers: {}, body: "{}" },
+    });
+    await s.drain();
+    const inbound = (await s.messages()).find((m) => m.direction === "inbound")
+      ?._id as Id<"messages">;
+    const [file] = (await s.attachments()).filter(
+      (a) => a.messageId === inbound,
+    );
+    expect(file).toMatchObject({
+      disposition: "inline",
+      contentId: "170b339f@pm.example",
+    });
+    const storedHtml = await s.blobText((await s.get(inbound)).htmlStorageId);
+    expect(storedHtml).toContain(`data:image/jpeg;base64,${b64(PICTURE)}`);
+
+    await s.forward({ inbound });
+    await s.drain();
+    const sent = s.fake.sent[0] as OutboundPayload;
+    expect(sent.html).toContain(
+      '<img alt="photo" src="cid:170b339f@pm.example" />',
+    );
+    expect(sent.html).not.toContain("data:image/jpeg");
+    expect(sent.attachments).toHaveLength(1);
+    expect(sent.attachments[0]).toMatchObject({
+      contentId: "170b339f@pm.example",
+      disposition: "inline",
+    });
     expect(await s.blobText((await s.get(inbound)).htmlStorageId)).toBe(
       storedHtml,
     );
