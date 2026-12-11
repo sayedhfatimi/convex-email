@@ -1150,6 +1150,72 @@ describe("fetchInbound", () => {
     expect(parsed.truncated).toBe(true);
   });
 
+  /**
+   * A receiving body of valid JSON, `html` padded to `mib` MiB, streamed in
+   * 1 MiB chunks with no length declared; `pulled` counts chunks read.
+   */
+  function streamedEmail(mib: number, headers?: HeadersInit) {
+    const enc = new TextEncoder();
+    const rest = Object.fromEntries(
+      Object.entries(receivingEmail).filter(([k]) => k !== "html"),
+    );
+    // Everything but `html`, then `html` opened last: `…,"html":"`.
+    const head = enc.encode(
+      JSON.stringify({ ...rest, attachments: [], html: "" }).slice(0, -2),
+    );
+    const filler = enc.encode("a".repeat(MiB));
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled === 0) controller.enqueue(head);
+        if (pulled < mib) controller.enqueue(filler);
+        else {
+          controller.enqueue(enc.encode('"}'));
+          controller.close();
+        }
+        pulled += 1;
+      },
+    });
+    return {
+      response: new Response(stream, { headers }),
+      pulled: () => pulled,
+    };
+  }
+
+  // The error message, or "resolved": a huge parsed result is never printed.
+  const outcome = () =>
+    resendAdapter.fetchInbound(creds, notification).then(
+      () => "resolved",
+      (e: Error) => e.message,
+    );
+
+  test("a receiving body over 10 MiB fails without being read whole", async () => {
+    const big = streamedEmail(12);
+    route({ [EMAIL_URL]: () => big.response });
+    expect(await outcome()).toBe(
+      "Resend inbound message exceeds the size limit",
+    );
+    expect(big.pulled()).toBeLessThanOrEqual(11);
+    expect(fetchMock.mock.calls.map(([u]) => u)).toEqual([EMAIL_URL]);
+  });
+
+  test("a receiving body declaring a length over 10 MiB is not read", async () => {
+    const big = streamedEmail(12, { "content-length": String(12 * MiB) });
+    route({ [EMAIL_URL]: () => big.response });
+    expect(await outcome()).toBe(
+      "Resend inbound message exceeds the size limit",
+    );
+    expect(big.pulled()).toBeLessThanOrEqual(1);
+  });
+
+  test("a receiving body just under 10 MiB is read in full", async () => {
+    const ok = streamedEmail(9);
+    route({ [EMAIL_URL]: () => ok.response });
+    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    expect(parsed.html?.length).toBe(9 * MiB);
+    expect(parsed.subject).toBe(receivingEmail.subject);
+  });
+
   test("an untruncated fetch does not set truncated", async () => {
     route({
       "https://api.resend.com/emails/receiving/7f80fedd-dca4-4a01-a8c2-565f10d6cfc4":

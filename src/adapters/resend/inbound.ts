@@ -18,7 +18,17 @@ const isObject = (x: unknown): x is Json =>
   typeof x === "object" && x !== null && !Array.isArray(x);
 const str = (x: unknown): string => (typeof x === "string" ? x : "");
 
-async function getJson(apiKey: string, path: string): Promise<Json> {
+/**
+ * A Receiving API response is read through `readCapped` at the message cap.
+ * In Resend's default `html_format` (`data_uri`) inline images ride inside
+ * `html` as base64, and Resend inlines HTML up to about 100 MB: an unbounded
+ * read could exhaust the action's memory on every attempt.
+ */
+async function getJson(
+  apiKey: string,
+  path: string,
+  tooLarge: string,
+): Promise<Json> {
   let res: Response;
   try {
     res = await fetch(`${RESEND_API}${path}`, {
@@ -32,9 +42,16 @@ async function getJson(apiKey: string, path: string): Promise<Json> {
     await discardBody(res);
     throw new Error(`Resend receiving fetch failed (${res.status})`);
   }
+  let body: ArrayBuffer | null;
+  try {
+    body = await readCapped(res, RESEND_MAX_BYTES);
+  } catch {
+    throw new Error("Resend receiving fetch failed");
+  }
+  if (!body) throw new Error(tooLarge);
   let json: unknown;
   try {
-    json = await res.json();
+    json = JSON.parse(new TextDecoder().decode(body));
   } catch {
     throw new Error("Resend receiving fetch failed");
   }
@@ -127,6 +144,7 @@ async function fetchAttachment(
   const detail = await getJson(
     apiKey,
     `/emails/receiving/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(id)}`,
+    "Resend attachment details exceed the size limit",
   );
   const declared = sizeOf(detail.size);
   if (declared !== undefined && declared > limit) return null;
@@ -197,6 +215,7 @@ export async function fetchResendInbound(
   const full = await getJson(
     creds.apiKey,
     `/emails/receiving/${encodeURIComponent(emailId)}`,
+    "Resend inbound message exceeds the size limit",
   );
 
   const headers = normalizeHeaders(full.headers);

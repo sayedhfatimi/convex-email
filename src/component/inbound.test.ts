@@ -748,6 +748,59 @@ describe("inbound pipeline", () => {
     expect(receivedInbound).toHaveLength(1);
   });
 
+  test("a Resend message over the size cap ends failed after the scheduled retries", async () => {
+    const s = await setup({ onInbound: true });
+    const MiB = 1024 * 1024;
+    const chunk = new Uint8Array(MiB).fill(0x61);
+    let fetchCalls = 0;
+    let pulled = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url !== "https://api.resend.com/emails/receiving/em-in1") {
+          throw new Error(`unexpected fetch ${url}`);
+        }
+        fetchCalls += 1;
+        // 16 MiB with no length declared: only a capped read stops early.
+        let sent = 0;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled += 1;
+            sent += 1;
+            if (sent > 16) controller.close();
+            else controller.enqueue(chunk);
+          },
+        });
+        return new Response(body, { status: 200 });
+      }),
+    );
+    s.setFetch((creds, n) =>
+      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n),
+    );
+    await s.notify(note());
+    const [row] = await s.rows();
+    expect(row?.state).toBe("failed");
+    expect(row?.failure).toBe("Resend inbound message exceeds the size limit");
+    expect(row?.messageId).toBeUndefined();
+    // The initial attempt plus the three scheduled ones, then it stops.
+    expect(row?.attempts).toBe(3);
+    expect(fetchCalls).toBe(4);
+    // Each attempt stops reading at the cap (10 MiB, plus the chunk read
+    // within the stream's high-water mark).
+    expect(pulled).toBeLessThanOrEqual(4 * 12);
+    expect(await s.messages()).toHaveLength(0);
+    expect(receivedInbound).toHaveLength(0);
+    const listed = await s.t.query(s.email.inbound.listUnhandled, {
+      limit: 10,
+    });
+    expect(listed).toEqual([
+      expect.objectContaining({
+        state: "failed",
+        failure: "Resend inbound message exceeds the size limit",
+      }),
+    ]);
+  });
+
   test("a credentials failure leaves only our own text", async () => {
     const s = await setup({ onInbound: true });
     script.respond = (call) => {
