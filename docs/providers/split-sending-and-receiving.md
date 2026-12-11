@@ -36,7 +36,7 @@ The [Resend set-up](../get-started/resend.md) and [Amazon SES set-up](../get-sta
 
 ## Credentials for each role
 
-Your [`credentials`](../reference/hooks.md#credentials) callback is asked with `{ provider, tenant, purpose }`, so it knows which provider and which job each request is for. Each purpose reads only some fields:
+Your [`credentials`](../reference/hooks.md#credentials) callback is asked with `{ provider, tenant, purpose }`, so it knows which provider and which job each request is for. Whatever it returns must carry the `provider` it was asked for, or the request fails. Besides that, each purpose reads only some fields:
 
 | Purpose           | Resend reads    | SES reads                                                                       |
 | ----------------- | --------------- | ------------------------------------------------------------------------------- |
@@ -46,7 +46,7 @@ Your [`credentials`](../reference/hooks.md#credentials) callback is asked with `
 
 For the split in this page:
 
-- **Resend, receiving only.** It needs `webhookSecret`, to verify the webhook, and `apiKey`, even though nothing is sent on Resend: the component keeps only the message's id from the webhook, then fetches the message and its attachments from Resend's Receiving API with that key. The key must be one that can read received mail (in Resend's terms a full-access key; a sending-access key cannot).
+- **Resend, receiving only.** It needs `webhookSecret`, to verify the webhook, and `apiKey`, even though nothing is sent on Resend: the webhook gives the component only the message's id, sender and recipients, so it fetches the content and attachments from Resend's Receiving API with that key. The key must be one that can read received mail (in Resend's terms a full-access key; a sending-access key cannot).
 - **SES, sending only.** It needs the AWS keys, region and `configurationSets` to send, and `trustedTopicArns` listing the topics your configuration sets publish events to. Leave `inboundBuckets` out: with none listed, the adapter refuses every inbound fetch. The IAM policy needs `ses:SendEmail` only, not the `s3:GetObject` statement.
 - **The unsubscribe secret** is asked with `provider: null`, so it belongs to neither provider and signed links keep working whichever one sends.
 
@@ -56,15 +56,15 @@ The callback may return the same object for every purpose of a provider; the com
 
 Every outbound message records the provider it was queued on, and keeps it. Changing `sendVia` never moves a message that is already stored:
 
-- An event is matched to its message by the provider of the route it arrived on and that provider's message id. A bounce or complaint that Resend reports for mail it sent before you moved sending to SES arrives through the Resend route and still updates that message's status, suppresses the address for a hard bounce or a complaint, and calls `onEvent`. An event that arrives before the send has recorded its provider id is kept and applied when the id is recorded.
+- An event is matched to its message by the provider of the route it arrived on and that provider's message id and, when the request has a tenant, only among that tenant's messages. A bounce or complaint that Resend reports for mail it sent before you moved sending to SES arrives through the Resend route and still updates that message's status, suppresses the address for a hard bounce or a complaint, and calls `onEvent`. An event that arrives before the send has recorded its provider id is kept and applied when the id is recorded.
 - A message still waiting in the outbox when `sendVia` changes is delivered by the provider it was queued on, and so is a `failed` message you queue again with [`retrySend`](../reference/sending.md#retrysend). Keep returning `"send"` credentials for the old provider while such messages may remain.
-- Suppressions, unsubscribes and threads are kept per tenant and address, not per provider. An address suppressed after a hard bounce or a complaint on one provider is suppressed on the other, and a reply received on Resend joins the thread of the message it answers, whichever provider sent that message.
-- A [forward](../inbound.md#forward-a-message) of a message received on Resend goes out on `sendVia`, with the attachments already in storage, and the size limit checked is that provider's.
+- Suppressions (per tenant and address), unsubscribes (per tenant, address and category) and threads (per tenant and Message-ID) carry no provider. An address suppressed after a hard bounce or a complaint on one provider is suppressed on the other, and a reply received on Resend joins the thread of the message it answers, whichever provider sent that message.
+- A [forward](../inbound.md#forward-a-message) of a message received on Resend goes out on `sendVia`, with the attachments already in storage, and that provider's size limits apply: a file that would push the message past them is left off and listed in the body.
 
 ## Where the tenant fits
 
 Each provider keeps its own tenant rules; [Tenants](../tenants.md) has them in full.
 
-- Every webhook request has one tenant: the route's (`tenantPathPrefix`), else the [`tenant`](../reference/email-client.md#tenant) option, else none. The component asks your callback for that provider's credentials for that tenant, and the events and mail the request carries belong to that tenant. With tenants on their own accounts, the callback returns each tenant's Resend credentials for receiving and its SES credentials for sending.
-- On Resend, mount one account-level route per Resend account, because Resend sends every event to every endpoint. Mail arriving on it with no tenant takes the tenant of the message it answers when its `From` is one of that message's recipients, whichever provider sent that message.
+- Every webhook request has one tenant: the route's (`tenantPathPrefix`), else the [`tenant`](../reference/email-client.md#tenant) option, else none. The component asks your callback for that provider's credentials for that tenant (`tenant: null` when there is none). With a tenant, the events the request carries match only that tenant's messages and its mail is that tenant's; with none, events match any tenant's message and mail may take a tenant as described below. So a tenant with its own Resend account and its own SES account gets its Resend credentials for receiving and its SES credentials for sending.
+- On Resend, a tenant with its own Resend account can have its own route (`tenantPathPrefix`). A Resend account shared by several tenants gets one account-level route and no default `tenant`, because Resend sends every event to every endpoint of the account. Mail arriving there with no tenant takes the tenant of the message it answers when its `From` is one of that message's recipients, whichever provider sent that message.
 - On SES, the tenant of a message is sent as its `TenantName`. A tenant with its own SES account can have its own route (`tenantPathPrefix`), and the events that arrive there only touch that tenant's messages.
