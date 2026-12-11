@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.15 — 2026-12-11
+
+One addition to the API, `listUnhandled`'s `after` cursor, which existing calls don't need. Two fixes, to what a forward sends and to what Resend inbound mail records.
+
+### Added
+
+- `listUnhandled` takes an optional `after: { receivedAt, id }` cursor. Pass the last row of a page back unchanged to get the next page, so a sweep can reach every unhandled and failed row instead of always the oldest `limit`. A non-finite `after.receivedAt` throws `after.receivedAt must be a finite number`. Existing calls return what they did before, except that rows with an exactly equal `receivedAt` are now ordered by `id`, which also decides which of them make the cut at `limit` (PR 27).
+- A docs page, _Send on one provider, receive on another_: send on SES while Resend receives (or the reverse), with the credentials each role needs, what each webhook does, how events for earlier sends on the other provider are still matched, and where tenants fit. The README feature list and the `sendVia` reference no longer present `sendVia` as cutover-only, and _Verified live_ records sending on SES while receiving on Resend (PR 26).
+
+### Fixed
+
+- A forward now sends an inline image of the original as a `cid:` reference to its attached file. Resend's Receiving API hands a `cid:` image over as a `data:` URI, and the forward sent it that way, so mail clients that refuse `data:` images (Gmail) did not show it. When the forward attaches an inline file with exactly the image's bytes and a plain content id, the image points at that file; other `data:` images, all of them with `attachments: false`, and those whose file is left off for size are sent as they are. Only the forward's body changes: the original's stored HTML keeps its `data:` URIs (PR 25).
+- Resend inbound mail with no `To` (or `Cc`) header, such as mail that names your address only in Bcc, now records an empty `to` (or `cc`). Before, it fell back to Resend's API fields, whose `to` is the delivery recipient, so `to` showed your own Bcc'd address. The API fields are now used only when Resend returns no headers at all. `deliveredTo` is unchanged (PR 25).
+
+### Changed
+
+- The README's badge row adds an npm badge.
+- More tests (798 → 832).
+
 ## 0.1.14 — 2026-12-09
 
 No change to the published package's API or behaviour. Documentation only.
