@@ -2029,3 +2029,135 @@ describe("text derived from HTML-only mail", () => {
     expect(last().textFromHtml).toBe(true);
   });
 });
+
+describe("listUnhandled cursor", () => {
+  type Listed = { id: string; receivedAt: number; state: string };
+
+  /** Seeds inbound rows directly, alternating `unhandled` and `failed`. */
+  const seed = async (
+    s: Awaited<ReturnType<typeof setup>>,
+    n: number,
+    over: {
+      tenant?: string;
+      providerId?: string;
+      state?: "unhandled" | "failed";
+    } = {},
+  ): Promise<string[]> => {
+    const ids: string[] = [];
+    for (let i = 0; i < n; i++) {
+      ids.push(
+        await s.inComponent(async (ctx) =>
+          (
+            ctx.db as unknown as {
+              insert: (t: string, d: object) => Promise<string>;
+            }
+          ).insert("inbound", {
+            provider: "resend",
+            providerId: `${over.providerId ?? "p"}${i}`,
+            tenant: over.tenant,
+            state: over.state ?? (i % 2 === 0 ? "unhandled" : "failed"),
+          }),
+        ),
+      );
+    }
+    return ids;
+  };
+
+  const list = (
+    s: Awaited<ReturnType<typeof setup>>,
+    args: {
+      tenant?: string;
+      limit: number;
+      after?: { receivedAt: number; id: string };
+    },
+  ) =>
+    s.t.query(s.email.inbound.listUnhandled, args as never) as Promise<
+      Listed[]
+    >;
+
+  /** Pages through with `limit`, passing back each page's last row. */
+  const walk = async (
+    s: Awaited<ReturnType<typeof setup>>,
+    limit: number,
+    tenant?: string,
+  ): Promise<Listed[]> => {
+    const seen: Listed[] = [];
+    let after: { receivedAt: number; id: string } | undefined;
+    for (let guard = 0; guard < 20; guard++) {
+      const page = await list(s, { tenant, limit, after });
+      seen.push(...page);
+      if (page.length < limit) break;
+      const last = page[page.length - 1] as Listed;
+      after = { receivedAt: last.receivedAt, id: last.id };
+    }
+    return seen;
+  };
+
+  test("paging visits every row of both states once, oldest first", async () => {
+    const s = await setup();
+    const ids = await seed(s, 5);
+    const seen = await walk(s, 2);
+    expect(seen.map((r) => r.id)).toEqual(ids);
+    expect(seen.map((r) => r.state)).toEqual([
+      "unhandled",
+      "failed",
+      "unhandled",
+      "failed",
+      "unhandled",
+    ]);
+    const times = seen.map((r) => r.receivedAt);
+    expect(times).toEqual([...times].sort((a, b) => a - b));
+  });
+
+  test("a run of one state is paged through, not cut short", async () => {
+    const s = await setup();
+    const ids = await seed(s, 4, { state: "unhandled" });
+    expect((await walk(s, 2)).map((r) => r.id)).toEqual(ids);
+  });
+
+  test("a cursor at the newest row gives an empty page", async () => {
+    const s = await setup();
+    await seed(s, 5);
+    const all = await list(s, { limit: 10 });
+    const newest = all[all.length - 1] as Listed;
+    expect(
+      await list(s, {
+        limit: 10,
+        after: { receivedAt: newest.receivedAt, id: newest.id },
+      }),
+    ).toEqual([]);
+  });
+
+  test("without after the call is unchanged: the oldest rows, at most limit", async () => {
+    const s = await setup();
+    const ids = await seed(s, 5);
+    expect((await list(s, { limit: 3 })).map((r) => r.id)).toEqual(
+      ids.slice(0, 3),
+    );
+    expect((await list(s, { limit: 10 })).map((r) => r.id)).toEqual(ids);
+  });
+
+  test("after.receivedAt must be a finite number", async () => {
+    const s = await setup();
+    const [id] = await seed(s, 1);
+    for (const receivedAt of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expect(
+        list(s, { limit: 2, after: { receivedAt, id: id as string } }),
+      ).rejects.toThrow("after.receivedAt must be a finite number");
+    }
+  });
+
+  test("tenant and after together page only that tenant's rows", async () => {
+    const s = await setup();
+    await seed(s, 3, { providerId: "none" });
+    const acme = await seed(s, 5, { tenant: "acme", providerId: "acme" });
+    await seed(s, 2, { providerId: "late" });
+    const seen = await walk(s, 2, "acme");
+    expect(seen.map((r) => r.id)).toEqual(acme);
+    expect((await walk(s, 2)).length).toBe(5);
+  });
+});

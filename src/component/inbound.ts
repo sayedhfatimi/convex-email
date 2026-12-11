@@ -5,6 +5,7 @@ import { getAdapter } from "../adapters/index.js";
 import { normalizeAddress } from "../shared/address.js";
 import type { Verdict } from "../shared/authResults.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
+import { mergePages, readPage } from "../shared/creationOrder.js";
 import { htmlToText } from "../shared/htmlToText.js";
 import { parseMime } from "../shared/mime.js";
 import { sanitizeInboundHtml } from "../shared/sanitize.js";
@@ -1061,25 +1062,26 @@ export const listUnhandled = query({
     ),
   },
   returns: v.array(vInboundView),
-  handler: async (ctx, { tenant, limit }) => {
+  handler: async (ctx, { tenant, limit, after }) => {
     if (!Number.isInteger(limit) || limit < 1) {
       throw new Error("limit must be a positive integer");
     }
-    const scope = tenant ?? (await getConfig(ctx))?.defaultTenant;
-    const rows: Doc<"inbound">[] = [];
-    for (const state of ["unhandled", "failed"] as const) {
-      rows.push(
-        ...(await ctx.db
-          .query("inbound")
-          .withIndex("by_tenant_state", (q) =>
-            q.eq("tenant", scope).eq("state", state),
-          )
-          .take(limit)),
-      );
+    if (after && !Number.isFinite(after.receivedAt)) {
+      throw new Error("after.receivedAt must be a finite number");
     }
-    rows.sort((a, b) => a._creationTime - b._creationTime);
+    const scope = tenant ?? (await getConfig(ctx))?.defaultTenant;
+    const lists: Doc<"inbound">[][] = [];
+    for (const state of ["unhandled", "failed"] as const) {
+      const range = ctx.db
+        .query("inbound")
+        .withIndex("by_tenant_state", (q) => {
+          const eq = q.eq("tenant", scope).eq("state", state);
+          return after ? eq.gte("_creationTime", after.receivedAt) : eq;
+        });
+      lists.push(await readPage(range, limit, after));
+    }
     return await Promise.all(
-      rows.slice(0, limit).map(async (row) => {
+      mergePages(lists, limit).map(async (row) => {
         const message = row.messageId ? await ctx.db.get(row.messageId) : null;
         return {
           id: row._id,
