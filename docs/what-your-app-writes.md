@@ -25,7 +25,7 @@ import { internalAction, internalMutation } from "./_generated/server";
 
 export const mail = new Email(components.email, {
   providers: ["resend", "ses"], // every provider this deployment talks to
-  sendVia: "resend", // where new mail goes; flipping it is the cutover
+  sendVia: "resend", // the provider that sends; receiving doesn't depend on it
   credentials: internal.email.credentials,
   onInbound: internal.email.route, // optional
   onEvent: internal.email.onEvent, // optional
@@ -56,7 +56,7 @@ export const credentials = internalAction({
     },
   ): Promise<ResendCredentials | SesCredentials | UnsubscribeCredentials> => {
     // Asked with `provider: null`: the secret belongs to no provider, so
-    // unsubscribe links keep working across a provider cutover.
+    // unsubscribe links keep working whichever provider sends.
     if (args.purpose === "unsubscribe") {
       return { unsubscribeSecret: process.env.EMAIL_UNSUBSCRIBE_SECRET! };
     }
@@ -111,7 +111,7 @@ import { mail } from "./email";
 
 const http = httpRouter();
 
-// Each configured provider keeps its own route; both stay mounted in a cutover.
+// Each configured provider keeps its own route, whichever one sendVia names.
 // On Resend mount ONE account-level route: Resend sends every event to every
 // endpoint, so per-tenant Resend routes would store each inbound mail once per
 // route.

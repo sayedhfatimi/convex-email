@@ -37,7 +37,7 @@ const KNOWN_TENANTS = new Set(["t1", "acme"]);
 
 export const mail = new Email(components.email, {
   providers: ["resend", "ses"],
-  // Where new mail goes. Flipping EMAIL_SEND_VIA is the cutover (and the rollback).
+  // The provider that sends; receiving doesn't depend on it. EMAIL_SEND_VIA moves sending (and back).
   sendVia: process.env.EMAIL_SEND_VIA === "ses" ? "ses" : "resend",
   credentials: internal.email.credentials,
   onInbound: internal.email.route,
