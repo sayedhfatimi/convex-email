@@ -1053,7 +1053,13 @@ const vInboundView = v.object({
 
 /** Inbound mail the app did not handle, or that could not be processed. */
 export const listUnhandled = query({
-  args: { tenant: v.optional(v.string()), limit: v.number() },
+  args: {
+    tenant: v.optional(v.string()),
+    limit: v.number(),
+    after: v.optional(
+      v.object({ receivedAt: v.number(), id: v.id("inbound") }),
+    ),
+  },
   returns: v.array(vInboundView),
   handler: async (ctx, { tenant, limit }) => {
     if (!Number.isInteger(limit) || limit < 1) {

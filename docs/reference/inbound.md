@@ -15,7 +15,7 @@ Received mail is stored as a message with the status `received`, and a separate 
 ## `listUnhandled`
 
 ```ts
-listUnhandled(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; limit: number }): Promise<InboundView[]>;
+listUnhandled(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; limit: number; after?: { receivedAt: number; id: InboundId } }): Promise<InboundView[]>;
 ```
 
 List inbound mail that your app did not handle or that could not be processed. It works from a query, mutation or action.
