@@ -450,12 +450,41 @@ describe("parseWebhook", () => {
     ]);
   });
 
-  test("email.received for another product's domain is ignored", () => {
+  test("email.received for another product's domain is ignored, silently", () => {
+    // Normal on a shared Resend account: nothing to log.
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     const out = resendAdapter.parseWebhook(received, "msg_9", {
       resend: { ownDomains: ["other.example"] },
     });
     expect(out).toEqual({ events: [], inbound: [], ignored: 1 });
-    expect(resendAdapter.parseWebhook(received, "msg_9", {}).ignored).toBe(1);
+    expect(logged).not.toHaveBeenCalled();
+    logged.mockRestore();
+  });
+
+  test("email.received with no ownDomains is dropped with a logged error", () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const options of [{}, { resend: { ownDomains: [] } }]) {
+      logged.mockClear();
+      expect(resendAdapter.parseWebhook(received, "msg_9", options)).toEqual({
+        events: [],
+        inbound: [],
+        ignored: 1,
+      });
+      expect(logged).toHaveBeenCalledTimes(1);
+      const message = String(logged.mock.calls[0]?.[0]);
+      expect(message).toContain(received.data.email_id);
+      expect(message).toContain('"resend" in providers');
+      expect(message).toContain("resend.ownDomains");
+      // No address from the payload reaches the log.
+      expect(message).not.toContain("@");
+    }
+    // Events need no ownDomains, and log nothing.
+    logged.mockClear();
+    expect(
+      resendAdapter.parseWebhook(delivered, "msg_9", {}).events,
+    ).toHaveLength(1);
+    expect(logged).not.toHaveBeenCalled();
+    logged.mockRestore();
   });
 
   test("ownDomains matching folds case and is exact", () => {

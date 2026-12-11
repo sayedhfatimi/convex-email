@@ -86,6 +86,15 @@ export function parseResendWebhook(
     // Resend delivers every domain on the account to every webhook: only mail
     // for a domain this deployment owns is ours.
     const ours = [...deliveredFor, ...headers].some(isOwn);
+    if (emailId && own.size === 0) {
+      // A misconfiguration, not someone else's mail: with no ownDomains no
+      // message can be ours, and nothing else would say why it vanished.
+      // (Mail for a configured domain that isn't ours stays silent: that is
+      // normal on a shared Resend account.)
+      console.error(
+        `[convex-email] Resend inbound message ${emailId} dropped: resend.ownDomains is empty, so no Resend inbound mail can be accepted. To receive mail on Resend, list "resend" in providers and set resend.ownDomains to your receiving domains. If this deployment receives no mail on Resend, unsubscribe its Resend webhook from email.received.`,
+      );
+    }
     if (!emailId || !ours) {
       result.ignored = 1;
       return result;
