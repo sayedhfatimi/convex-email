@@ -12,7 +12,7 @@ Every code block here is copied from [`example/convex/guides/supportDesk.ts`](..
 
 You need the set-up from these docs: the component installed, `convex/email.ts` with your `mail` client and [`credentials`](../reference/hooks.md#credentials) callback, and a provider receiving mail for your domain (see [What your app writes](../what-your-app-writes.md), [Inbound mail](../inbound.md), and [Resend set-up](../get-started/resend.md) or [Amazon SES set-up](../get-started/ses.md)).
 
-In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the [`InboundForApp`](../reference/types.md#inboundforapp) type come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the six tables (the five below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server`, `internal` from `./_generated/api`, and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader`, `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
+In the samples, `mail` is the `Email` client from your `convex/email.ts`; `vInboundForApp` and the [`InboundForApp`](../reference/types.md#inboundforapp) and [`InboundId`](../reference/types.md#inboundid) types come from `@sayedhfatimi/convex-email`, `v` and `GenericId` from `convex/values`, and `defineTable`, `Auth`, `GenericDatabaseReader`, `GenericQueryCtx` and `GenericMutationCtx` from `convex/server`. In your app, put the code in `convex/supportDesk.ts`, add the six tables (the five below and `staff`, under [Auth and tenants](#auth-and-tenants)) to `defineSchema` under their names, and use the builders from `./_generated/server`, `internal` from `./_generated/api`, and `Doc` and `DataModel` from `./_generated/dataModel` (where `GenericDatabaseReader<DataModel>` is `DatabaseReader`, `GenericQueryCtx<DataModel>` and `GenericMutationCtx<DataModel>` are `QueryCtx` and `MutationCtx` from `./_generated/server`, and `GenericId<"supportTickets">` is `Id<"supportTickets">`).
 
 ## How it fits together
 
@@ -561,15 +561,21 @@ export const processAgain = action({
       { heldId },
     );
     // `retryInbound` takes the component's inbound id, which `onInbound`
-    // does not get: look it up, among the oldest 100 held in the row's
-    // tenant, from the message the row names.
-    const queue = await mail.listUnhandled(ctx, {
-      tenant: held.tenant,
-      limit: 100,
-    });
-    const row = queue.find((r) => r.messageId === held.messageId);
-    if (!row) throw new Error("no longer held");
-    return await mail.retryInbound(ctx, row.id);
+    // does not get: look it up from the message the row names, paging
+    // through the unhandled mail of the row's tenant, oldest first.
+    let after: { receivedAt: number; id: InboundId } | undefined;
+    for (;;) {
+      const page = await mail.listUnhandled(ctx, {
+        tenant: held.tenant,
+        limit: 100,
+        after,
+      });
+      const row = page.find((r) => r.messageId === held.messageId);
+      if (row) return await mail.retryInbound(ctx, row.id);
+      if (page.length < 100) throw new Error("no longer held");
+      const last = page[page.length - 1];
+      after = { receivedAt: last.receivedAt, id: last.id };
+    }
   },
 });
 
@@ -591,7 +597,7 @@ The flow for one held message:
 
 1. `heldMail` lists the tenant's `supportHeld` rows, oldest first, up to `QUEUE`. An agent can open a held message's body and attachments with `messageBody` and `attachmentLink` to judge it.
 2. `review` takes the `supportHeld` row's id and records the decision, keyed by the component message id the row names.
-3. `processAgain` takes the same row id. `retryInbound` needs the component's inbound id, which `onInbound` does not get, so it looks the message up among the oldest 100 held rows of the row's tenant in `listUnhandled`, then calls `retryInbound`, which calls `fileSupportMail` again. That deletes the decision and the `supportHeld` row, and either opens a ticket (or, if one was opened for the thread in the meantime, files the message on it) or files the message as spam. Either way the message is then handled, and the retention `cleanup` can remove it.
+3. `processAgain` takes the same row id. `retryInbound` needs the component's inbound id, which `onInbound` does not get, so it pages through the unhandled mail of the row's tenant in `listUnhandled`, 100 rows at a time with the [`after`](../reference/inbound.md#listunhandled) cursor, until it finds the message (and throws `no longer held` if it is not there), then calls `retryInbound`, which calls `fileSupportMail` again. That deletes the decision and the `supportHeld` row, and either opens a ticket (or, if one was opened for the thread in the meantime, files the message on it) or files the message as spam. Either way the message is then handled, and the retention `cleanup` can remove it.
 
 Admitting a message does not authenticate its sender. The ticket opens, but the message is filed with `verified: false`, and `reply` answers its `From` only, never its `Reply-To`. Its `From` may still be forged: the real owner of that address gets the answer, not the forger, but an agent should confirm who they are talking to before sharing anything about an account.
 

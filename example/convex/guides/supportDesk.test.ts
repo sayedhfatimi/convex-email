@@ -48,6 +48,7 @@ type InComponent = {
       db: {
         query: (table: string) => { collect: () => Promise<unknown[]> };
         patch: (id: string, value: object) => Promise<void>;
+        insert: (table: string, value: object) => Promise<string>;
       };
     }) => Promise<T>,
   ) => Promise<T>;
@@ -252,12 +253,25 @@ describe("support-desk guide: held mail", () => {
    * A real message held for tenant acme: received, its component rows put
    * in acme (as a tenant route would), and filed by `fileSupportMail`
    * without a DMARC pass. Bob works for acme, Ann has no tenant.
+   * `olderHeld` acme rows are held before it, so it sorts after them in
+   * `listUnhandled`.
    */
-  async function held() {
+  async function held(olderHeld = 0) {
     vi.useFakeTimers();
     setAdapterForTesting("resend", createFakeAdapter());
     const t = convexTest(schema, modules);
     register(t);
+    const inComponent = (t as unknown as InComponent).runInComponent;
+    await inComponent("email", async (ctx) => {
+      for (let i = 0; i < olderHeld; i++) {
+        await ctx.db.insert("inbound", {
+          provider: "resend",
+          providerId: `older-${i}`,
+          tenant: "acme",
+          state: "unhandled",
+        });
+      }
+    });
     const text =
       "From: New Customer <new@example.net>\r\n" +
       "To: support@example.com\r\n" +
@@ -270,14 +284,17 @@ describe("support-desk guide: held mail", () => {
       mime: new TextEncoder().encode(text).buffer as ArrayBuffer,
     });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
-    const inComponent = (t as unknown as InComponent).runInComponent;
     const messageId = await inComponent("email", async (ctx) => {
       const [message] = (await ctx.db.query("messages").collect()) as {
         _id: string;
       }[];
-      const [row] = (await ctx.db.query("inbound").collect()) as {
-        _id: string;
-      }[];
+      // The received row: the only one with a stored message.
+      const row = (
+        (await ctx.db.query("inbound").collect()) as {
+          _id: string;
+          messageId?: string;
+        }[]
+      ).find((r) => r.messageId !== undefined);
       if (!message || !row) throw new Error("nothing received");
       await ctx.db.patch(message._id, { tenant: "acme" });
       await ctx.db.patch(row._id, { tenant: "acme" });
@@ -357,6 +374,22 @@ describe("support-desk guide: held mail", () => {
       }));
       expect(after.held).toHaveLength(0);
       expect(after.tickets.map((x) => x.tenant)).toEqual(["acme"]);
+    } finally {
+      vi.useRealTimers();
+      resetAdaptersForTesting();
+    }
+  });
+
+  test("processAgain finds a message held behind more than a page of others", async () => {
+    try {
+      // 250 older rows: the message is on the third page of 100.
+      const { heldId, bob } = await held(250);
+      const sd = api.guides.supportDesk;
+      await bob.mutation(sd.review, { heldId, outcome: "ticket" });
+      expect(await bob.action(sd.processAgain, { heldId })).toEqual({
+        acted: true,
+        state: "unhandled",
+      });
     } finally {
       vi.useRealTimers();
       resetAdaptersForTesting();
