@@ -18,6 +18,7 @@ Checked on 2026-12-09, in production on SES in us-east-1 (out of the sandbox) an
 - **Forwarding on Resend:** `mail.forward` of a received message arrives with its attachments and the original's From, Date, Subject, To and Cc above its body.
 - **Bcc'd mail on Resend** is accepted, and `deliveredTo` names the Bcc'd address. Since 0.1.13, `to` and `cc` show the visible recipients from the message's headers.
 - **Inline images on Resend:** an inline `cid:` image arrives as a `data:` URI, which the HTML cleaner keeps.
+- **Sending on SES while receiving on Resend** ([Send on one provider, receive on another](providers/split-sending-and-receiving.md)): a reply sent through SES, answered by mail received through Resend, was matched to the SES message by its `In-Reply-To` and joined its thread.
 
 Not yet verified live:
 
