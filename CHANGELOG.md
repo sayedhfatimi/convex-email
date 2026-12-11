@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.17 — 2026-12-11
+
+No change to the published package's API. Two fixes to Resend inbound, and documentation.
+
+### Fixed
+
+- Resend inbound: the Receiving API response is read with a 10 MiB cap, like SES raw mail. A message over it (inline images count, since Resend holds them in the HTML as `data:` URIs) now ends `failed` with "Resend inbound message exceeds the size limit" after the usual fetch retries, where before it was read whole and could exhaust the action's memory on every retry (PR 30).
+- Resend inbound mail dropped because `resend.ownDomains` is empty now logs an error naming the fix, instead of vanishing silently. This happens when `"resend"` is left out of `providers` or `onInbound` is unset, so the constructor can't check. The route keeps working, so late events for old Resend sends still apply. Mail for a domain outside a configured `ownDomains` stays silent, as on a shared Resend account (PR 29).
+
+### Changed
+
+- `sendVia` is described as the provider that sends (split or switch), not a cutover switch, in its JSDoc, the reference and the example app (PR 29).
+- `listUnhandled`: keep `limit` at 1,000 or less (one call reads about 3 × `limit` documents) and page with `after` (PR 29).
+- Support-desk guide: `processAgain` pages through `listUnhandled` with the `after` cursor, so it finds a held message behind more than 100 others (PR 29).
+- Inline images: Resend hands them over as `data:` URIs by default (`cid:` past 100 MB), SES as `cid:` references; `cid:` images don't render from `htmlUrl`, and a forward sends them as they are (PR 29).
+- _Verified live_ records SES attachments arriving intact since 0.1.16.
+- The example app's generated API lists `referenceNames` and `referenceSignatures` (PR 29).
+- More tests (833 → 840).
+
 ## 0.1.16 — 2026-12-11
 
 No change to the published package's API. One fix to what SES sends.
