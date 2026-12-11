@@ -117,10 +117,14 @@ export async function sendViaSes(
         ...(headers.length > 0 ? { Headers: headers } : {}),
         ...(msg.attachments.length > 0
           ? {
+              // RawContent is base64 only on the wire. SES encodes each MIME
+              // part as ContentTransferEncoding says, and its default (7bit)
+              // turns every non-ASCII byte into U+FFFD.
               Attachments: msg.attachments.map((a) => ({
                 FileName: a.filename,
                 ContentType: a.contentType,
                 RawContent: toBase64(a.content),
+                ContentTransferEncoding: "BASE64",
                 ContentDisposition:
                   a.disposition === "inline" ? "INLINE" : "ATTACHMENT",
                 ...(a.contentId ? { ContentId: a.contentId } : {}),
