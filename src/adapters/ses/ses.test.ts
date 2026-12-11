@@ -13,6 +13,7 @@ import testKey from "../../../test/fixtures/ses/TEST-ONLY-sns-signing-key.pem?ra
 import type { OutboundPayload, SesCredentials } from "../../shared/types.js";
 import { getAdapter } from "../index.js";
 import { sesAdapter } from "./index.js";
+import { sendViaSes } from "./send.js";
 import { awsClient } from "./sigv4.js";
 import { resetSnsCertCacheForTesting } from "./sns.js";
 
@@ -194,6 +195,7 @@ describe("send", () => {
         FileName: "a.txt",
         ContentType: "text/plain",
         RawContent: btoa("hello bytes"),
+        ContentTransferEncoding: "BASE64",
         ContentDisposition: "INLINE",
         ContentId: "cid1",
       },
@@ -214,6 +216,59 @@ describe("send", () => {
     // Signed with SigV4, including the session token.
     expect(req.headers.get("authorization")).toMatch(/^AWS4-HMAC-SHA256 /);
     expect(req.headers.get("x-amz-security-token")).toBe(creds.sessionToken);
+  });
+
+  // Without ContentTransferEncoding, SES writes each part as 7bit and every
+  // non-ASCII byte arrives as U+FFFD (seen live on 0.1.15).
+  test("every attachment is sent BASE64 and its RawContent decodes to the original bytes", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ MessageId: "id1" }));
+    // Every byte value, long enough to cross the encoder's 32 KiB chunks.
+    const pdf = Uint8Array.from({ length: 70_000 }, (_, i) => (i * 7) % 256);
+    const png = Uint8Array.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0xff, 0xfe, 0x80, 0x7f,
+    ]);
+    await sendViaSes(
+      creds,
+      payload({
+        html: '<p><img src="cid:band@example.com"></p>',
+        attachments: [
+          {
+            filename: "report.pdf",
+            contentType: "application/pdf",
+            content: pdf.buffer as ArrayBuffer,
+            disposition: "attachment",
+          },
+          {
+            filename: "band.png",
+            contentType: "image/png",
+            content: png.buffer as ArrayBuffer,
+            contentId: "band@example.com",
+            disposition: "inline",
+          },
+        ],
+      }),
+    );
+    const attachments = (await lastRequest()).json.Content.Simple
+      .Attachments as Record<string, string>[];
+    expect(attachments).toHaveLength(2);
+    for (const a of attachments) {
+      expect(a.ContentTransferEncoding).toBe("BASE64");
+    }
+    const decode = (b64: string) =>
+      Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    expect(decode(attachments[0]?.RawContent as string)).toEqual(pdf);
+    expect(decode(attachments[1]?.RawContent as string)).toEqual(png);
+    expect(attachments[0]).toMatchObject({
+      FileName: "report.pdf",
+      ContentDisposition: "ATTACHMENT",
+    });
+    expect(attachments[0]).not.toHaveProperty("ContentId");
+    expect(attachments[1]).toMatchObject({
+      FileName: "band.png",
+      ContentDisposition: "INLINE",
+      ContentId: "band@example.com",
+    });
   });
 
   test("us-east-1 builds the rfc Message-ID on the `email` host", async () => {
