@@ -20,6 +20,10 @@ Checked on 2026-12-09, in production on SES in us-east-1 (out of the sandbox) an
 - **Inline images on Resend:** an inline `cid:` image arrives as a `data:` URI (the Receiving API's default `html_format`, `data_uri`), which the HTML cleaner keeps.
 - **Sending on SES while receiving on Resend** ([Send on one provider, receive on another](providers/split-sending-and-receiving.md)): a reply sent through SES, answered by mail received through Resend, was matched to the SES message by its `In-Reply-To` and joined its thread.
 
+Checked on 2026-12-11, on SES in us-east-1:
+
+- **Attachments on SES** (since 0.1.16): a forward sent through SES with a binary PDF and an inline `cid:` PNG arrived with both parts `base64` and byte-identical, and the image showed inline. SES puts the inline part in `multipart/mixed` rather than `multipart/related`; Proton showed it inline all the same.
+
 Not yet verified live:
 
 - A send for a tenant on SES (SES `TenantName`).
