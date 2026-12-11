@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.16 — 2026-12-11
+
+No change to the published package's API. One fix to what SES sends.
+
+### Fixed
+
+- Attachments sent through SES now arrive intact. The adapter gave SES no transfer encoding, so SES wrote each attachment as `7bit`: every non-ASCII byte arrived as U+FFFD, so binary files and inline images were corrupted, and text attachments had their line endings changed to CRLF. Every SES attachment is now sent `BASE64`. This affected every version since 0.1.0, sends and forwards alike. Resend attachments were not affected (PR 28).
+
+### Changed
+
+- More tests (832 → 833).
+
 ## 0.1.15 — 2026-12-11
 
 One addition to the API, `listUnhandled`'s `after` cursor, which existing calls don't need. Two fixes, to what a forward sends and to what Resend inbound mail records.
