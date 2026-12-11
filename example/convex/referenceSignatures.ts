@@ -1,4 +1,5 @@
 import type {
+  FunctionArgs,
   FunctionReference,
   FunctionReturnType,
   PaginationOptions,
@@ -53,7 +54,7 @@ interface EmailMethods {
   webhookHandler(provider: ProviderName, opts?: { tenantPathPrefix?: string }): PublicHttpAction;
   handleWebhook(ctx: ActionCtx, request: Request, provider: ProviderName, opts?: { tenant?: string }): Promise<Response>;
   unsubscribeHandler(opts?: { redirectTo?: string }): PublicHttpAction;
-  listUnhandled(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; limit: number }): Promise<InboundView[]>;
+  listUnhandled(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; limit: number; after?: { receivedAt: number; id: InboundId } }): Promise<InboundView[]>;
   retryInbound(ctx: ActionCtx, id: InboundId): Promise<{ acted: boolean; state: InboundView["state"] }>;
   purgeInbound(ctx: MutationCtx | ActionCtx, a: { id: MessageId | InboundId; tenant?: string }): Promise<{ purged: boolean }>;
   cleanup(ctx: MutationCtx | ActionCtx, a: { olderThanMs: number; purge?: boolean }): Promise<{ removed: number; more: boolean }>;
@@ -172,5 +173,15 @@ export type _inboundFetchRate = Expect<
   Equals<
     InboundFetchRateOption["inboundFetchRate"],
     EmailOptions["inboundFetchRate"]
+  >
+>;
+/**
+ * The client spreads its args into the component call, so a stale generated
+ * API that lacks `after` would still compile there; this fails `tsc` instead.
+ */
+export type _listUnhandledAfter = Expect<
+  Equals<
+    FunctionArgs<ComponentApi["inbound"]["listUnhandled"]>["after"],
+    { id: string; receivedAt: number } | undefined
   >
 >;

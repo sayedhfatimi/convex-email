@@ -602,7 +602,11 @@ export class Email {
 
   async listUnhandled(
     ctx: RunQueryCtx,
-    a: { tenant?: string; limit: number },
+    a: {
+      tenant?: string;
+      limit: number;
+      after?: { receivedAt: number; id: InboundId };
+    },
   ): Promise<InboundView[]> {
     return await asQuery(ctx).runQuery(this.component.inbound.listUnhandled, {
       ...a,

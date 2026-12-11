@@ -129,7 +129,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       listUnhandled: FunctionReference<
         "query",
         "internal",
-        { limit: number; tenant?: string },
+        {
+          after?: { id: string; receivedAt: number };
+          limit: number;
+          tenant?: string;
+        },
         Array<{
           appNote?: string;
           failure?: string;
