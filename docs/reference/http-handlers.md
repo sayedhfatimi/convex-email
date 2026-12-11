@@ -14,7 +14,7 @@ Return an HTTP action that receives one provider's webhooks: delivery events and
 
 **Parameters:**
 
-- `provider` ([`ProviderName`](types.md#providername)), required. The provider whose webhooks this route receives, `"resend"` or `"ses"`. Mount one route for each provider you use; both stay mounted during a cutover.
+- `provider` ([`ProviderName`](types.md#providername)), required. The provider whose webhooks this route receives, `"resend"` or `"ses"`. Mount one route for each provider you use; both stay mounted during a cutover, and while one provider sends and the other receives.
 - `opts` (`{ tenantPathPrefix?: string }`), optional. Defaults to `{}`.
   - `tenantPathPrefix` (`string`), optional. The route's own `pathPrefix`, for example `"/email/webhook/ses/"`. With it, exactly one path segment after the prefix is the tenant of the request. Without it, the request has no tenant of its own and uses the [`tenant`](email-client.md#tenant) option, if any.
 

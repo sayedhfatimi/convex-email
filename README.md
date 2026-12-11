@@ -15,7 +15,7 @@
 
 **[Docs](https://convex-email.dev)** · **[API reference](https://convex-email.dev/reference/)** · **[Guides](https://github.com/sayedhfatimi/convex-email/blob/main/docs/guides/README.md)** · **[Live demo](https://demo.convex-email.dev)** · **[npm](https://www.npmjs.com/package/@sayedhfatimi/convex-email)** · **[Changelog](https://github.com/sayedhfatimi/convex-email/blob/main/CHANGELOG.md)**
 
-Send **and receive** email in [Convex](https://convex.dev), on Resend or Amazon SES, so you can build inboxes, support desks and reply-by-email into your app. One client class, `Email`, stores every message and delivery event and keeps suppressions, unsubscribes and threads in one place, so you can move from one provider to the other without losing any of it.
+Send **and receive** email in [Convex](https://convex.dev), on Resend or Amazon SES, so you can build inboxes, support desks and reply-by-email into your app. One client class, `Email`, stores every message and delivery event and keeps suppressions, unsubscribes and threads in one place, so you can send on one provider while the other receives, or move from one to the other, without losing any of it.
 
 Live demo: [demo.convex-email.dev](https://demo.convex-email.dev) is a public inbox: email it and watch your message arrive, parsed and verified, grouped into tickets by thread. It also sends to Resend's test addresses. Its source is [convex-email-demo](https://github.com/sayedhfatimi/convex-email-demo).
 
@@ -41,7 +41,7 @@ Sending:
 - **Events.** Sent, delivered, bounced, complained and the rest update the message, with an optional `onEvent` hook. An optional `onUnsubscribe` hook tells your app when a recipient unsubscribes.
 - **Tenants.** One deployment can serve several customers, each with their own provider account.
 - **Test mode**, on by default: only addresses you allowlist are really sent to.
-- **Resend to SES cutover** (and back) by flipping `sendVia`, keeping suppressions, unsubscribes and threads.
+- **Split or switch providers.** Send on one provider while the other receives (for example, send on SES and keep receiving on Resend): `sendVia` picks the provider that sends, and each provider's webhook route keeps receiving. Or move from Resend to SES (and back) by flipping `sendVia`. Either way suppressions, unsubscribes and threads stay in one place.
 
 Your app supplies credentials from a callback, per use; the component uses them in memory and never stores them.
 
@@ -84,7 +84,7 @@ Everything is at [convex-email.dev](https://convex-email.dev/), and the same pag
 - [Guides](https://convex-email.dev/guides/): a support desk, reply-by-email, a team inbox per tenant, forwarding to a person, a newsletter, and a delivery audit trail.
 - [Sending](https://convex-email.dev/sending/): `mail.send`, attachments, statuses.
 - [Inbound mail](https://convex-email.dev/inbound/): parsing, threading, verdicts, purge and forward.
-- [Providers](https://convex-email.dev/providers/): what Resend and SES each support, and moving between them.
+- [Providers](https://convex-email.dev/providers/): what Resend and SES each support, sending on one while receiving on the other, and moving between them.
 - [Reference](https://convex-email.dev/reference/): every public method, option, type and validator, with its signature, arguments, return value and errors.
 
 <!-- END: Include on https://convex.dev/components -->

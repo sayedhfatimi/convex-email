@@ -78,10 +78,11 @@ Every provider this deployment talks to: `"resend"`, `"ses"` or both.
 sendVia: ProviderName;
 ```
 
-The provider new mail goes out on. Changing it is the cutover from one provider to another.
+The provider new mail goes out on. It does not limit receiving: every webhook route you mount with [`webhookHandler`](http-handlers.md#webhookhandler) receives its provider's mail and events whatever `sendVia` says. So you can send on one provider while the other receives ([Send on one provider, receive on another](../providers/split-sending-and-receiving.md)), or change it to move sending from one provider to the other ([Moving from Resend to SES](../providers/resend-to-ses.md)).
 
 - Required, no default.
 - It must be in `providers`. The component checks this again when a message is queued and throws the same `is not among the configured providers` message.
+- A message keeps the provider it was queued on. A change to `sendVia` applies to messages queued after it; a message already queued, and a `failed` one queued again by `retrySend`, is delivered by its own provider.
 
 ### `testMode`
 

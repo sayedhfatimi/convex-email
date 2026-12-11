@@ -40,6 +40,7 @@ These are the pages of the convex-email documentation. They are plain markdown, 
 ## Providers and trust
 
 - [Capabilities](providers/README.md): what Resend and SES each support.
+- [Send on one provider, receive on another](providers/split-sending-and-receiving.md): send on SES while Resend receives, or the other way round.
 - [Moving from Resend to SES](providers/resend-to-ses.md): switch providers, and back.
 - [Credentials and the security model](security.md): how secrets reach the component.
 - [Verified live, and what is not yet](verified-live.md): what was checked against the real services.
