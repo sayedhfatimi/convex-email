@@ -185,7 +185,7 @@ One inbound row that the app did not handle, as returned by [`listUnhandled`](in
 - `tenant` (`string`), optional.
 - `source` (`string`), optional: the label passed to [`receiveRaw`](inbound.md#receiveraw); absent for provider mail.
 - `state` (`"received" | "fetched" | "handled" | "unhandled" | "failed"`): see [Inbound](inbound.md) for what each state means.
-- `receivedAt` (`number`): epoch milliseconds.
+- `receivedAt` (`number`): epoch milliseconds, not always a whole number. With `id`, it is the [`listUnhandled`](inbound.md#listunhandled) paging cursor `after`: pass both back unchanged.
 - `messageId` ([`MessageId`](#messageid)), optional: set once the message is stored.
 - `from` (`string`) and `subject` (`string`), optional: those of the stored message.
 - `failure` (`string`), optional: why processing failed.

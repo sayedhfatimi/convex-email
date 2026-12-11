@@ -24,6 +24,7 @@ import { type GenericId, v } from "convex/values";
 import {
   type CredentialPurpose,
   Email,
+  type InboundId,
   type ProviderName,
   type ResendCredentials,
   type SesCredentials,
@@ -475,6 +476,30 @@ export const unhandled = internalQuery({
 export const retry = internalAction({
   args: { id: v.string() },
   handler: async (ctx, { id }) => await mail.retryInbound(ctx, id),
+});
+
+/**
+ * Every unhandled and failed row, 100 at a time, counted for a report. Pass
+ * the last row's `receivedAt` and `id` back unchanged; each sweep starts
+ * again with no `after`.
+ */
+export const unhandledReport = internalAction({
+  args: {},
+  handler: async (ctx) => {
+    const counts = { unhandled: 0, failed: 0 };
+    let after: { receivedAt: number; id: InboundId } | undefined;
+    for (;;) {
+      const page = await mail.listUnhandled(ctx, { limit: 100, after });
+      for (const row of page) {
+        if (row.state === "failed") counts.failed++;
+        else counts.unhandled++;
+      }
+      if (page.length < 100) break;
+      const last = page[page.length - 1];
+      after = { receivedAt: last.receivedAt, id: last.id };
+    }
+    return counts;
+  },
 });
 
 /** Hand in a raw RFC 822 message the app already holds. */

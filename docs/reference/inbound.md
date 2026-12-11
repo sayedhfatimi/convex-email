@@ -26,17 +26,21 @@ List inbound mail that your app did not handle or that could not be processed. I
 - `a` (object), required:
   - `tenant` (`string`), optional. Defaults to the [`tenant`](email-client.md#tenant) option. With neither, only rows without a tenant are listed.
   - `limit` (`number`), required. A positive integer: the most rows to return.
+  - `after` (`{ receivedAt: number; id: InboundId }`), optional. The `receivedAt` and `id` of the last row of the previous page, passed back unchanged. Only rows after that row are listed. Leave it out for the first page.
 
-**Returns:** `Promise<InboundView[]>`: rows in the state `unhandled` or `failed`, oldest first, at most `limit` of them. Each [`InboundView`](types.md#inboundview) has the row's `id` (an [`InboundId`](types.md#inboundid), which [`retryInbound`](#retryinbound) takes), `provider`, `providerId`, `tenant`, `source`, `state`, `receivedAt` (epoch milliseconds), and, when they exist, `messageId`, `from`, `subject`, `failure` and `appNote`.
+**Returns:** `Promise<InboundView[]>`: rows in the state `unhandled` or `failed`, oldest first (by `receivedAt`, then by `id`), after `after` when it is given, at most `limit` of them. A page shorter than `limit` is the last. Each [`InboundView`](types.md#inboundview) has the row's `id` (an [`InboundId`](types.md#inboundid), which [`retryInbound`](#retryinbound) takes), `provider`, `providerId`, `tenant`, `source`, `state`, `receivedAt` (epoch milliseconds), and, when they exist, `messageId`, `from`, `subject`, `failure` and `appNote`.
 
 **Errors:**
 
 - `limit must be a positive integer`: `limit` is not an integer of at least 1.
+- `after.receivedAt must be a finite number`: `after.receivedAt` is `NaN` or infinite.
 
 **Behaviour:**
 
 - `messageId`, `from` and `subject` are present once the message has been stored. A `failed` row that never stored one has only the `failure`.
 - `source` is the label passed to [`receiveRaw`](#receiveraw), and is absent for provider mail.
+- To page, pass the last row's `receivedAt` and `id` back as `after` exactly as they came. `receivedAt` is not always a whole number: turning it into a `Date` or an integer repeats or skips rows. Rows with the same `receivedAt` are ordered by `id`, which is why the cursor holds both.
+- Each page reads the rows as they are when it runs, and `receivedAt` is when the message arrived, not when it became `unhandled` or `failed`. A row that becomes one of those while you page (a message still being processed, or one retried) is listed only if the walk has not yet passed it, so start each sweep again with no `after`. A row purged during a walk drops out of later pages; the walk goes on.
 
 **Example:**
 
@@ -44,6 +48,29 @@ List inbound mail that your app did not handle or that could not be processed. I
 export const unhandled = internalQuery({
   args: {},
   handler: async (ctx) => await mail.listUnhandled(ctx, { limit: 50 }),
+});
+```
+
+Every row, page by page:
+
+```ts
+export const unhandledReport = internalAction({
+  args: {},
+  handler: async (ctx) => {
+    const counts = { unhandled: 0, failed: 0 };
+    let after: { receivedAt: number; id: InboundId } | undefined;
+    for (;;) {
+      const page = await mail.listUnhandled(ctx, { limit: 100, after });
+      for (const row of page) {
+        if (row.state === "failed") counts.failed++;
+        else counts.unhandled++;
+      }
+      if (page.length < 100) break;
+      const last = page[page.length - 1];
+      after = { receivedAt: last.receivedAt, id: last.id };
+    }
+    return counts;
+  },
 });
 ```
 
