@@ -9,6 +9,7 @@ import sent from "../../../test/fixtures/resend/email-sent.json";
 import receivingAttachment from "../../../test/fixtures/resend/receiving-attachment.json";
 import receivingEmail from "../../../test/fixtures/resend/receiving-email.json";
 import receivingEmailBcc from "../../../test/fixtures/resend/receiving-email-bcc.json";
+import receivingEmailBccNoTo from "../../../test/fixtures/resend/receiving-email-bcc-no-to.json";
 import type { OutboundPayload } from "../../shared/types.js";
 import { getAdapter } from "../index.js";
 import { resendAdapter } from "./index.js";
@@ -774,26 +775,46 @@ describe("fetchInbound", () => {
     );
   });
 
-  test("To and Cc fall back to the payload when the header is missing or unparseable", async () => {
+  test("Bcc'd mail with no To or Cc header stores them empty, not the delivery recipient", async () => {
+    route({
+      [EMAIL_URL]: () =>
+        jsonResponse({
+          ...receivingEmailBccNoTo,
+          cc: ["bcc-probe@resend-test.convex-email.dev"],
+        }),
+    });
+    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    expect(parsed.to).toEqual([]);
+    expect(parsed.cc).toEqual([]);
+  });
+
+  test("with headers, a missing or unparseable To or Cc header is empty", async () => {
     const { to: _to, ...withoutTo } = receivingEmail.headers;
     noAttachments({
       headers: withoutTo,
       cc: ["fallback-cc@example.org"],
     });
     let parsed = await resendAdapter.fetchInbound(creds, notification);
-    expect(parsed.to).toEqual([
-      { address: "probe@resend-test.convex-email.dev" },
-    ]);
-    expect(parsed.cc).toEqual([{ address: "fallback-cc@example.org" }]);
+    expect(parsed.to).toEqual([]);
+    expect(parsed.cc).toEqual([]);
     noAttachments({
       headers: { ...receivingEmail.headers, to: "not an address", cc: "" },
       cc: ["fallback-cc@example.org"],
     });
     parsed = await resendAdapter.fetchInbound(creds, notification);
-    expect(parsed.to).toEqual([
-      { address: "probe@resend-test.convex-email.dev" },
-    ]);
-    expect(parsed.cc).toEqual([{ address: "fallback-cc@example.org" }]);
+    expect(parsed.to).toEqual([]);
+    expect(parsed.cc).toEqual([]);
+  });
+
+  test("To and Cc fall back to the payload only when Resend returns no headers", async () => {
+    for (const headers of [undefined, {}, []]) {
+      noAttachments({ headers, cc: ["fallback-cc@example.org"] });
+      const parsed = await resendAdapter.fetchInbound(creds, notification);
+      expect(parsed.to).toEqual([
+        { address: "probe@resend-test.convex-email.dev" },
+      ]);
+      expect(parsed.cc).toEqual([{ address: "fallback-cc@example.org" }]);
+    }
   });
 
   test("encoded display names and repeated To headers are read like SES's MIME parse", async () => {

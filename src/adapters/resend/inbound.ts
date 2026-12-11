@@ -241,15 +241,21 @@ export async function fetchResendInbound(
     attachments.push(a);
   }
 
+  // The headers carry the visible To and Cc. The payload's `to` is the
+  // delivery recipient, so for Bcc'd mail it names our address instead: with
+  // headers, a To or Cc that names no one (none sent, or an empty group) is
+  // empty. The payload's fields are used only when Resend sent no headers.
+  const visible = (name: string, payload: unknown): Addr[] =>
+    addressesFromHeaders(headers, name) ??
+    (headers.length > 0 ? [] : addrs(payload));
+
   return {
     ...(messageId ? { messageId } : {}),
     ...(inReplyTo ? { inReplyTo } : {}),
     references,
     from: from ?? { address: "" },
-    // The headers carry the visible To and Cc. The payload's `to` is the
-    // delivery recipient, so for Bcc'd mail it names our address instead.
-    to: addressesFromHeaders(headers, "To") ?? addrs(full.to),
-    cc: addressesFromHeaders(headers, "Cc") ?? addrs(full.cc),
+    to: visible("To", full.to),
+    cc: visible("Cc", full.cc),
     replyTo: addrs(full.reply_to),
     subject: str(full.subject),
     ...(str(full.text) ? { text: str(full.text) } : {}),

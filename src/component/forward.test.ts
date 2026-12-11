@@ -707,6 +707,32 @@ describe("delivery composes a forward's body", () => {
     expect((await s.get(r.messageId)).status).toBe("sent");
   });
 
+  test("an original with no To (Bcc'd mail) forwards with an empty To line", async () => {
+    const s = await setup();
+    const inbound = await s.receive(
+      toBuffer(
+        new TextEncoder().encode(
+          "From: Sender <sender@example.com>\r\n" +
+            "Subject: Bcc only\r\n" +
+            "Message-ID: <bcc-only-1@example.com>\r\n" +
+            "MIME-Version: 1.0\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n" +
+            "Body.\r\n",
+        ),
+      ),
+    );
+    const original = await s.get(inbound);
+    expect(original.to).toEqual([]);
+    expect(original.cc).toEqual([]);
+    const r = await s.forward({ inbound });
+    await s.drain();
+    const sent = s.fake.sent[0] as OutboundPayload;
+    expect(sent.to).toEqual(["ann@x.io"]);
+    expect(sent.text).toContain("\nSubject: Bcc only\nTo: \n\nBody.");
+    expect(sent.text).not.toContain("\nCc:");
+    expect((await s.get(r.messageId)).status).toBe("sent");
+  });
+
   test("lists omitted files in the sent body", async () => {
     const s = await setup({ maxAttachmentBytes: 5000 });
     const inbound = await s.receive(
