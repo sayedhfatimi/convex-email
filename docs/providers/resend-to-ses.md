@@ -22,3 +22,5 @@ export const mailOnSes = new Email(components.email, {
 ```
 
 Every message records the provider that sent or received it, and an old message's events are still matched to it. Flip `sendVia` back to roll back. A configuration where `sendVia` is not in `providers` throws on construction.
+
+You can stop here for good: sending on SES while Resend keeps receiving is a supported set-up, not only a step of the move. See [Send on one provider, receive on another](split-sending-and-receiving.md).
