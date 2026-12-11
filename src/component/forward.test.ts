@@ -153,6 +153,23 @@ async function setup(
     ).map((b) => b._id);
   const blobExists = async (id: string) =>
     (await inComponent((ctx) => ctx.db.system.get(id))) !== null;
+  /** The text of a stored component file. */
+  const blobText = async (id: Id<"_storage"> | undefined) => {
+    if (id === undefined) throw new Error("no file");
+    return await (
+      t as unknown as {
+        runInComponent: (
+          path: string,
+          f: (ctx: {
+            storage: { get: (id: string) => Promise<Blob | null> };
+          }) => Promise<string | undefined>,
+        ) => Promise<string | undefined>;
+      }
+    ).runInComponent(
+      "email",
+      async (ctx) => await (await ctx.storage.get(id))?.text(),
+    );
+  };
   const get = async (id: Id<"messages">) => {
     const m = (await inComponent((ctx) => ctx.db.get(id))) as Doc<"messages">;
     if (!m) throw new Error("no such message");
@@ -207,6 +224,7 @@ async function setup(
     attachments,
     blobs,
     blobExists,
+    blobText,
     get,
     receive,
     forward,
@@ -641,6 +659,41 @@ describe("enqueueMessage with a forward plan", () => {
   });
 });
 
+/** Two images of the same size, so only their bytes tell them apart. */
+const PICTURE = "inline-image-bytes-1";
+const OTHER_PICTURE = "inline-image-bytes-2";
+const b64 = (s: string) => Buffer.from(s).toString("base64");
+const dataSrc = (s: string) => `src="data:image/png;base64,${b64(s)}"`;
+
+/**
+ * HTML that holds an inline image as a `data:` URI, as Resend's Receiving API
+ * hands over a `cid:` image, plus the inline part itself; and a second
+ * `data:` image no part matches. `contentId: null` sends the part without one.
+ */
+const dataUriMime = ({
+  contentId = "<img1@example.com>",
+}: {
+  contentId?: string | null;
+} = {}) =>
+  toBuffer(
+    new TextEncoder().encode(
+      "From: Sender <sender@example.com>\r\n" +
+        "To: recipient@example.com\r\n" +
+        "Subject: Picture\r\n" +
+        "Message-ID: <picture-1@example.com>\r\n" +
+        "MIME-Version: 1.0\r\n" +
+        'Content-Type: multipart/related; boundary="BND"\r\n\r\n' +
+        "--BND\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+        `<p>Look:</p><img alt="logo" ${dataSrc(PICTURE)}><img ${dataSrc(OTHER_PICTURE)}>\r\n` +
+        '--BND\r\nContent-Type: image/png; name="logo.png"\r\n' +
+        (contentId === null ? "" : `Content-ID: ${contentId}\r\n`) +
+        'Content-Disposition: inline; filename="logo.png"\r\n' +
+        "Content-Transfer-Encoding: base64\r\n\r\n" +
+        `${b64(PICTURE)}\r\n` +
+        "--BND--\r\n",
+    ),
+  );
+
 const DAY = 24 * 60 * 60 * 1000;
 
 /** A plain-text message whose body is `lines` lines of 75 characters. */
@@ -731,6 +784,77 @@ describe("delivery composes a forward's body", () => {
     expect(sent.text).toContain("\nSubject: Bcc only\nTo: \n\nBody.");
     expect(sent.text).not.toContain("\nCc:");
     expect((await s.get(r.messageId)).status).toBe("sent");
+  });
+
+  test("a data: image that is a copied inline file is sent as cid:", async () => {
+    const s = await setup();
+    const inbound = await s.receive(dataUriMime());
+    const original = await s.get(inbound);
+    const storedHtml = await s.blobText(original.htmlStorageId);
+    expect(storedHtml).toContain(dataSrc(PICTURE));
+    const r = await s.forward({ inbound });
+    await s.drain();
+    const sent = s.fake.sent[0] as OutboundPayload;
+    expect(sent.html).toContain(
+      '<img alt="logo" src="cid:img1@example.com" />',
+    );
+    expect(sent.html).not.toContain(dataSrc(PICTURE));
+    // A data: image no copied file matches is left as it is.
+    expect(sent.html).toContain(`<img ${dataSrc(OTHER_PICTURE)} />`);
+    expect(sent.attachments).toHaveLength(1);
+    expect(sent.attachments[0]).toMatchObject({
+      contentId: "img1@example.com",
+      disposition: "inline",
+    });
+    expect(
+      new TextDecoder().decode(sent.attachments[0]?.content as ArrayBuffer),
+    ).toBe(PICTURE);
+    // The forward keeps the rewritten body; the original is never changed.
+    const m = await s.get(r.messageId);
+    expect(await s.blobText(m.htmlStorageId)).toBe(sent.html);
+    expect(await s.blobText((await s.get(inbound)).htmlStorageId)).toBe(
+      storedHtml,
+    );
+  });
+
+  test("a test-mode forward's composed body has the cid: image too", async () => {
+    const s = await setup();
+    const inbound = await s.receive(dataUriMime());
+    const r = await s.forward(
+      { inbound },
+      { ...s.config, testMode: true, testAllowlist: [] },
+    );
+    await s.drain();
+    const html = await s.blobText((await s.get(r.messageId)).htmlStorageId);
+    expect(html).toContain('src="cid:img1@example.com"');
+    expect(html).not.toContain(dataSrc(PICTURE));
+  });
+
+  test("with attachments: false, data: images are left as they are", async () => {
+    const s = await setup();
+    const inbound = await s.receive(dataUriMime());
+    await s.forward({ inbound, attachments: false });
+    await s.drain();
+    const sent = s.fake.sent[0] as OutboundPayload;
+    expect(sent.attachments).toEqual([]);
+    expect(sent.html).toContain(dataSrc(PICTURE));
+    expect(sent.html).toContain(dataSrc(OTHER_PICTURE));
+    expect(sent.html).not.toContain("cid:");
+  });
+
+  test("an inline file with no content id leaves its data: image as it is", async () => {
+    const s = await setup();
+    const inbound = await s.receive(dataUriMime({ contentId: null }));
+    const [file] = (await s.attachments()).filter(
+      (a) => a.messageId === inbound,
+    );
+    expect(file?.contentId).toBeUndefined();
+    await s.forward({ inbound });
+    await s.drain();
+    const sent = s.fake.sent[0] as OutboundPayload;
+    expect(sent.attachments).toHaveLength(1);
+    expect(sent.html).toContain(dataSrc(PICTURE));
+    expect(sent.html).not.toContain("cid:");
   });
 
   test("lists omitted files in the sent body", async () => {
