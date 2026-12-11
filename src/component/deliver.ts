@@ -6,7 +6,12 @@ import {
 } from "@convex-dev/workpool";
 import { v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
-import { composeForward, originalFromRow } from "../shared/forward.js";
+import {
+  composeForward,
+  dataImagesToCid,
+  type InlineFile,
+  originalFromRow,
+} from "../shared/forward.js";
 import { htmlToText } from "../shared/htmlToText.js";
 import type { OutboundPayload, SendResult, Stream } from "../shared/types.js";
 import { signUnsubToken } from "../shared/unsubToken.js";
@@ -472,6 +477,30 @@ async function readBlob(
 }
 
 /**
+ * The inline files a forward carries that HTML can point at by content id:
+ * its own attachment rows (the files it actually sends), read on demand.
+ */
+function inlineFiles(
+  ctx: ActionCtx,
+  attachments: Doc<"attachments">[],
+): InlineFile[] {
+  return attachments.flatMap((a) =>
+    a.disposition === "inline" && a.contentId
+      ? [
+          {
+            contentId: a.contentId,
+            size: a.size,
+            read: async () => {
+              const blob = await ctx.storage.get(a.storageId);
+              return blob ? new Uint8Array(await blob.arrayBuffer()) : null;
+            },
+          },
+        ]
+      : [],
+  );
+}
+
+/**
  * Compose a forward's bodies from the original and the note, once, and store
  * them on the row. A row with bodies already (an earlier attempt, a retry)
  * is left alone. `"purged"`: the original (or one of its body files) is gone,
@@ -486,7 +515,7 @@ async function ensureForwardBodies(
     messageId,
   });
   if (!loaded) return "ok";
-  const { message, original } = loaded;
+  const { message, original, attachments } = loaded;
   const forward = message.forward;
   if (!forward || message.textStorageId !== undefined) return "ok";
   // Cleanup removed this forward's bodies and note: nothing to compose from.
@@ -497,6 +526,13 @@ async function ensureForwardBodies(
   if (originalText === null || originalHtml === null) return "purged";
   const noteText = await readBlob(ctx, forward.noteTextStorageId);
   const noteHtml = await readBlob(ctx, forward.noteHtmlStorageId);
+  // Only this forward's copy changes: the original's stored HTML is kept as
+  // the app renders it. The rewrite only shortens the HTML, so the size
+  // `forward.enqueue` checked still bounds it.
+  const html =
+    originalHtml === undefined
+      ? undefined
+      : await dataImagesToCid(originalHtml, inlineFiles(ctx, attachments));
   const composed = composeForward({
     note: {
       text: noteText ?? undefined,
@@ -504,7 +540,7 @@ async function ensureForwardBodies(
     },
     original: originalFromRow(original),
     text: originalText,
-    html: originalHtml,
+    html,
     omitted: forward.omitted,
   });
   const textStorageId = await ctx.storage.store(

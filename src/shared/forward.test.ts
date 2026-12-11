@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   composeForward,
+  dataImagesToCid,
   FORWARD_SEPARATOR,
   forwardHeaderBlock,
   forwardSubject,
+  type InlineFile,
   originalFromRow,
 } from "./forward.js";
 
@@ -226,6 +228,111 @@ describe("composeForward", () => {
     );
     expect(r.html).toContain(
       "<ul><li>big.zip (123 bytes)</li><li>&lt;b&gt;.txt (4 bytes)</li></ul>",
+    );
+  });
+});
+
+describe("dataImagesToCid", () => {
+  const bytes = (s: string) => new TextEncoder().encode(s);
+  const uri = (s: string, type = "png") =>
+    `data:image/${type};base64,${btoa(s)}`;
+  const file = (contentId: string, content: string | null): InlineFile => ({
+    contentId,
+    size: content === null ? 3 : bytes(content).byteLength,
+    read: vi.fn(async () => (content === null ? null : bytes(content))),
+  });
+
+  it("points a matching data: image at the file, in any quoting", async () => {
+    const f = file("logo@x.io", "picture");
+    for (const [before, after] of [
+      [`<img src="${uri("picture")}">`, `<img src="cid:logo@x.io">`],
+      [`<img src='${uri("picture")}'>`, `<img src='cid:logo@x.io'>`],
+      [`<img src=${uri("picture")} />`, `<img src=cid:logo@x.io />`],
+      [`<IMG SRC = "${uri("picture")}">`, `<IMG SRC = "cid:logo@x.io">`],
+      [
+        `<img alt="a > b" width="1" src="${uri("picture", "JPEG")}" height="2">`,
+        `<img alt="a > b" width="1" src="cid:logo@x.io" height="2">`,
+      ],
+    ]) {
+      expect(await dataImagesToCid(`<p>x</p>${before}<p>y</p>`, [f])).toBe(
+        `<p>x</p>${after}<p>y</p>`,
+      );
+    }
+    // One read per call, and one for two images of the same file.
+    expect(f.read).toHaveBeenCalledTimes(5);
+    const g = file("logo@x.io", "picture");
+    const two = `<img src="${uri("picture")}"><img src="${uri("picture")}">`;
+    expect(await dataImagesToCid(two, [g])).toBe(
+      '<img src="cid:logo@x.io"><img src="cid:logo@x.io">',
+    );
+    expect(g.read).toHaveBeenCalledTimes(1);
+  });
+
+  it("decodes every padding length", async () => {
+    for (const content of ["a", "ab", "abc", "abcd"]) {
+      const html = `<img src="${uri(content)}" alt="${"x".repeat(20)}">`;
+      const out = await dataImagesToCid(html, [file("i", content)]);
+      expect(out).toBe(`<img src="cid:i" alt="${"x".repeat(20)}">`);
+    }
+  });
+
+  it("leaves an image no file matches, and text that only looks like one", async () => {
+    const f = file("logo@x.io", "picture");
+    const other = `<img src="${uri("pictura")}">`;
+    expect(await dataImagesToCid(other, [f])).toBe(other);
+    // A src inside another attribute's value, `data-src`, and text.
+    const decoys =
+      `<img alt='x src="${uri("picture")}"' data-src="${uri("picture")}" src="https://x.io/a.png">` +
+      `<p>src="${uri("picture")}"</p><img>`;
+    expect(await dataImagesToCid(decoys, [f])).toBe(decoys);
+    // A data: source the inbound cleaner would not keep.
+    const svg = `<img src="data:image/svg+xml;base64,${btoa("picture")}">`;
+    expect(await dataImagesToCid(svg, [f])).toBe(svg);
+  });
+
+  it("reads a file only when its size matches an image", async () => {
+    const small = file("s@x.io", "tiny");
+    const missing = file("m@x.io", null);
+    const html = `<img src="${uri("picture")}">`;
+    expect(await dataImagesToCid(html, [small, missing])).toBe(html);
+    expect(small.read).not.toHaveBeenCalled();
+    expect(missing.read).not.toHaveBeenCalled();
+    const gone = { ...file("g@x.io", null), size: 7 };
+    expect(await dataImagesToCid(html, [gone])).toBe(html);
+    expect(gone.read).toHaveBeenCalledTimes(1);
+    expect(await dataImagesToCid("<p>no images</p>", [])).toBe(
+      "<p>no images</p>",
+    );
+  });
+
+  it("takes the first file whose bytes match", async () => {
+    const wrong = file("wrong@x.io", "pictura");
+    const right = file("right@x.io", "picture");
+    expect(
+      await dataImagesToCid(`<img src="${uri("picture")}">`, [wrong, right]),
+    ).toBe('<img src="cid:right@x.io">');
+  });
+
+  it("leaves an image whose content id would need escaping or grow the HTML", async () => {
+    const html = `<img src="${uri("picture")}">`;
+    for (const id of [
+      'a"b@x.io',
+      "a b@x.io",
+      "a:b",
+      "a%41",
+      "a&b",
+      "<a@x.io>",
+    ]) {
+      const f = file(id, "picture");
+      expect(await dataImagesToCid(html, [f])).toBe(html);
+      expect(f.read).not.toHaveBeenCalled();
+    }
+    const long = file("x".repeat(uri("picture").length), "picture");
+    expect(await dataImagesToCid(html, [long])).toBe(html);
+    expect(long.read).not.toHaveBeenCalled();
+    const fits = file("x".repeat(uri("picture").length - 4), "picture");
+    expect(await dataImagesToCid(html, [fits])).toBe(
+      `<img src="cid:${"x".repeat(uri("picture").length - 4)}">`,
     );
   });
 });
