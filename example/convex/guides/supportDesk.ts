@@ -23,6 +23,7 @@ import {
 import { type GenericId, v } from "convex/values";
 import {
   type InboundForApp,
+  type InboundId,
   vInboundForApp,
 } from "../../../src/client/index.js";
 import { internal } from "../_generated/api";
@@ -516,15 +517,21 @@ export const processAgain = action({
       { heldId },
     );
     // `retryInbound` takes the component's inbound id, which `onInbound`
-    // does not get: look it up, among the oldest 100 held in the row's
-    // tenant, from the message the row names.
-    const queue = await mail.listUnhandled(ctx, {
-      tenant: held.tenant,
-      limit: 100,
-    });
-    const row = queue.find((r) => r.messageId === held.messageId);
-    if (!row) throw new Error("no longer held");
-    return await mail.retryInbound(ctx, row.id);
+    // does not get: look it up from the message the row names, paging
+    // through the unhandled mail of the row's tenant, oldest first.
+    let after: { receivedAt: number; id: InboundId } | undefined;
+    for (;;) {
+      const page = await mail.listUnhandled(ctx, {
+        tenant: held.tenant,
+        limit: 100,
+        after,
+      });
+      const row = page.find((r) => r.messageId === held.messageId);
+      if (row) return await mail.retryInbound(ctx, row.id);
+      if (page.length < 100) throw new Error("no longer held");
+      const last = page[page.length - 1];
+      after = { receivedAt: last.receivedAt, id: last.id };
+    }
   },
 });
 
