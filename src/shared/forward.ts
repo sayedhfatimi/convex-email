@@ -123,18 +123,33 @@ export const OMITTED_HEADINGS = {
 } as const;
 
 /**
+ * A character a file name may end with that does not change its type: a dot,
+ * whitespace (Unicode separators included), a path separator, a control
+ * character (U+0085 among them) or an invisible format character (zero-width
+ * space, byte order mark, direction overrides).
+ */
+const TRAILING_NOISE = /^[.\s/\\\p{Z}\p{Cc}\p{Cf}]$/u;
+
+/**
  * A file name's last extension, lower-cased, with its dot: `.exe` for
- * `Invoice.PDF.EXE`. Trailing dots and spaces are dropped first (Windows
- * drops them when it saves a file, so `run.exe.` lands as `run.exe`), as are
- * control characters (as when the name is copied onto a forward) and
- * trailing path separators. Only the last path segment counts. Undefined
- * when there is none.
+ * `Invoice.PDF.EXE`. Trailing dots, whitespace, path separators, control
+ * characters and invisible format characters are dropped first (Windows drops
+ * trailing dots and spaces when it saves a file, so `run.exe.` lands as
+ * `run.exe`, and `run.exe` followed by a zero-width space still reads as
+ * `.exe`). Only the last path segment counts. Undefined when there is none.
+ * Linear in the name's length.
  */
 export function fileExtension(filename: string): string | undefined {
-  const name = oneLine(filename).replace(/[.\s/\\]+$/, "");
+  let end = filename.length;
+  while (end > 0) {
+    // Half of a surrogate pair matches no class here: the scan stops there.
+    if (!TRAILING_NOISE.test(filename.charAt(end - 1))) break;
+    end -= 1;
+  }
+  const name = filename.slice(0, end);
   const ext = name.slice(name.lastIndexOf(".") + 1);
   if (ext === name || ext === "" || /[/\\]/.test(ext)) return undefined;
-  return `.${ext.toLowerCase()}`;
+  return `.${oneLine(ext).toLowerCase()}`;
 }
 
 /**
