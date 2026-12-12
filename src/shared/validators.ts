@@ -59,6 +59,7 @@ export const vCapabilities = v.object({
   inbound: v.boolean(),
   maxMessageBytes: v.number(),
   maxAttachmentBytes: v.number(),
+  refusedExtensions: v.array(v.string()),
   events: v.array(vEventType),
 });
 

@@ -100,8 +100,8 @@ export type ForwardInput = {
   /** Your own words, placed above the forwarded message. */
   note?: { text?: string; html?: string };
   /**
-   * Defaults to true; files past the provider's limits are left off and
-   * listed in the body.
+   * Defaults to true; files past the provider's limits, or of a type it
+   * refuses, are left off and listed in the body.
    */
   attachments?: boolean;
   /** Unsubscribe category; adds List-Unsubscribe headers. */
@@ -285,7 +285,8 @@ export class Email {
    * message" block (From/Date/Subject/To/Cc), then the original body. The
    * original's attachments are included by default (`attachments: false`
    * leaves them off); files that would push the message past the provider's
-   * size limits are left off and listed in the body. The default subject is
+   * size limits, or of a type it refuses (by extension, such as `.exe`), are
+   * left off and listed in the body. The default subject is
    * "Fwd: " plus the original subject, and the default Reply-To is the
    * original's Reply-To, else its From (invalid addresses are dropped; unset
    * when none is valid).

@@ -25,6 +25,7 @@ const defaultCapabilities = (): Capabilities => ({
   inbound: true,
   maxMessageBytes: 40 * 1024 * 1024,
   maxAttachmentBytes: 40 * 1024 * 1024,
+  refusedExtensions: [],
   events: [
     "sent",
     "delivered",

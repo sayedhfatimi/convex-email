@@ -82,6 +82,18 @@ describe("registration", () => {
     expect(sesAdapter.capabilities.events).toContain("rejected");
   });
 
+  test("refused attachment types: AWS's documented list", () => {
+    const refused = sesAdapter.capabilities.refusedExtensions;
+    expect(refused).toHaveLength(90);
+    expect(new Set(refused).size).toBe(90);
+    for (const ext of refused) expect(ext).toMatch(/^\.[a-z0-9]+$/);
+    for (const ext of [".ade", ".exe", ".js", ".vsmacros", ".xnk"]) {
+      expect(refused).toContain(ext);
+    }
+    expect(refused).not.toContain(".pdf");
+    expect(refused).not.toContain(".zip");
+  });
+
   test("the real adapter is registered", () => {
     expect(getAdapter("ses")).toBe(sesAdapter);
   });

@@ -3,10 +3,12 @@ import {
   composeForward,
   dataImagesToCid,
   FORWARD_SEPARATOR,
+  fileExtension,
   forwardHeaderBlock,
   forwardSubject,
   type InlineFile,
   originalFromRow,
+  refusedType,
 } from "./forward.js";
 
 describe("forwardSubject", () => {
@@ -229,6 +231,87 @@ describe("composeForward", () => {
     expect(r.html).toContain(
       "<ul><li>big.zip (123 bytes)</li><li>&lt;b&gt;.txt (4 bytes)</li></ul>",
     );
+  });
+
+  it("lists files of a refused type under their own heading, after the size list", () => {
+    const r = composeForward({
+      original,
+      text: "Body",
+      html: "<p>Body</p>",
+      omitted: [
+        { filename: "run.exe", size: 10, reason: "type" },
+        { filename: "big.zip", size: 123 },
+        { filename: "<b>.js", size: 4, reason: "type" },
+      ],
+    });
+    expect(r.text).toBe(
+      `${block}\n\nBody\n\nNot attached (too large):\n- big.zip (123 bytes)` +
+        "\n\nNot attached (file type refused by the provider):\n- run.exe (10 bytes)\n- <b>.js (4 bytes)",
+    );
+    expect(r.html).toContain(
+      "<p>Not attached (too large):</p><ul><li>big.zip (123 bytes)</li></ul>" +
+        "<p>Not attached (file type refused by the provider):</p><ul><li>run.exe (10 bytes)</li><li>&lt;b&gt;.js (4 bytes)</li></ul>",
+    );
+  });
+
+  it("has no size heading when only refused types were left off", () => {
+    const r = composeForward({
+      original,
+      text: "Body",
+      omitted: [{ filename: "run.exe", size: 10, reason: "type" }],
+    });
+    expect(r.text).toBe(
+      `${block}\n\nBody\n\nNot attached (file type refused by the provider):\n- run.exe (10 bytes)`,
+    );
+    expect(r.text).not.toContain("too large");
+  });
+});
+
+describe("fileExtension", () => {
+  it("is the last extension, lower-cased, with its dot", () => {
+    expect(fileExtension("report.pdf")).toBe(".pdf");
+    expect(fileExtension("SETUP.EXE")).toBe(".exe");
+    expect(fileExtension("invoice.pdf.exe")).toBe(".exe");
+    expect(fileExtension("archive.tar.gz")).toBe(".gz");
+  });
+
+  it("ignores trailing dots and spaces, as Windows does when saving", () => {
+    expect(fileExtension("run.exe.")).toBe(".exe");
+    expect(fileExtension("run.exe . ")).toBe(".exe");
+    expect(fileExtension("run.exe\t")).toBe(".exe");
+  });
+
+  it("reads a name that is only an extension as that extension", () => {
+    expect(fileExtension(".exe")).toBe(".exe");
+  });
+
+  it("is undefined with no extension", () => {
+    for (const name of ["", "README", "...", "  ", "dir.d/file"]) {
+      expect(fileExtension(name)).toBeUndefined();
+    }
+  });
+
+  it("only looks at the last path segment", () => {
+    expect(fileExtension("a.exe/report")).toBeUndefined();
+    expect(fileExtension("a\\b.exe")).toBe(".exe");
+  });
+});
+
+describe("refusedType", () => {
+  const refused = [".exe", ".js"];
+
+  it("matches the last extension case-insensitively", () => {
+    expect(refusedType("a.exe", refused)).toBe(true);
+    expect(refusedType("A.EXE", refused)).toBe(true);
+    expect(refusedType("a.pdf.exe", refused)).toBe(true);
+    expect(refusedType("a.exe.", refused)).toBe(true);
+  });
+
+  it("lets other names through", () => {
+    expect(refusedType("a.exe.pdf", refused)).toBe(false);
+    expect(refusedType("a.json", refused)).toBe(false);
+    expect(refusedType("exe", refused)).toBe(false);
+    expect(refusedType("a.exe", [])).toBe(false);
   });
 });
 

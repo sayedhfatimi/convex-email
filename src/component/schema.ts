@@ -141,12 +141,19 @@ export default defineSchema({
     /**
      * Outbound only: a forward of the inbound message `of`. Its bodies are
      * composed at delivery (from the original and the stored note); `omitted`
-     * lists the original's files left off to fit the provider's limits.
+     * lists the original's files left off to fit the provider's limits, and
+     * (`reason: "type"`) those of a type the provider refuses.
      */
     forward: v.optional(
       v.object({
         of: v.id("messages"),
-        omitted: v.array(v.object({ filename: v.string(), size: v.number() })),
+        omitted: v.array(
+          v.object({
+            filename: v.string(),
+            size: v.number(),
+            reason: v.optional(v.literal("type")),
+          }),
+        ),
         noteTextStorageId: v.optional(v.id("_storage")),
         noteHtmlStorageId: v.optional(v.id("_storage")),
       }),

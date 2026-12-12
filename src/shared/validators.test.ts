@@ -172,6 +172,7 @@ describe("validators", () => {
         inbound: true,
         maxMessageBytes: 1,
         maxAttachmentBytes: 1,
+        refusedExtensions: [".exe"],
         events: ["sent"],
       }),
     ).toBe(true);

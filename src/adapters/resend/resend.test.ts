@@ -66,6 +66,19 @@ describe("registration", () => {
     );
   });
 
+  test("refused attachment types: Resend's documented list", () => {
+    const refused = resendAdapter.capabilities.refusedExtensions;
+    expect(refused).toHaveLength(89);
+    expect(new Set(refused).size).toBe(89);
+    for (const ext of refused) expect(ext).toMatch(/^\.[a-z0-9]+$/);
+    for (const ext of [".adp", ".exe", ".js", ".vsmacros", ".xnk"]) {
+      expect(refused).toContain(ext);
+    }
+    // SES refuses `.ade`; Resend's list does not have it.
+    expect(refused).not.toContain(".ade");
+    expect(refused).not.toContain(".pdf");
+  });
+
   test("the real adapter is registered for production lookups", () => {
     expect(getAdapter("resend")).toBe(resendAdapter);
   });
