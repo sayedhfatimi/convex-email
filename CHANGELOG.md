@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.18 — 2026-12-12
+
+No change to the published package's API. One fix to what `forward` sends; the stored forward record gains an optional field.
+
+### Fixed
+
+- `forward` leaves off attachments whose type the sending provider refuses (`.exe`, `.js`, `.bat` and others, judged by the file name's last extension, past any trailing dots, spaces, slashes or invisible characters), instead of queuing a forward that then failed with a 400. It lists them in the body under "Not attached (file type refused by the provider):", after any files left off for size. SES refuses the 90 extensions on AWS's list and Resend the 89 on its own (the same list without `.ade`). `send` is unchanged: it does not check types, and such a message still fails when the provider refuses it (PR 31).
+
+### Changed
+
+- A stored forward's `omitted` entries may carry `reason: "type"`; entries without it were left off for size, as before (PR 31).
+- More tests (840 → 859).
+
 ## 0.1.17 — 2026-12-11
 
 No change to the published package's API. Two fixes to Resend inbound, and documentation.
