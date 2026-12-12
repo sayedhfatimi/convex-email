@@ -126,11 +126,12 @@ export const OMITTED_HEADINGS = {
  * A file name's last extension, lower-cased, with its dot: `.exe` for
  * `Invoice.PDF.EXE`. Trailing dots and spaces are dropped first (Windows
  * drops them when it saves a file, so `run.exe.` lands as `run.exe`), as are
- * control characters, as when the name is copied onto a forward. Only the
- * last path segment counts. Undefined when there is none.
+ * control characters (as when the name is copied onto a forward) and
+ * trailing path separators. Only the last path segment counts. Undefined
+ * when there is none.
  */
 export function fileExtension(filename: string): string | undefined {
-  const name = oneLine(filename).replace(/[.\s]+$/, "");
+  const name = oneLine(filename).replace(/[.\s/\\]+$/, "");
   const ext = name.slice(name.lastIndexOf(".") + 1);
   if (ext === name || ext === "" || /[/\\]/.test(ext)) return undefined;
   return `.${ext.toLowerCase()}`;

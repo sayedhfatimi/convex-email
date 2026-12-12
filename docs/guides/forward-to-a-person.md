@@ -207,7 +207,7 @@ To: billing@example.com
 It has not arrived.
 ```
 
-The subject is "Fwd: " plus the original's, never doubled. The attachments are the original's, shared from storage. A file that would push the message over the provider's size limit (10 MiB on both Resend and SES) is left off and listed in the body under "Not attached (too large):", and `attachments: false` leaves all of them off. Replying goes to the original's Reply-To, else its From.
+The subject is "Fwd: " plus the original's, never doubled. The attachments are the original's, shared from storage. A file that would push the message over the provider's size limit (10 MiB on both Resend and SES) is left off and listed in the body under "Not attached (too large):". A file of a type the provider refuses (`.exe`, `.js` and others) is left off too and listed under "Not attached (file type refused by the provider):", so the forward still goes out. `attachments: false` leaves all of them off. Replying goes to the original's Reply-To, else its From.
 
 `mail.get` on the forward returns `forwardOf`, the id of the original, so your app can show "forwarded to Ann" on the message.
 
