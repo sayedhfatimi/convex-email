@@ -12,6 +12,7 @@ import receivingEmailBcc from "../../../test/fixtures/resend/receiving-email-bcc
 import receivingEmailBccNoTo from "../../../test/fixtures/resend/receiving-email-bcc-no-to.json";
 import type { OutboundPayload } from "../../shared/types.js";
 import { getAdapter } from "../index.js";
+import { sesAdapter } from "../ses/index.js";
 import { resendAdapter } from "./index.js";
 
 const creds = {
@@ -74,8 +75,10 @@ describe("registration", () => {
     for (const ext of [".adp", ".exe", ".js", ".vsmacros", ".xnk"]) {
       expect(refused).toContain(ext);
     }
-    // SES refuses `.ade`; Resend's list does not have it.
-    expect(refused).not.toContain(".ade");
+    // Resend documents SES's list, in the same order, without `.ade`.
+    expect(refused).toEqual(
+      sesAdapter.capabilities.refusedExtensions.filter((e) => e !== ".ade"),
+    );
     expect(refused).not.toContain(".pdf");
   });
 

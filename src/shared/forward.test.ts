@@ -294,6 +294,8 @@ describe("fileExtension", () => {
   it("only looks at the last path segment", () => {
     expect(fileExtension("a.exe/report")).toBeUndefined();
     expect(fileExtension("a\\b.exe")).toBe(".exe");
+    expect(fileExtension("run.exe/")).toBe(".exe");
+    expect(fileExtension("run.exe\\")).toBe(".exe");
   });
 });
 
