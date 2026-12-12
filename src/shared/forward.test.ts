@@ -309,6 +309,28 @@ describe("refusedType", () => {
     expect(refusedType("a.exe.", refused)).toBe(true);
   });
 
+  it("is not fooled by invisible trailing characters", () => {
+    for (const tail of [
+      "\u200b",
+      "\u0085",
+      "\u202e",
+      "\u00a0",
+      "\u2028",
+      "\ufeff",
+    ]) {
+      expect(refusedType(`run.exe${tail}`, refused)).toBe(true);
+      expect(refusedType(`run.exe${tail}.${tail} `, refused)).toBe(true);
+      expect(refusedType(`run.exe.pdf${tail}`, refused)).toBe(false);
+    }
+  });
+
+  it("reads a long name in linear time", () => {
+    const start = performance.now();
+    expect(fileExtension(`a${" .".repeat(50_000)}x`)).toBe(".x");
+    expect(fileExtension(`a.exe${" .\u200b".repeat(50_000)}`)).toBe(".exe");
+    expect(performance.now() - start).toBeLessThan(200);
+  });
+
   it("lets other names through", () => {
     expect(refusedType("a.exe.pdf", refused)).toBe(false);
     expect(refusedType("a.json", refused)).toBe(false);
