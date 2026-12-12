@@ -43,6 +43,11 @@ export type Capabilities = {
   inbound: boolean;
   maxMessageBytes: number;
   maxAttachmentBytes: number;
+  /**
+   * File extensions (lower-case, with the dot) the provider refuses as
+   * attachments, from its own documentation. A forward leaves such files off.
+   */
+  refusedExtensions: string[];
   events: EventType[];
 };
 

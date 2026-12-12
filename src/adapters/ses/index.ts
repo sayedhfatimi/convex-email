@@ -2,7 +2,7 @@ import type { SesCredentials } from "../../shared/types.js";
 import type { ProviderAdapter } from "../types.js";
 import { fetchSesInbound } from "./inbound.js";
 import { parseSesWebhook } from "./parse.js";
-import { SES_MAX_BYTES, sendViaSes } from "./send.js";
+import { SES_MAX_BYTES, SES_REFUSED_EXTENSIONS, sendViaSes } from "./send.js";
 import { verifySnsWebhook } from "./sns.js";
 
 export const sesAdapter: ProviderAdapter<SesCredentials> = {
@@ -13,6 +13,7 @@ export const sesAdapter: ProviderAdapter<SesCredentials> = {
     inbound: true,
     maxMessageBytes: SES_MAX_BYTES,
     maxAttachmentBytes: SES_MAX_BYTES,
+    refusedExtensions: SES_REFUSED_EXTENSIONS,
     events: [
       "sent",
       "delivered",

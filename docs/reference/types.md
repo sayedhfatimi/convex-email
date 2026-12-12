@@ -51,8 +51,8 @@ export type ForwardInput = {
   /** Your own words, placed above the forwarded message. */
   note?: { text?: string; html?: string };
   /**
-   * Defaults to true; files past the provider's limits are left off and
-   * listed in the body.
+   * Defaults to true; files past the provider's limits, or of a type it
+   * refuses, are left off and listed in the body.
    */
   attachments?: boolean;
   /** Unsubscribe category; adds List-Unsubscribe headers. */

@@ -13,10 +13,12 @@ import {
   setAdapterForTesting,
 } from "../adapters/registry.js";
 import { resendAdapter } from "../adapters/resend/index.js";
+import { sesAdapter } from "../adapters/ses/index.js";
 import { composeForward, FORWARD_SEPARATOR } from "../shared/forward.js";
 import type {
   Capabilities,
   OutboundPayload,
+  ProviderName,
   ResendCredentials,
   RuntimeConfig,
   SendResult,
@@ -109,12 +111,14 @@ type Db = {
 async function setup(
   capabilities: Partial<Capabilities> = {},
   sendResults: SendResult[] = [],
+  sendVia: ProviderName = "resend",
 ) {
   vi.useFakeTimers();
   resetScript();
-  script.respond = () => RESEND;
+  script.respond = (call) =>
+    call.provider === "ses" ? { provider: "ses" } : RESEND;
   const fake = createFakeAdapter({ capabilities, sendResults });
-  setAdapterForTesting("resend", fake);
+  setAdapterForTesting(sendVia, fake);
   const t = convexTest(appSchema, appModules);
   const email = register(t);
   const handle = await t.run(
@@ -124,8 +128,8 @@ async function setup(
       ),
   );
   const config: RuntimeConfig = {
-    providers: ["resend"],
-    sendVia: "resend",
+    providers: [sendVia],
+    sendVia,
     credentialsHandle: handle,
     testMode: false,
     testAllowlist: [],
@@ -336,6 +340,144 @@ describe("forward.enqueue", () => {
       { filename: "b.bin", size: 30_000 },
       { filename: "c.bin", size: 25_000 },
     ]);
+  });
+
+  describe("leaves off the file types the sending provider refuses", () => {
+    const files = [
+      { name: "setup.exe", size: 100 },
+      { name: "SETUP2.EXE", size: 100 },
+      { name: "invoice.pdf.exe", size: 100 },
+      { name: "report.pdf", size: 100 },
+    ];
+    const refused = [
+      { filename: "setup.exe", size: 100, reason: "type" },
+      { filename: "SETUP2.EXE", size: 100, reason: "type" },
+      { filename: "invoice.pdf.exe", size: 100, reason: "type" },
+    ];
+
+    for (const [provider, adapter] of [
+      ["ses", sesAdapter],
+      ["resend", resendAdapter],
+    ] as const) {
+      test(`on ${provider}: queued and sent with the PDF, the rest listed`, async () => {
+        const s = await setup(
+          { refusedExtensions: adapter.capabilities.refusedExtensions },
+          [],
+          provider,
+        );
+        const inbound = await s.receive(withAttachments(files));
+        const r = await s.forward({ inbound });
+        expect(r.status).toBe("queued");
+        const copies = (await s.attachments()).filter(
+          (a) => a.messageId === r.messageId,
+        );
+        expect(copies.map((a) => a.filename)).toEqual(["report.pdf"]);
+        expect((await s.get(r.messageId)).forward?.omitted).toEqual(refused);
+
+        await s.drain();
+        expect((await s.get(r.messageId)).status).toBe("sent");
+        const sent = s.fake.sent[0] as OutboundPayload;
+        expect(sent.attachments.map((a) => a.filename)).toEqual(["report.pdf"]);
+        expect(sent.text).toContain(
+          "Not attached (file type refused by the provider):\n" +
+            "- setup.exe (100 bytes)\n- SETUP2.EXE (100 bytes)\n- invoice.pdf.exe (100 bytes)",
+        );
+        expect(sent.text).not.toContain("too large");
+      });
+    }
+
+    test("a type only SES refuses is attached on Resend", async () => {
+      expect(sesAdapter.capabilities.refusedExtensions).toContain(".ade");
+      expect(resendAdapter.capabilities.refusedExtensions).not.toContain(
+        ".ade",
+      );
+      const ade = [{ name: "db.ade", size: 100 }];
+
+      const onResend = await setup({
+        refusedExtensions: resendAdapter.capabilities.refusedExtensions,
+      });
+      const r1 = await onResend.forward({
+        inbound: await onResend.receive(withAttachments(ade)),
+      });
+      expect((await onResend.get(r1.messageId)).forward?.omitted).toEqual([]);
+      await onResend.drain();
+      expect(
+        (onResend.fake.sent[0] as OutboundPayload).attachments.map(
+          (a) => a.filename,
+        ),
+      ).toEqual(["db.ade"]);
+      resetAdaptersForTesting();
+
+      const onSes = await setup(
+        { refusedExtensions: sesAdapter.capabilities.refusedExtensions },
+        [],
+        "ses",
+      );
+      const r2 = await onSes.forward({
+        inbound: await onSes.receive(withAttachments(ade)),
+      });
+      expect((await onSes.get(r2.messageId)).forward?.omitted).toEqual([
+        { filename: "db.ade", size: 100, reason: "type" },
+      ]);
+    });
+
+    test("a provider with no refused types attaches every file", async () => {
+      const s = await setup({ refusedExtensions: [] });
+      const inbound = await s.receive(withAttachments(files));
+      const r = await s.forward({ inbound });
+      expect((await s.get(r.messageId)).forward?.omitted).toEqual([]);
+      await s.drain();
+      expect(
+        (s.fake.sent[0] as OutboundPayload).attachments.map((a) => a.filename),
+      ).toEqual(files.map((f) => f.name));
+    });
+
+    test("a refused file that is also too large is listed for its type, and frees no room it never took", async () => {
+      const s = await setup({
+        maxAttachmentBytes: 5000,
+        refusedExtensions: [".exe"],
+      });
+      const inbound = await s.receive(
+        withAttachments([
+          { name: "big.exe", size: 6000 },
+          { name: "big.bin", size: 6000 },
+          { name: "a.bin", size: 1000 },
+        ]),
+      );
+      const r = await s.forward({ inbound });
+      expect((await s.get(r.messageId)).forward?.omitted).toEqual([
+        { filename: "big.exe", size: 6000, reason: "type" },
+        { filename: "big.bin", size: 6000 },
+      ]);
+      await s.drain();
+      const sent = s.fake.sent[0] as OutboundPayload;
+      expect(sent.attachments.map((a) => a.filename)).toEqual(["a.bin"]);
+      expect(sent.text).toContain(
+        "Not attached (too large):\n- big.bin (6000 bytes)\n\n" +
+          "Not attached (file type refused by the provider):\n- big.exe (6000 bytes)",
+      );
+    });
+
+    test("a refused file leaves room for a later file", async () => {
+      const s = await setup({
+        maxMessageBytes: 30_000,
+        refusedExtensions: [".exe"],
+      });
+      const inbound = await s.receive(
+        withAttachments([
+          { name: "tool.exe", size: 20_000 },
+          { name: "b.bin", size: 20_000 },
+        ]),
+      );
+      const r = await s.forward({ inbound });
+      const copies = (await s.attachments()).filter(
+        (a) => a.messageId === r.messageId,
+      );
+      expect(copies.map((a) => a.filename)).toEqual(["b.bin"]);
+      expect((await s.get(r.messageId)).forward?.omitted).toEqual([
+        { filename: "tool.exe", size: 20_000, reason: "type" },
+      ]);
+    });
   });
 
   test("an HTML note counts the text original's escaped copy", async () => {

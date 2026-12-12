@@ -4,7 +4,9 @@ import { parseAddressList } from "../shared/address.js";
 import {
   forwardHeaderBlock,
   forwardSubject,
+  type OmittedFile,
   originalFromRow,
+  refusedType,
 } from "../shared/forward.js";
 import { vRuntimeConfig, vStream } from "../shared/validators.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
@@ -41,7 +43,10 @@ export const vForwardInput = v.object({
   stream: v.optional(vStream),
 });
 
-/** Room for the HTML markup around the block and the note. */
+/**
+ * Room for the HTML markup around the block and the note, and for the
+ * headings of the lists of omitted files: a few hundred bytes in all.
+ */
 const MARKUP_ALLOWANCE = 4 * 1024;
 /** Per omitted file, beyond its escaped name: the size and the list markup. */
 const OMITTED_LINE = 64;
@@ -81,7 +86,7 @@ async function blobSize(
  * suppression, the category rule, idempotency and stream lanes all apply.
  * The bodies are composed at delivery; the original's files are attached by
  * reference, in order, while they fit the provider's limits, and the rest are
- * listed in `forward.omitted`.
+ * listed in `forward.omitted`, as are files of a type the provider refuses.
  */
 export const enqueue = mutation({
   args: { config: vRuntimeConfig, forward: vForwardInput },
@@ -154,11 +159,19 @@ export const enqueue = mutation({
     }
 
     const copies: Doc<"attachments">[] = [];
-    const omitted: { filename: string; size: number }[] = [];
+    const omitted: OmittedFile[] = [];
     let total = bodyBytes;
     // Keep scanning past a file that does not fit: a later one may.
     for (const file of files) {
-      if (
+      // The provider would reject the whole message for this file, so it is
+      // left off whatever its size (and takes none of the message's room).
+      if (refusedType(file.filename, caps.refusedExtensions)) {
+        omitted.push({
+          filename: file.filename,
+          size: file.size,
+          reason: "type",
+        });
+      } else if (
         file.size <= caps.maxAttachmentBytes &&
         total + file.size <= caps.maxMessageBytes
       ) {

@@ -6,7 +6,7 @@ import {
   parseAddressList,
 } from "../shared/address.js";
 import { hasControl, noControl } from "../shared/control.js";
-import { oneLine } from "../shared/forward.js";
+import { type OmittedFile, oneLine } from "../shared/forward.js";
 import { buildReferences, generateMessageId } from "../shared/threading.js";
 import type { MessageStatus, RuntimeConfig } from "../shared/types.js";
 import {
@@ -127,7 +127,7 @@ export type ForwardPlan = {
   of: Id<"messages">;
   bodyBytes: number;
   copies: Doc<"attachments">[];
-  omitted: { filename: string; size: number }[];
+  omitted: OmittedFile[];
   note?: { text?: string; html?: string };
 };
 

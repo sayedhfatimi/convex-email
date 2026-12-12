@@ -105,30 +105,85 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c] as string);
 }
 
+/** A file of the original that a forward leaves off. */
+export type OmittedFile = {
+  filename: string;
+  size: number;
+  /**
+   * `"type"`: the sending provider refuses the file's type. Absent: the file
+   * did not fit the provider's size limits.
+   */
+  reason?: "type";
+};
+
+/** The headings of the lists of files a forward leaves off, by reason. */
+export const OMITTED_HEADINGS = {
+  size: "Not attached (too large):",
+  type: "Not attached (file type refused by the provider):",
+} as const;
+
+/**
+ * A file name's last extension, lower-cased, with its dot: `.exe` for
+ * `Invoice.PDF.EXE`. Trailing dots and spaces are dropped first (Windows
+ * drops them when it saves a file, so `run.exe.` lands as `run.exe`), as are
+ * control characters, as when the name is copied onto a forward. Only the
+ * last path segment counts. Undefined when there is none.
+ */
+export function fileExtension(filename: string): string | undefined {
+  const name = oneLine(filename).replace(/[.\s]+$/, "");
+  const ext = name.slice(name.lastIndexOf(".") + 1);
+  if (ext === name || ext === "" || /[/\\]/.test(ext)) return undefined;
+  return `.${ext.toLowerCase()}`;
+}
+
+/**
+ * Whether a provider that refuses the extensions in `refused` (lower-case,
+ * with the dot) refuses this file: decided by its last extension alone, so
+ * `report.pdf.exe` is refused and `run.exe.pdf` is not.
+ */
+export function refusedType(
+  filename: string,
+  refused: readonly string[],
+): boolean {
+  const ext = fileExtension(filename);
+  return ext !== undefined && refused.includes(ext);
+}
+
 /**
  * The body of a forward: an optional note, the forwarded header block, the
- * original body, and (when some attachments were too large to carry) a list
- * of what was left out. The HTML part exists only when the note or the
- * original has HTML; every value placed in it from text is escaped.
+ * original body, and (when some attachments were left off) the lists of what
+ * was left out: first the files too large to carry, then those of a type the
+ * provider refuses, each under its own heading. The HTML part exists only
+ * when the note or the original has HTML; every value placed in it from text
+ * is escaped.
  */
 export function composeForward(a: {
   note?: { text?: string; html?: string };
   original: ForwardOriginal;
   text?: string;
   html?: string;
-  omitted: { filename: string; size: number }[];
+  omitted: OmittedFile[];
 }): { text: string; html?: string } {
   const block = forwardHeaderBlock(a.original);
   const noteText = a.note?.text;
   const noteHtml = a.note?.html;
+  const lists = [
+    {
+      heading: OMITTED_HEADINGS.size,
+      files: a.omitted.filter((o) => o.reason === undefined),
+    },
+    {
+      heading: OMITTED_HEADINGS.type,
+      files: a.omitted.filter((o) => o.reason === "type"),
+    },
+  ].filter((l) => l.files.length > 0);
+  const line = (o: OmittedFile) => `${oneLine(o.filename)} (${o.size} bytes)`;
 
   let text = "";
   if (noteText) text += `${noteText}\n\n`;
   text += `${block}\n\n${a.text ?? ""}`;
-  if (a.omitted.length > 0) {
-    text += `\n\nNot attached (too large):\n${a.omitted
-      .map((o) => `- ${oneLine(o.filename)} (${o.size} bytes)`)
-      .join("\n")}`;
+  for (const l of lists) {
+    text += `\n\n${l.heading}\n${l.files.map((o) => `- ${line(o)}`).join("\n")}`;
   }
 
   if (!noteHtml && !a.html) return { text };
@@ -141,13 +196,10 @@ export function composeForward(a: {
     a.html ??
       `<pre style="white-space:pre-wrap">${escapeHtml(a.text ?? "")}</pre>`,
   );
-  if (a.omitted.length > 0) {
+  for (const l of lists) {
     parts.push(
-      `<p>Not attached (too large):</p><ul>${a.omitted
-        .map(
-          (o) =>
-            `<li>${escapeHtml(`${oneLine(o.filename)} (${o.size} bytes)`)}</li>`,
-        )
+      `<p>${escapeHtml(l.heading)}</p><ul>${l.files
+        .map((o) => `<li>${escapeHtml(line(o))}</li>`)
         .join("")}</ul>`,
     );
   }
