@@ -1,7 +1,7 @@
 {
   "name": "@sayedhfatimi/convex-email",
   "description": "A provider-neutral email component for Convex, with Resend and Amazon SES adapters.",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "license": "Apache-2.0",
   "author": "sayedhfatimi",
   "homepage": "https://convex-email.dev",
