@@ -158,6 +158,7 @@ async function setup(opts: { onEvent?: boolean; defaultTenant?: string } = {}) {
     all,
     ingest,
     drain,
+    inComponent,
     setVerify: (v: VerifyResult) => {
       verify = v;
     },
@@ -303,13 +304,22 @@ describe("webhooks.ingest and events.apply", () => {
     });
   });
 
-  test("suppression is per tenant and falls back to the message recipients", async () => {
-    const { ingest, all } = await withMessage({
+  test("an unattributed bounce suppresses nothing on a message with several recipients", async () => {
+    const { ingest, all, get, id } = await withMessage({
       message: { tenant: "t1", to: "To@x.io", cc: "cc@x.io" },
     });
     await ingest([ev({ type: "bounced", bounceType: "hard", recipients: [] })]);
+    expect(await all("suppressions")).toHaveLength(0);
+    expect((await get(id)).status).toBe("bounced");
+  });
+
+  test("suppression is per tenant and attributes a single-recipient message", async () => {
+    const { ingest, all } = await withMessage({
+      message: { tenant: "t1", to: "To@x.io" },
+    });
+    await ingest([ev({ type: "bounced", bounceType: "hard", recipients: [] })]);
     const rows = await all<Doc<"suppressions">>("suppressions");
-    expect(rows.map((r) => r.address).sort()).toEqual(["cc@x.io", "to@x.io"]);
+    expect(rows.map((r) => r.address)).toEqual(["to@x.io"]);
     expect(rows.every((r) => r.tenant === "t1")).toBe(true);
   });
 
@@ -565,6 +575,7 @@ describe("webhooks.ingest and events.apply", () => {
         bounceType: "hard",
         at: 4242,
         tags: { ticket: "T-1" },
+        recipients: ["a@x.io"],
       },
     ]);
   });
@@ -771,6 +782,148 @@ describe("webhooks.ingest and events.apply", () => {
   });
 });
 
+describe("event recipients: onEvent and suppression agree", () => {
+  /** The addresses suppressed so far, sorted. */
+  const suppressed = async (all: <T>(table: string) => Promise<T[]>) =>
+    (await all<Doc<"suppressions">>("suppressions"))
+      .map((r) => r.address)
+      .sort();
+
+  test("a named hard bounce on a message with several recipients names only that address", async () => {
+    const { ingest, all, drain } = await withMessage({
+      onEvent: true,
+      message: { to: ["a@x.io", "b@x.io"] },
+    });
+    await ingest([
+      ev({ type: "bounced", bounceType: "hard", recipients: ["B <B@x.io>"] }),
+    ]);
+    await drain();
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ recipients: ["b@x.io"] });
+    expect(await suppressed(all)).toEqual(["b@x.io"]);
+  });
+
+  test("a named Bcc address is attributed", async () => {
+    const { ingest, all, drain } = await withMessage({
+      onEvent: true,
+      message: { to: "a@x.io", bcc: "hidden@x.io" },
+    });
+    await ingest([ev({ type: "complained", recipients: ["hidden@x.io"] })]);
+    await drain();
+    expect(received[0]).toMatchObject({ recipients: ["hidden@x.io"] });
+    expect(await suppressed(all)).toEqual(["hidden@x.io"]);
+  });
+
+  test("an unnamed hard bounce on a message with several recipients has no recipients and suppresses nothing", async () => {
+    const { ingest, all, get, id, drain } = await withMessage({
+      onEvent: true,
+      message: { to: "a@x.io", cc: "b@x.io" },
+    });
+    await ingest([
+      ev({
+        type: "bounced",
+        bounceType: "hard",
+        recipients: ["a@x.io"],
+        recipientsNamed: false,
+      }),
+    ]);
+    await drain();
+    expect(received).toHaveLength(1);
+    expect(received[0]).not.toHaveProperty("recipients");
+    expect(received[0]).toMatchObject({ type: "bounced", bounceType: "hard" });
+    expect(await suppressed(all)).toEqual([]);
+    expect((await get(id)).status).toBe("bounced");
+  });
+
+  test.each([
+    ["bounced", "hard"],
+    ["complained", undefined],
+  ] as const)(
+    "an unnamed %s on a single-recipient message is attributed and suppressed",
+    async (type, bounceType) => {
+      const { ingest, all, drain } = await withMessage({
+        onEvent: true,
+        message: { to: "Solo@X.io" },
+      });
+      await ingest([
+        ev({
+          type,
+          bounceType,
+          recipients: ["solo@x.io"],
+          recipientsNamed: false,
+        }),
+      ]);
+      await drain();
+      expect(received[0]).toMatchObject({ recipients: ["solo@x.io"] });
+      expect(await suppressed(all)).toEqual(["solo@x.io"]);
+    },
+  );
+
+  test("an address the message didn't go to is left out", async () => {
+    const { ingest, all, drain } = await withMessage({
+      onEvent: true,
+      message: { to: ["a@x.io", "b@x.io"] },
+    });
+    await ingest([
+      ev({
+        type: "bounced",
+        bounceType: "hard",
+        recipients: ["a@x.io", "victim@elsewhere.io"],
+      }),
+    ]);
+    await drain();
+    expect(received[0]).toMatchObject({ recipients: ["a@x.io"] });
+    expect(await suppressed(all)).toEqual(["a@x.io"]);
+  });
+
+  test.each([
+    ["several recipients", ["a@x.io", "b@x.io"]],
+    ["one recipient", ["a@x.io"]],
+  ])(
+    "an event naming only outsiders, on a message with %s, has no recipients and suppresses nothing",
+    async (_label, to) => {
+      const { ingest, all, drain } = await withMessage({
+        onEvent: true,
+        message: { to },
+      });
+      await ingest([
+        ev({
+          type: "bounced",
+          bounceType: "hard",
+          recipients: ["victim@elsewhere.io"],
+        }),
+      ]);
+      await drain();
+      expect(received[0]).not.toHaveProperty("recipients");
+      expect(await suppressed(all)).toEqual([]);
+    },
+  );
+
+  test("named duplicates in another case are one entry", async () => {
+    const { ingest, drain } = await withMessage({
+      onEvent: true,
+      message: { to: ["a@x.io", "b@x.io"] },
+    });
+    await ingest([ev({ type: "bounced", recipients: ["a@x.io", " A@X.IO "] })]);
+    await drain();
+    expect(received[0]).toMatchObject({ recipients: ["a@x.io"] });
+  });
+
+  test("a delivered event carries its recipients and suppresses nothing", async () => {
+    const { ingest, all, drain } = await withMessage({
+      onEvent: true,
+      message: { to: ["a@x.io", "b@x.io"] },
+    });
+    await ingest([ev({ type: "delivered", recipients: ["b@x.io"] })]);
+    await drain();
+    expect(received[0]).toMatchObject({
+      type: "delivered",
+      recipients: ["b@x.io"],
+    });
+    expect(await suppressed(all)).toEqual([]);
+  });
+});
+
 describe("early events", () => {
   /** Enqueue without draining: the provider id is not recorded yet. */
   async function early(
@@ -871,4 +1024,81 @@ describe("early events", () => {
     expect(await all("events")).toHaveLength(1);
     expect(received).toHaveLength(1);
   });
+
+  test("an early unnamed bounce keeps its flag until it is adopted", async () => {
+    const { ingest, all, drain } = await early({
+      onEvent: true,
+      message: { to: ["a@x.io", "b@x.io"] },
+    });
+    await ingest([
+      ev({
+        providerId: "fake-1",
+        type: "bounced",
+        bounceType: "hard",
+        recipients: ["a@x.io", "b@x.io"],
+        recipientsNamed: false,
+      }),
+    ]);
+    const before = await all<Doc<"events">>("events");
+    expect(before[0]).toMatchObject({ orphan: true, recipientsNamed: false });
+    await drain();
+    const after = await all<Doc<"events">>("events");
+    expect(after[0]).toMatchObject({ orphan: false });
+    expect(after[0]?.recipients).toBeUndefined();
+    expect(after[0]?.recipientsNamed).toBeUndefined();
+    expect(received).toHaveLength(1);
+    expect(received[0]).not.toHaveProperty("recipients");
+    expect(await all("suppressions")).toHaveLength(0);
+  });
+
+  test("an early named bounce is attributed once it is adopted", async () => {
+    const { ingest, drain } = await early({
+      onEvent: true,
+      message: { to: ["a@x.io", "b@x.io"] },
+    });
+    await ingest([
+      ev({
+        providerId: "fake-1",
+        type: "bounced",
+        bounceType: "hard",
+        recipients: ["b@x.io"],
+      }),
+    ]);
+    await drain();
+    expect(received[0]).toMatchObject({ recipients: ["b@x.io"] });
+  });
+
+  test.each([
+    ["several recipients", ["a@x.io", "b@x.io"], undefined],
+    ["one recipient", ["a@x.io"], ["a@x.io"]],
+  ])(
+    "an orphan stored before the flag existed is read as unnamed (%s)",
+    async (_label, to, expected) => {
+      const { inComponent, drain } = await early({
+        onEvent: true,
+        message: { to },
+      });
+      await inComponent(async (ctx) => {
+        const db = ctx.db as unknown as {
+          insert: (table: string, doc: object) => Promise<unknown>;
+        };
+        await db.insert("events", {
+          provider: "resend",
+          providerId: "fake-1",
+          providerEventId: "pre-upgrade",
+          type: "delivered",
+          at: 1000,
+          orphan: true,
+          recipients: ["a@x.io"],
+        });
+      });
+      await drain();
+      expect(received).toHaveLength(1);
+      if (expected) {
+        expect(received[0]).toMatchObject({ recipients: expected });
+      } else {
+        expect(received[0]).not.toHaveProperty("recipients");
+      }
+    },
+  );
 });

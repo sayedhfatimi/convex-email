@@ -46,22 +46,40 @@ function suppressionReason(
   return null;
 }
 
+/**
+ * The message's addresses an event is for, normalised; `undefined` when the
+ * provider doesn't say which of several recipients it was. Both `onEvent`'s
+ * `recipients` and suppression use this, so they always agree.
+ *
+ * - Named by the provider: those named that the message went to (a webhook
+ *   cannot name others), or none when it named only others.
+ * - Not named (or nothing named): a single-recipient message's address.
+ * - Otherwise: no answer.
+ */
+export function attributedRecipients(
+  message: Pick<Doc<"messages">, "to" | "cc" | "bcc">,
+  event: Pick<NormalizedEvent, "recipients" | "recipientsNamed">,
+): string[] | undefined {
+  const own = new Set(
+    [...message.to, ...message.cc, ...message.bcc]
+      .map(normalizeAddress)
+      .filter((a) => a !== ""),
+  );
+  if (event.recipientsNamed && event.recipients.length > 0) {
+    const named = new Set(
+      event.recipients.map(normalizeAddress).filter((a) => own.has(a)),
+    );
+    return named.size > 0 ? [...named] : undefined;
+  }
+  return own.size === 1 ? [...own] : undefined;
+}
+
 async function suppress(
   ctx: MutationCtx,
   message: Doc<"messages">,
-  event: NormalizedEvent,
+  addresses: string[],
   reason: "hard_bounce" | "complaint",
 ): Promise<void> {
-  // Only addresses the message went to: a webhook cannot suppress others.
-  const own = new Set(
-    [...message.to, ...message.cc, ...message.bcc].map(normalizeAddress),
-  );
-  const named = event.recipients.map(normalizeAddress);
-  const addresses = new Set(
-    (named.length > 0 ? named.filter((a) => own.has(a)) : [...own]).filter(
-      (a) => a !== "",
-    ),
-  );
   for (const address of addresses) {
     const existing = await ctx.db
       .query("suppressions")
@@ -108,8 +126,11 @@ export async function applyMatched(
     await ctx.db.patch(message._id, { ...patch, updatedAt: Date.now() });
   }
 
+  const recipients = attributedRecipients(message, event);
   const reason = suppressionReason(event);
-  if (reason) await suppress(ctx, message, event, reason);
+  // Unattributed (several recipients, none named): nothing is suppressed,
+  // rather than every address of the message.
+  if (reason && recipients) await suppress(ctx, message, recipients, reason);
 
   if (config?.onEventHandle) {
     const forApp: EventForApp = {
@@ -118,6 +139,7 @@ export async function applyMatched(
       bounceType: event.bounceType,
       at: event.at,
       tags: message.tags,
+      ...(recipients ? { recipients } : {}),
     };
     // The app's handler arrives as a function handle string, which
     // Workpool accepts in place of a reference.
@@ -165,6 +187,7 @@ export async function adoptOrphans(
       messageId: message._id,
       orphan: false,
       recipients: undefined,
+      recipientsNamed: undefined,
       rfcMessageId: undefined,
     });
     // The previous event may have moved the status.
@@ -236,6 +259,7 @@ export const apply = internalMutation({
           ...row,
           orphan: true,
           recipients: event.recipients,
+          recipientsNamed: event.recipientsNamed,
           rfcMessageId: event.rfcMessageId,
         });
         continue;

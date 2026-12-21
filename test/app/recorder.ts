@@ -1,6 +1,6 @@
 import { componentsGeneric, internalMutationGeneric } from "convex/server";
-import { v } from "convex/values";
 import {
+  vEventForApp,
   vInboundForApp,
   vUnsubscribeForApp,
 } from "../../src/shared/validators.js";
@@ -13,13 +13,7 @@ import {
 
 /** Stands in for the app's `onEvent` handler. */
 export const record = internalMutationGeneric({
-  args: {
-    messageId: v.string(),
-    type: v.string(),
-    bounceType: v.optional(v.string()),
-    at: v.number(),
-    tags: v.record(v.string(), v.string()),
-  },
+  args: vEventForApp,
   handler: async (_ctx, args) => {
     received.push(args);
     return null;
