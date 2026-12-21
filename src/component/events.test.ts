@@ -909,6 +909,56 @@ describe("event recipients: onEvent and suppression agree", () => {
     expect(received[0]).toMatchObject({ recipients: ["a@x.io"] });
   });
 
+  test("an address in both To and Cc counts once, so the message has one recipient", async () => {
+    const { ingest, all, drain } = await withMessage({
+      onEvent: true,
+      message: { to: "a@x.io", cc: "A@x.io" },
+    });
+    await ingest([
+      ev({
+        type: "bounced",
+        bounceType: "hard",
+        recipients: [],
+        recipientsNamed: false,
+      }),
+    ]);
+    await drain();
+    expect(received[0]).toMatchObject({ recipients: ["a@x.io"] });
+    expect(await suppressed(all)).toEqual(["a@x.io"]);
+  });
+
+  test.each([
+    ["an empty list", []],
+    ["only blank entries", ["", "  "]],
+  ])(
+    "a named event with %s is treated as naming nothing",
+    async (_label, recipients) => {
+      const several = await withMessage({
+        onEvent: true,
+        message: { to: ["a@x.io", "b@x.io"] },
+      });
+      await several.ingest([
+        ev({ type: "bounced", bounceType: "hard", recipients }),
+      ]);
+      await several.drain();
+      expect(received[0]).not.toHaveProperty("recipients");
+      expect(await suppressed(several.all)).toEqual([]);
+    },
+  );
+
+  test("a named event listing only blank entries on a single-recipient message is attributed", async () => {
+    const { ingest, all, drain } = await withMessage({
+      onEvent: true,
+      message: { to: "a@x.io" },
+    });
+    await ingest([
+      ev({ type: "bounced", bounceType: "hard", recipients: [" "] }),
+    ]);
+    await drain();
+    expect(received[0]).toMatchObject({ recipients: ["a@x.io"] });
+    expect(await suppressed(all)).toEqual(["a@x.io"]);
+  });
+
   test("a delivered event carries its recipients and suppresses nothing", async () => {
     const { ingest, all, drain } = await withMessage({
       onEvent: true,
