@@ -417,6 +417,7 @@ describe("parseWebhook", () => {
       type,
       at: Date.parse(fixture.created_at),
       recipients: fixture.data.to,
+      recipientsNamed: false,
       rfcMessageId: fixture.data.message_id,
     });
   });
@@ -432,6 +433,7 @@ describe("parseWebhook", () => {
         type,
         at: Date.parse("2026-12-03T10:00:00.000Z"),
         recipients: ["ada@example.org"],
+        recipientsNamed: false,
         rfcMessageId: `<${type}@example.com>`,
       });
     }
@@ -445,12 +447,22 @@ describe("parseWebhook", () => {
       bounceType: "hard",
       detail: bounced.data.bounce.message,
       recipients: ["bounced@resend.dev"],
+      recipientsNamed: false,
     });
     const soft = structuredClone(bounced);
     soft.data.bounce.type = "transient";
     expect(parse(soft).events[0]?.bounceType).toBe("soft");
     soft.data.bounce.type = "Undetermined";
     expect(parse(soft).events[0]?.bounceType).toBe("undetermined");
+  });
+
+  test("data.to of several addresses is kept but never named: the payload doesn't say which one bounced", () => {
+    const p = structuredClone(bounced);
+    p.data.to = ["first@example.org", "Second <second@example.org>"];
+    expect(parse(p).events[0]).toMatchObject({
+      recipients: ["first@example.org", "second@example.org"],
+      recipientsNamed: false,
+    });
   });
 
   test("email.received for an own domain becomes an inbound notification", () => {

@@ -834,6 +834,125 @@ describe("parseWebhook", () => {
     });
   });
 
+  describe("recipients on a message with two recipients", () => {
+    const BOTH = ["ada@example.org", "bob@example.org"];
+    /** The fixture, sent to two addresses. */
+    function toTwo<T extends { mail: { destination: string[] } }>(f: T): T {
+      const p = structuredClone(f);
+      p.mail.destination = [...BOTH];
+      return p;
+    }
+    const bounce = () => toTwo(bounceFixture);
+    const complaint = () => toTwo(complaintFixture);
+    const delivery = () => toTwo(deliveryFixture);
+    const delay = () => toTwo(delayFixture);
+
+    const BOB = "bob@example.org";
+    test.each([
+      [
+        "Bounce",
+        () => {
+          const p = bounce();
+          p.bounce.bouncedRecipients = [
+            { ...p.bounce.bouncedRecipients[0], emailAddress: BOB },
+          ];
+          return p;
+        },
+      ],
+      [
+        "Complaint",
+        () => {
+          const p = complaint();
+          p.complaint.complainedRecipients = [{ emailAddress: BOB }];
+          return p;
+        },
+      ],
+      [
+        "Delivery",
+        () => {
+          const p = delivery();
+          p.delivery.recipients = [BOB];
+          return p;
+        },
+      ],
+      [
+        "DeliveryDelay",
+        () => {
+          const p = delay();
+          p.deliveryDelay.delayedRecipients = [
+            { ...p.deliveryDelay.delayedRecipients[0], emailAddress: BOB },
+          ];
+          return p;
+        },
+      ],
+    ] as const)(
+      "%s names the address in its per-recipient list",
+      (_name, make) => {
+        expect(parse(make()).events[0]).toMatchObject({
+          recipients: [BOB],
+          recipientsNamed: true,
+        });
+      },
+    );
+
+    test.each([
+      [
+        "Bounce",
+        () => {
+          const p = bounce();
+          p.bounce.bouncedRecipients = [];
+          return p;
+        },
+      ],
+      [
+        "Complaint",
+        () => {
+          const p = complaint();
+          p.complaint.complainedRecipients = [];
+          return p;
+        },
+      ],
+      [
+        "Delivery",
+        () => {
+          const p = delivery();
+          p.delivery.recipients = [];
+          return p;
+        },
+      ],
+      [
+        "DeliveryDelay",
+        () => {
+          const p = delay();
+          p.deliveryDelay.delayedRecipients = [];
+          return p;
+        },
+      ],
+    ] as const)(
+      "%s with an empty list falls back to the destination, not named",
+      (_name, make) => {
+        expect(parse(make()).events[0]).toMatchObject({
+          recipients: BOTH,
+          recipientsNamed: false,
+        });
+      },
+    );
+
+    test.each([
+      ["Send", toTwo(sendFixture)],
+      ["Reject", toTwo(rejectFixture)],
+      ["Rendering Failure", toTwo(renderingFixture)],
+    ] as const)(
+      "%s is about the whole message: the destination, named",
+      (_name, payload) => {
+        expect(parse(payload).events[0]).toMatchObject({
+          recipients: BOTH,
+          recipientsNamed: true,
+        });
+      },
+    );
+  });
+
   test("unknown event types and junk are ignored", () => {
     expect(parse({ eventType: "Open", mail: { messageId: "x" } }).ignored).toBe(
       1,
