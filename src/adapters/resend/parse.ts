@@ -121,6 +121,10 @@ export function parseResendWebhook(
     type,
     at: Number.isNaN(stamp) ? Date.now() : stamp,
     recipients: addresses(data.to),
+    // Resend's `data.to` is the message's To list as far as its docs say
+    // (they don't promise it is narrowed to the bounced or complaining
+    // address), and the payload has no Cc or Bcc.
+    recipientsNamed: false,
   };
   if (type === "bounced") {
     event.bounceType = bounceType(

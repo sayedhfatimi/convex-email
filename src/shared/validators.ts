@@ -72,6 +72,7 @@ export const vNormalizedEvent = v.object({
   ),
   at: v.number(),
   recipients: v.array(v.string()),
+  recipientsNamed: v.boolean(),
   detail: v.optional(v.string()),
   rfcMessageId: v.optional(v.string()),
 });
@@ -84,6 +85,7 @@ export const vEventForApp = v.object({
   ),
   at: v.number(),
   tags: v.record(v.string(), v.string()),
+  recipients: v.optional(v.array(v.string())),
 });
 
 export const vUnsubscribeForApp = v.object({

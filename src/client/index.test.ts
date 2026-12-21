@@ -428,6 +428,7 @@ describe("webhook entry points", () => {
     type: "delivered" as const,
     at: 1000,
     recipients: ["a@x.io"],
+    recipientsNamed: true,
   };
   async function app() {
     vi.useFakeTimers();

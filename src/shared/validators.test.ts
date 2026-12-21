@@ -33,7 +33,7 @@ import {
   type vAddr,
   vCapabilities,
   type vCredentialPurpose,
-  type vEventForApp,
+  vEventForApp,
   type vEventType,
   type vFetchRate,
   type vInboundForApp,
@@ -136,9 +136,27 @@ describe("validators", () => {
       bounceType: "hard",
       at: 1,
       recipients: ["a@b.io"],
+      recipientsNamed: true,
     };
     expect(validate(vNormalizedEvent, ev)).toBe(true);
+    const { recipientsNamed: _named, ...unflagged } = ev;
+    expect(validate(vNormalizedEvent, unflagged)).toBe(false);
     expect(validate(vNormalizedEvent, { ...ev, type: "opened" })).toBe(false);
+  });
+
+  it("validates the event an app receives, with and without recipients", () => {
+    const ev = {
+      messageId: "m",
+      type: "bounced",
+      bounceType: "hard",
+      at: 1,
+      tags: {},
+    };
+    expect(validate(vEventForApp, ev)).toBe(true);
+    expect(validate(vEventForApp, { ...ev, recipients: ["b@x.io"] })).toBe(
+      true,
+    );
+    expect(validate(vEventForApp, { ...ev, recipients: "b@x.io" })).toBe(false);
   });
 
   it("validates inbound notifications for both locations", () => {

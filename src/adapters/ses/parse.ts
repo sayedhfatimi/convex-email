@@ -69,13 +69,18 @@ function stamp(fallback: string, ...candidates: unknown[]): number {
   return Date.now();
 }
 
-/** What each event type contributes: recipients, a timestamp and a detail. */
+/**
+ * What each event type contributes: recipients, a timestamp and a detail.
+ * `named` is false only when a per-recipient event falls back to the
+ * message's `destination`: then SES didn't say which recipient it was.
+ * Whole-message events (Send, Reject, Rendering Failure) name `destination`.
+ */
 function eventParts(
   eventType: string,
   payload: Json,
   mail: Json,
   fallback: string,
-): { recipients: string[]; at: number; detail?: string } {
+): { recipients: string[]; named: boolean; at: number; detail?: string } {
   const destination = strings(mail.destination);
   switch (eventType) {
     case "Delivery": {
@@ -83,6 +88,7 @@ function eventParts(
       const recipients = strings(d.recipients);
       return {
         recipients: recipients.length > 0 ? recipients : destination,
+        named: recipients.length > 0,
         at: stamp(fallback, d.timestamp, mail.timestamp),
         detail: str(d.smtpResponse) || undefined,
       };
@@ -92,6 +98,7 @@ function eventParts(
       const delayed = addressesOf(d.delayedRecipients);
       return {
         recipients: delayed.length > 0 ? delayed : destination,
+        named: delayed.length > 0,
         at: stamp(fallback, d.timestamp, mail.timestamp),
         detail: str(d.delayType) || undefined,
       };
@@ -108,6 +115,7 @@ function eventParts(
         .join("/");
       return {
         recipients: bounced.length > 0 ? bounced : destination,
+        named: bounced.length > 0,
         at: stamp(fallback, b.timestamp, mail.timestamp),
         detail: [kind, diagnostic].filter(Boolean).join(": ") || undefined,
       };
@@ -117,6 +125,7 @@ function eventParts(
       const complained = addressesOf(c.complainedRecipients);
       return {
         recipients: complained.length > 0 ? complained : destination,
+        named: complained.length > 0,
         at: stamp(fallback, c.timestamp, mail.timestamp),
         detail: str(c.complaintFeedbackType) || undefined,
       };
@@ -124,12 +133,14 @@ function eventParts(
     case "Reject":
       return {
         recipients: destination,
+        named: true,
         at: stamp(fallback, mail.timestamp),
         detail: str(section(payload, "reject").reason) || undefined,
       };
     case "Rendering Failure":
       return {
         recipients: destination,
+        named: true,
         at: stamp(fallback, mail.timestamp),
         detail:
           str(section(payload, "failure").errorMessage) ||
@@ -137,7 +148,11 @@ function eventParts(
           undefined,
       };
     default:
-      return { recipients: destination, at: stamp(fallback, mail.timestamp) };
+      return {
+        recipients: destination,
+        named: true,
+        at: stamp(fallback, mail.timestamp),
+      };
   }
 }
 
@@ -217,6 +232,7 @@ export function parseSesWebhook(
     type,
     at: parts.at,
     recipients: parts.recipients,
+    recipientsNamed: parts.named,
   };
   if (type === "bounced") {
     event.bounceType = bounceType(section(body, "bounce").bounceType);
