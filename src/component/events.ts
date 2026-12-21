@@ -65,10 +65,9 @@ export function attributedRecipients(
       .map(normalizeAddress)
       .filter((a) => a !== ""),
   );
-  if (event.recipientsNamed && event.recipients.length > 0) {
-    const named = new Set(
-      event.recipients.map(normalizeAddress).filter((a) => own.has(a)),
-    );
+  const listed = event.recipients.map(normalizeAddress).filter((a) => a !== "");
+  if (event.recipientsNamed && listed.length > 0) {
+    const named = new Set(listed.filter((a) => own.has(a)));
     return named.size > 0 ? [...named] : undefined;
   }
   return own.size === 1 ? [...own] : undefined;
