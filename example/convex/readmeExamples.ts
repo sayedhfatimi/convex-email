@@ -634,7 +634,7 @@ export const setNewsletter = mutation({
 // --- Delivery events ---------------------------------------------------------
 
 export const onEvent = internalMutation({
-  args: vEventForApp, // { messageId, type, bounceType?, at, tags }
+  args: vEventForApp, // { messageId, type, bounceType?, at, tags, recipients? }
   handler: async (): Promise<null> => null,
 });
 

@@ -13,6 +13,7 @@ This page compares what the two providers support.
 | Idempotency on send            | yes (`Idempotency-Key`)                                        | no                                                                                               |
 | Custom headers per message     | 50 (the component's limit)                                     | 15 (SESv2); more is a permanent error                                                            |
 | Events                         | sent, delivered, delivery_delayed, bounced, complained, failed | sent, delivered, delivery_delayed, bounced, complained, rejected, failed                         |
+| Event `recipients`             | only on a message with one recipient                           | the bounced, complained, delivered or delayed addresses; every recipient for the others          |
 | Webhook verification           | Svix signature, 5 min tolerance                                | SNS signature + trusted topics                                                                   |
 
 One deployment can use both: one provider can send while the other receives ([Send on one provider, receive on another](split-sending-and-receiving.md)), and you can move sending from one to the other ([Moving from Resend to SES](resend-to-ses.md)).

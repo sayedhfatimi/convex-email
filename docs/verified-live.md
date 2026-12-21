@@ -29,4 +29,5 @@ Not yet verified live:
 - A send for a tenant on SES (SES `TenantName`).
 - A late Resend event arriving after switching to SES.
 - Forwarding mail received on SES.
+- Whether Resend's bounce and complaint events name only the affected address (`data.to`) on a message with several recipients, Cc and Bcc included. Until then, a Resend event gets `recipients` only on a message with one recipient.
 - How large a message the default runtime can send and receive. The 10 MiB cap is deliberately conservative until then.

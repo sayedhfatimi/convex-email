@@ -160,7 +160,7 @@ onEvent?: FunctionReference<"mutation", "internal", EventForApp, null>;
 
 The mutation that receives each delivery event of a message the component sent. Use it to copy events into your own tables. The option is optional.
 
-**Parameters:** the mutation receives one argument, an [`EventForApp`](types.md#eventforapp): `messageId`, the event `type`, `bounceType` for a bounce, `at` and the message's `tags`. It carries no tenant. Declare `args: vEventForApp`.
+**Parameters:** the mutation receives one argument, an [`EventForApp`](types.md#eventforapp): `messageId`, the event `type`, `bounceType` for a bounce, `at`, the message's `tags` and `recipients`, the message's addresses the event is for (absent when the provider doesn't say which of several recipients it was). It carries no tenant. Declare `args: vEventForApp`.
 
 **Returns:** `null`. The value is not read.
 
@@ -169,16 +169,18 @@ The mutation that receives each delivery event of a message the component sent. 
 - It is called after a provider webhook has been verified and the event stored, once for each event that matches a message and is new to the component. An event that repeats an event already stored (same provider event id in the same tenant) is skipped and does not call it again.
 - An event for a message the component does not know yet is stored as an orphan and calls nothing. If it was early, because the send had not recorded its provider id, it is applied when the id is recorded, and the hook is called then. See [`webhookHandler`](http-handlers.md#webhookhandler).
 - The message's status moves only to a later one, so an event that arrives out of order never undoes a later state. The hook is called for the event either way.
-- A hard bounce or a complaint adds a [suppression](suppressions-and-unsubscribes.md#suppressions) in the same transaction, before the hook runs.
+- A hard bounce or a complaint adds a [suppression](suppressions-and-unsubscribes.md#suppressions) for each address in `recipients`, in the same transaction, before the hook runs. When `recipients` is absent it suppresses nothing; the event, the status and the hook are unchanged.
 - It runs on the `callbacks` Workpool, in a transaction of its own, and is not retried. When it throws, the event, the status and any suppression stay as stored, and nothing about the failure is recorded on the message.
 - An event for a message your own tables do not track is still delivered: skip it, as the example does.
+
+**Since:** 0.2.0 for `recipients`. **Upgrading from 0.1.x:** every event of a message with one recipient now carries `recipients`, and Convex refuses a call with a field the hook's validator does not list, so a hook whose `args` were written by hand stops receiving events. Use `args: vEventForApp`, or add the optional `recipients` field (`recipients: v.optional(v.array(v.string()))`).
 
 **Example:**
 
 ```ts
 /** Set as `onEvent`: copies each event of an audited message. */
 export const recordEvent = internalMutation({
-  args: vEventForApp, // { messageId, type, bounceType?, at, tags }
+  args: vEventForApp, // { messageId, type, bounceType?, at, tags, recipients? }
   handler: async (ctx, e): Promise<null> => {
     const sent = await ctx.db
       .query("auditedMessages")
