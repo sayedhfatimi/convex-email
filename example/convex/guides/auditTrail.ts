@@ -91,7 +91,7 @@ export async function sendAudited(
 
 /** Set as `onEvent`: copies each event of an audited message. */
 export const recordEvent = internalMutation({
-  args: vEventForApp, // { messageId, type, bounceType?, at, tags }
+  args: vEventForApp, // { messageId, type, bounceType?, at, tags, recipients? }
   handler: async (ctx, e): Promise<null> => {
     const sent = await ctx.db
       .query("auditedMessages")

@@ -8,14 +8,14 @@ Each webhook is verified, parsed into normalized events and appended to the mess
 
 ```ts
 export const onEvent = internalMutation({
-  args: vEventForApp, // { messageId, type, bounceType?, at, tags }
+  args: vEventForApp, // { messageId, type, bounceType?, at, tags, recipients? }
   handler: async (): Promise<null> => null,
 });
 ```
 
 ## Suppression
 
-A hard bounce or a complaint adds a suppression for the addresses the message went to. Soft and undetermined bounces do not. A suppressed address is dropped from later sends (listed in the message's `suppressedRecipients`); if every recipient is dropped, or every `to` recipient is (no message goes out without a `To`), the message is `suppressed`. Addresses are lower-cased and trimmed, never plus-stripped.
+A hard bounce or a complaint adds a suppression for each address the event is for: the event's `recipients`, which `onEvent` receives too, so your app and the component always agree on who bounced. When the provider names the addresses (SES does for bounces and complaints), those are suppressed, and only if the message went to them. When it doesn't (Resend's events don't say which recipient bounced), a message with one recipient still suppresses that address, and a message with several suppresses nothing, rather than blocking good addresses with the bad one: the event is stored, the status moves and `onEvent` is called without `recipients`, and the provider's own suppression list still refuses the address. Soft and undetermined bounces suppress nothing. A suppressed address is dropped from later sends (listed in the message's `suppressedRecipients`); if every recipient is dropped, or every `to` recipient is (no message goes out without a `To`), the message is `suppressed`. Addresses are lower-cased and trimmed, never plus-stripped.
 
 ```ts
 /** Internal: call it from your own authorised admin function. */
