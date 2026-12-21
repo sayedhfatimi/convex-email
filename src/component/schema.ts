@@ -206,6 +206,11 @@ export default defineSchema({
      * message records `providerId` later. Cleared once it is.
      */
     recipients: v.optional(v.array(v.string())),
+    /**
+     * Orphans only: whether `recipients` are the addresses the event is for
+     * (absent on orphans stored before 0.2.0: read as false).
+     */
+    recipientsNamed: v.optional(v.boolean()),
     rfcMessageId: v.optional(v.string()),
   })
     .index("by_tenant_provider_eventId", [

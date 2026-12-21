@@ -178,6 +178,8 @@ export async function adoptOrphans(
       at: orphan.at,
       detail: orphan.detail,
       recipients: orphan.recipients ?? [],
+      // Orphans stored before 0.2.0 have no flag: not named.
+      recipientsNamed: orphan.recipientsNamed ?? false,
       rfcMessageId: orphan.rfcMessageId,
     });
   }

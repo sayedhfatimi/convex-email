@@ -798,6 +798,7 @@ describe("cleanup.run", () => {
                 type: "delivered",
                 at: Date.now(),
                 recipients: ["a@example.org"],
+                recipientsNamed: true,
               },
             ],
           } as never,

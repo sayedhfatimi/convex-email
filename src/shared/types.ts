@@ -59,6 +59,11 @@ export type NormalizedEvent = {
   /** Epoch milliseconds. */
   at: number;
   recipients: string[];
+  /**
+   * True when `recipients` are the addresses this event is for; false when
+   * they are only the message's recipients (the provider doesn't say which).
+   */
+  recipientsNamed: boolean;
   detail?: string;
   rfcMessageId?: string;
 };
@@ -71,6 +76,12 @@ export type EventForApp = {
   /** Epoch milliseconds. */
   at: number;
   tags: Record<string, string>;
+  /**
+   * The message's addresses this event is for, normalised (lower-cased and
+   * trimmed, as suppressions store them). Absent when the provider doesn't
+   * say which of several recipients it was.
+   */
+  recipients?: string[];
 };
 
 /** What the app's `onUnsubscribe` handler receives for each new opt-out. */

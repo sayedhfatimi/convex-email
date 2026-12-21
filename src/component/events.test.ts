@@ -40,6 +40,7 @@ const ev = (over: Partial<NormalizedEvent> = {}): NormalizedEvent => ({
   type: "delivered",
   at: 1000,
   recipients: ["a@x.io"],
+  recipientsNamed: true,
   ...over,
 });
 

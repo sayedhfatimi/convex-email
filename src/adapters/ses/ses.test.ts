@@ -735,6 +735,7 @@ describe("parseWebhook", () => {
         type: "sent",
         at: Date.parse("2026-12-03T10:00:00.000Z"),
         recipients: ["ada@example.org"],
+        recipientsNamed: true,
       },
     ]);
     expect(r.events[0]).not.toHaveProperty("rfcMessageId");

@@ -116,6 +116,7 @@ async function setup() {
         type: e.type,
         at: e.at,
         recipients: ["customer@example.org"],
+        recipientsNamed: true,
       })),
       inbound: [],
       ignored: 0,
