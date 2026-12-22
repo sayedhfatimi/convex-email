@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0 — 2026-12-22
+
+`onEvent` receives the addresses an event was for. **Upgrading:** any event may now carry `recipients` (on SES most events do, on any message; on Resend those of a message with one recipient), so an `onEvent` handler whose `args` are written by hand stops receiving those events, because Convex refuses a field its validator doesn't list. Use `args: vEventForApp`, or add the optional `recipients` field (`recipients: v.optional(v.array(v.string()))`). A handler that stores or passes on the whole event (for example `{ ...e }` into a table with a schema) must add `recipients` there too, or pick the fields it keeps.
+
+**Upgrade and rollback window:** an event that arrives within moments of a send and is stored before its message is known (an orphan) can cross a version change. An orphan stored by 0.1.x and adopted by 0.2.0 is read as naming its stored addresses, so on Resend `onEvent` may then receive the To addresses as `recipients` on a message with several recipients. After a rollback to 0.1.x, an orphan stored by 0.2.0 for an unnamed event is applied with 0.1.x's fallback, suppressing every address of the message. No data step is needed either way: the schema is unchanged from 0.1.18.
+
+### Added
+
+- `EventForApp.recipients` (and `vEventForApp`): the message's addresses the event is for, normalised. SES names them for bounces, complaints, deliveries and delays. On Resend only a message with one recipient gets them. Absent when the provider doesn't say which of several recipients it was, or names only addresses the message didn't go to (PR 32).
+
+### Changed
+
+- A hard bounce or complaint suppresses exactly the event's `recipients`. When there are none (several recipients, none named: Resend), it suppresses nothing. Before, a Resend event suppressed the To addresses it listed, so a bounced Cc or Bcc address suppressed the To addresses instead of itself, and an SES event with an empty per-recipient list suppressed every address. The event, the status and `onEvent` are unchanged (PR 32).
+- Docs: the reference, delivery events, the provider table ("Event recipients") and _Verified live_ (Resend's multi-recipient narrowing is unproven) (PR 32).
+- More tests (859 → 892).
+
 ## 0.1.18 — 2026-12-12
 
 No change to the published package's API. One fix to what `forward` sends; the stored forward record gains an optional field.
