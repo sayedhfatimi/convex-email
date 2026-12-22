@@ -304,7 +304,8 @@ export type EventForApp = {
   /**
    * The message's addresses this event is for, normalised (lower-cased and
    * trimmed, as suppressions store them). Absent when the provider doesn't
-   * say which of several recipients it was.
+   * say which of several recipients it was, or names only addresses the
+   * message didn't go to.
    */
   recipients?: string[];
 };
@@ -312,7 +313,7 @@ export type EventForApp = {
 
 What your `onEvent` handler receives for each stored delivery event. Declare the handler's `args` as [`vEventForApp`](#veventforapp).
 
-`recipients` lists the message's own addresses (To, Cc and Bcc) that the event is for, in the stored form: lower-cased and trimmed. When the provider names the addresses an event is for, it holds those of them the message went to; an address the message didn't go to is never listed. When the provider doesn't name them, a message with one recipient still gets that address. Otherwise `recipients` is absent: a message with several recipients whose provider didn't say which one the event was for. It is never an empty array. On SES, bounces, complaints, deliveries and delays name their addresses, and sends, rejections and rendering failures are about every recipient. On Resend, events don't name the affected address, so only a message with one recipient gets `recipients`. A hard bounce or a complaint suppresses exactly the addresses in `recipients`, and nothing when it is absent ([Suppression](../delivery-events.md#suppression)).
+`recipients` lists the message's own addresses (To, Cc and Bcc) that the event is for, in the stored form: lower-cased and trimmed. When the provider names the addresses an event is for, it holds those of them the message went to; an address the message didn't go to is never listed. When the provider doesn't name them, a message with one recipient still gets that address. Otherwise `recipients` is absent: the provider didn't say which of several recipients the event was for, or named only addresses the message didn't go to. It is never an empty array. On SES, bounces, complaints, deliveries and delays name their addresses, and sends, rejections and rendering failures are about every recipient. On Resend, events don't name the affected address, so only a message with one recipient gets `recipients`. A hard bounce or a complaint suppresses exactly the addresses in `recipients`, and nothing when it is absent ([Suppression](../delivery-events.md#suppression)).
 
 **Since:** `recipients` since 0.2.0.
 

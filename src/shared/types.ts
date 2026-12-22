@@ -79,7 +79,8 @@ export type EventForApp = {
   /**
    * The message's addresses this event is for, normalised (lower-cased and
    * trimmed, as suppressions store them). Absent when the provider doesn't
-   * say which of several recipients it was.
+   * say which of several recipients it was, or names only addresses the
+   * message didn't go to.
    */
   recipients?: string[];
 };
