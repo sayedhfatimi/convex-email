@@ -1075,7 +1075,7 @@ describe("early events", () => {
     expect(received).toHaveLength(1);
   });
 
-  test("an early unnamed bounce keeps its flag until it is adopted", async () => {
+  test("an early unnamed bounce is stored with no recipients, so it stays unnamed when adopted", async () => {
     const { ingest, all, drain } = await early({
       onEvent: true,
       message: { to: ["a@x.io", "b@x.io"] },
@@ -1090,12 +1090,13 @@ describe("early events", () => {
       }),
     ]);
     const before = await all<Doc<"events">>("events");
-    expect(before[0]).toMatchObject({ orphan: true, recipientsNamed: false });
+    // No field of its own: the schema stays what 0.1.x can load.
+    expect(before[0]).toMatchObject({ orphan: true, recipients: [] });
+    expect(before[0]).not.toHaveProperty("recipientsNamed");
     await drain();
     const after = await all<Doc<"events">>("events");
     expect(after[0]).toMatchObject({ orphan: false });
     expect(after[0]?.recipients).toBeUndefined();
-    expect(after[0]?.recipientsNamed).toBeUndefined();
     expect(received).toHaveLength(1);
     expect(received[0]).not.toHaveProperty("recipients");
     expect(await all("suppressions")).toHaveLength(0);
@@ -1119,11 +1120,12 @@ describe("early events", () => {
   });
 
   test.each([
-    ["several recipients", ["a@x.io", "b@x.io"], undefined],
+    ["several recipients", ["a@x.io", "b@x.io"], ["a@x.io"]],
     ["one recipient", ["a@x.io"], ["a@x.io"]],
+    ["only another address", ["a@x.io", "b@x.io"], undefined],
   ])(
-    "an orphan stored before the flag existed is read as unnamed (%s)",
-    async (_label, to, expected) => {
+    "an orphan stored by 0.1.x is read as naming its recipients (%s)",
+    async (label, to, expected) => {
       const { inComponent, drain } = await early({
         onEvent: true,
         message: { to },
@@ -1139,7 +1141,10 @@ describe("early events", () => {
           type: "delivered",
           at: 1000,
           orphan: true,
-          recipients: ["a@x.io"],
+          recipients:
+            label === "only another address"
+              ? ["victim@elsewhere.io"]
+              : ["a@x.io"],
         });
       });
       await drain();

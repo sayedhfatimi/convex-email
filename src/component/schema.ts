@@ -202,15 +202,11 @@ export default defineSchema({
     /** True when no message of ours carries `providerId`. */
     orphan: v.boolean(),
     /**
-     * Orphans only: what the event named, kept so it can be applied when a
-     * message records `providerId` later. Cleared once it is.
+     * Orphans only: the addresses the event named (empty when the provider
+     * didn't name them), kept so it can be applied when a message records
+     * `providerId` later. Cleared once it is.
      */
     recipients: v.optional(v.array(v.string())),
-    /**
-     * Orphans only: whether `recipients` are the addresses the event is for
-     * (absent on orphans stored before 0.2.0: read as false).
-     */
-    recipientsNamed: v.optional(v.boolean()),
     rfcMessageId: v.optional(v.string()),
   })
     .index("by_tenant_provider_eventId", [
