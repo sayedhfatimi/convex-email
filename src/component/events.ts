@@ -186,7 +186,6 @@ export async function adoptOrphans(
       messageId: message._id,
       orphan: false,
       recipients: undefined,
-      recipientsNamed: undefined,
       rfcMessageId: undefined,
     });
     // The previous event may have moved the status.
@@ -200,8 +199,10 @@ export async function adoptOrphans(
       at: orphan.at,
       detail: orphan.detail,
       recipients: orphan.recipients ?? [],
-      // Orphans stored before 0.2.0 have no flag: not named.
-      recipientsNamed: orphan.recipientsNamed ?? false,
+      // An orphan keeps only the addresses its event named (none when the
+      // provider didn't name them), so a non-empty list was named. Rows
+      // stored by 0.1.x are read the same way, as that version applied them.
+      recipientsNamed: (orphan.recipients?.length ?? 0) > 0,
       rfcMessageId: orphan.rfcMessageId,
     });
   }
@@ -257,8 +258,10 @@ export const apply = internalMutation({
         await ctx.db.insert("events", {
           ...row,
           orphan: true,
-          recipients: event.recipients,
-          recipientsNamed: event.recipientsNamed,
+          // Only named addresses: an unnamed list is just the message's
+          // recipients, which the attribution rule never uses. Keeping no
+          // flag of its own leaves the schema one that 0.1.x can load.
+          recipients: event.recipientsNamed ? event.recipients : [],
           rfcMessageId: event.rfcMessageId,
         });
         continue;
