@@ -173,7 +173,7 @@ The mutation that receives each delivery event of a message the component sent. 
 - It runs on the `callbacks` Workpool, in a transaction of its own, and is not retried. When it throws, the event, the status and any suppression stay as stored, and nothing about the failure is recorded on the message.
 - An event for a message your own tables do not track is still delivered: skip it, as the example does.
 
-**Since:** 0.2.0 for `recipients`. **Upgrading from 0.1.x:** every event of a message with one recipient now carries `recipients`, and Convex refuses a call with a field the hook's validator does not list, so a hook whose `args` were written by hand stops receiving events. Use `args: vEventForApp`, or add the optional `recipients` field (`recipients: v.optional(v.array(v.string()))`). A handler that stores or passes on the whole event (for example `{ ...e }` into a table with a schema, or `e` to a function with its own validator) must add `recipients` there too, or pick the fields it keeps.
+**Since:** 0.2.0 for `recipients`. **Upgrading from 0.1.x:** any event can now carry `recipients` (on SES most events do, on any message; on Resend those of a message with one recipient), and Convex refuses a call with a field the hook's validator does not list, so a hook whose `args` were written by hand stops receiving those events. Use `args: vEventForApp`, or add the optional `recipients` field (`recipients: v.optional(v.array(v.string()))`). A handler that stores or passes on the whole event (for example `{ ...e }` into a table with a schema, or `e` to a function with its own validator) must add `recipients` there too, or pick the fields it keeps.
 
 **Example:**
 
