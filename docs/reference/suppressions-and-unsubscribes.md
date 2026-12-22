@@ -95,7 +95,7 @@ Lift the suppression of an address in a tenant, whatever its reason. It works fr
 
 - It removes the row for a `hard_bounce` or a `complaint` as well as a `manual` one. The provider's own suppression list, if it keeps one, is not touched.
 - The next [`send`](sending.md#send) to the address is queued. A message that was already `suppressed` stays so: it is not sent again, and `retrySend` accepts only a `failed` message.
-- If the address bounces or complains again, the component adds a new suppression.
+- If the address bounces or complains again, on an event that is for it (see [`onEvent`](hooks.md#onevent)), the component adds a new suppression.
 
 **See also:** [`suppressions.add`](#suppressionsadd), [`suppressions.list`](#suppressionslist), [`retrySend`](sending.md#retrysend).
 
