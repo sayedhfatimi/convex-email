@@ -204,6 +204,7 @@ Queue a `failed` outbound message again. It works from a mutation or an action.
 - `no such message`: `id` has no row.
 - `only a failed message can be retried; this one is`: the message is not an outbound message with the status `failed`. The message ends with its direction and status, for example `this one is outbound and sent`.
 - `the provider accepted this message and reported the failure later; send it again as a new message`: the message has a provider id, so the provider accepted it and failed it afterwards.
+- `retrySend: the message's body was removed by cleanup`: [`cleanup`](housekeeping.md#cleanup) has removed the message's bodies and attachments, or has begun to. `force` does not override it: send it again as a new message.
 - `this message may already have been delivered: an attempt got no answer from the provider (a network error or timeout). Pass { force: true } to send it again anyway`: an attempt got no answer, and `force` is not `true`.
 
 **Behaviour:**
@@ -214,7 +215,7 @@ Queue a `failed` outbound message again. It works from a mutation or an action.
 - `deliveryAmbiguous` is cleared only when the retry queues the message, and only then is delivery queued, on the message's own stream. With `suppressed` or `test` the flag stays as it was.
 - The call takes the message id only: there is no `tenant` argument and the component does not check one. Authorize the caller yourself.
 
-**Since:** the result `"test"` since 0.1.2.
+**Since:** the result `"test"` since 0.1.2. A message cleaned by `cleanup` is refused since 0.3.0; before, it was queued, and handed to the provider without its body and attachments.
 
 **Example:**
 

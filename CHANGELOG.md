@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Three additions. `purgeMessage` deletes any one stored message when you say so, received mail carries the provider's spam and virus results, and `cleanup` can delete delivery events that match no message on a schedule of their own. Two fixes: `cleanup` no longer fails on a large backlog, nor stops for ever at a message with very many attachments. Existing calls behave as before, except that one `cleanup` call may do more or less than it did; only the spam and virus results need a look when you upgrade.
+Three additions. `purgeMessage` deletes any one stored message when you say so, received mail carries the provider's spam and virus results, and `cleanup` can delete delivery events that match no message on a schedule of their own. Three fixes: `cleanup` no longer fails on a large backlog, nor stops for ever at a message with very many attachments, and `retrySend` no longer queues a message that `cleanup` has emptied. Existing calls behave as before, except that one `cleanup` call may do more or less than it did, and `retrySend` refuses such a message; only the spam and virus results need a look when you upgrade.
 
 **Upgrading:** `verdicts` on received mail can carry two new optional fields, `spam` and `virus`, and mail received through SES carries them whenever the receipt rule scans it. Convex refuses a field that a validator doesn't list, so check each place where your app lists the fields of `verdicts` by hand:
 
@@ -12,7 +12,7 @@ Three additions. `purgeMessage` deletes any one stored message when you say so, 
 
 Add both to `verdicts`, each as `v.optional(v.union(v.literal("pass"), v.literal("fail"), v.literal("gray"), v.literal("processing_failed")))`. No data step is needed: messages stored before have neither.
 
-**Rollback:** once any received mail in the component carries `spam` or `virus`, Convex refuses a deploy of 0.2.0 or earlier, because their schema doesn't list the fields. That includes an inbound row whose message was never stored, such as one whose fetch failed. The other two additions don't change the schema.
+**Rollback:** once any received mail in the component carries `spam` or `virus`, Convex refuses a deploy of 0.2.0 or earlier, because their schema doesn't list the fields. That includes an inbound row whose message was never stored, such as one whose fetch failed. The same holds while a sent message with too many attachments for one `cleanup` call is partly cleaned (it carries `bodiesPurging`): call `cleanup` until `more` is `false` first. The other two additions don't change the schema.
 
 ### Added
 
@@ -24,12 +24,13 @@ Add both to `verdicts`, each as `v.optional(v.union(v.literal("pass"), v.literal
 
 - `cleanup` stays within the limits of its transaction, whatever backlog it meets. Its limits per call were counts of rows that could add up to more than the 4,096 index reads Convex allows. Then every call failed with `Too many reads` and deleted nothing. Two backlogs did that: with or without `purge`, about 200 handled received messages with HTML, text, kept raw MIME ([`keepRawMime`](docs/reference/email-client.md#keeprawmime)) and five attachments each; and with `purge: true`, many attachments together with many events that match no message (910 and 1,000, for example). Sent mail alone, and received mail without its raw MIME, stayed just under the limit without `purge`, so it failed only when the mutation that called `cleanup` had used part of the limit itself. Each call now checks what its transaction has left, including what your own mutation has used, and stops with `more: true` in time.
 - `cleanup` removes a message with more than 1000 attachments, over several calls when they don't fit in one. Before, such a message was never cleaned, nor was the mail behind it: every call returned `more: true` and deleted nothing. While a received message is partly cleaned, `forward` refuses it.
+- `retrySend` refuses a `failed` message whose bodies and attachments `cleanup` has removed, or has begun to remove, with `retrySend: the message's body was removed by cleanup`. `force` doesn't override it. Before, it queued the message, and the provider was given it with no body and no attachments. One that an earlier version had already queued now ends `failed` with `the message's body was removed by cleanup`.
 
 ### Changed
 
 - `cleanup` has no fixed limits per call any more (they were 200 messages, 1000 attachments and 1000 events). A call does what fits in one transaction, so it may delete more or less than before, and it does a little of each kind of work in turn: bodies, rows, attachments never linked to a message, and events that match no message. Before, the later kinds waited until the earlier ones were done. What `cleanup` deletes, what it keeps and what `removed` and `more` mean are unchanged. In your tests it needs `convex-test` 0.0.48 or later.
 - Docs: the advice on the age at which `purge: true` may delete events that match no message is now a day or more, not hours.
-- More tests (892 → 947).
+- More tests (892 → 953).
 
 ## 0.2.0 — 2026-12-22
 
