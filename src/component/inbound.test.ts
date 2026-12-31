@@ -2478,6 +2478,7 @@ describe("one mail delivered more than once", () => {
 
   test("purging one leaves the other, and its notification stays known", async () => {
     const s = await received();
+    s.setMail(mail({ references: ["<root@x>"] }));
     await s.deliver("ses1", A);
     await s.deliver("ses2", B);
     const [first, second] = await s.messages();
@@ -2489,6 +2490,109 @@ describe("one mail delivered more than once", () => {
     await s.deliver("ses3", B);
     expect(receivedInbound).toHaveLength(2);
     expect(await s.messages()).toHaveLength(1);
+    // A later answer still finds the thread, by the one that is left.
+    s.setMail(mail({ messageId: "<re@x>", inReplyTo: "<m1@example.com>" }));
+    await s.deliver("ses4", B);
+    expect(last().threadId).toBe("<root@x>");
+  });
+
+  describe("copies", () => {
+    const copies = () => got().map((m) => m.copies);
+    type Setup = Awaited<ReturnType<typeof received>>;
+    const ids = async (s: Setup): Promise<string[]> =>
+      (await s.messages()).map((m) => m._id);
+    const retry = async (s: Setup, index: number) => {
+      const row = (await s.rows())[index];
+      await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    };
+
+    test("a later delivery names the earlier ones, oldest first", async () => {
+      const s = await received();
+      await s.deliver("ses1", A);
+      await s.deliver("ses2", B);
+      await s.deliver("ses3", C);
+      const [a, b] = await ids(s);
+      expect(copies()).toEqual([undefined, [a], [a, b]]);
+      expect(got()[0]).not.toHaveProperty("copies");
+    });
+
+    test("a retry names later ones too, never itself", async () => {
+      const s = await received();
+      script.onInbound = () => ({ handled: false });
+      await s.deliver("ses1", A);
+      await s.deliver("ses2", B);
+      await retry(s, 0);
+      await s.drain();
+      const [a, b] = await ids(s);
+      expect(copies()).toEqual([undefined, [a], [b]]);
+    });
+
+    test("of two stored at once, the one handled last names the other", async () => {
+      const s = await received();
+      await s.ingest("ses", delivery("ses1", A), delivery("ses2", B));
+      await s.drain();
+      expect(got()).toHaveLength(2);
+      expect(got()[1]?.copies).toEqual([got()[0]?.messageId]);
+    });
+
+    test("they are read when the hook runs, not when it is queued", async () => {
+      const s = await received();
+      script.onInbound = () => ({ handled: false });
+      await s.deliver("ses1", A);
+      await s.deliver("ses2", B);
+      await s.deliver("ses3", C);
+      const [a, b, c] = await ids(s);
+      const purge = (id: string | undefined) =>
+        s.t.mutation(s.email.purge.inbound, { id: id as string });
+      await retry(s, 1);
+      await purge(a);
+      await s.drain();
+      expect(last().messageId).toBe(b);
+      expect(last().copies).toEqual([c]);
+      // A call that outlives its own message still names the others.
+      await retry(s, 1);
+      await purge(b);
+      await s.drain();
+      expect(last().messageId).toBe(b);
+      expect(last().copies).toEqual([c]);
+    });
+
+    test("a cleaned-up copy is still named", async () => {
+      const s = await received();
+      await s.deliver("ses1", A);
+      vi.setSystemTime(Date.now() + 1000);
+      await s.t.mutation(s.email.cleanup.run, { olderThanMs: 0 });
+      await s.deliver("ses2", B);
+      expect(last().copies).toEqual([(await ids(s))[0]]);
+    });
+
+    test("other mail with the same Message-ID is never named", async () => {
+      const s = await received();
+      const outId = await s.sendMessage();
+      const out = (await s.messages())[0]?.rfcMessageId;
+      s.setMail(mail({ messageId: out }));
+      await s.deliver("ses1", A);
+      s.setMail(mail({ messageId: out, text: "something else" }));
+      await s.deliver("ses2", B);
+      s.setMail(mail({ messageId: out, from: { address: "eve@x.io" } }));
+      await s.deliver("ses3", B);
+      s.setMail(mail({ messageId: out }));
+      await s.notifyIn("acme", note("in4", { recipients: [B] }));
+      expect(got()).toHaveLength(4);
+      expect(copies()).toEqual([undefined, undefined, undefined, undefined]);
+      expect(outId).toBeDefined();
+    });
+
+    test("at most 50 are named, the oldest", async () => {
+      const s = await received({ transactionLimits: true });
+      await s.deliver("ses1", A);
+      const [message] = await s.messages();
+      const [row] = await s.rows();
+      if (!message || !row) throw new Error("not stored");
+      await store(s, message, row, 60);
+      await s.deliver("ses2", B);
+      expect(last().copies).toEqual((await ids(s)).slice(0, 50));
+    });
   });
 
   test("without deliveredTo on either side it stays a duplicate", async () => {

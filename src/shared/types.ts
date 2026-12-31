@@ -228,6 +228,13 @@ export type InboundForApp = {
    * for `receiveRaw`.
    */
   deliveredTo?: string[];
+  /**
+   * The `messageId`s of the other stored messages that are this same mail,
+   * delivered to other addresses in deliveries of their own (same tenant,
+   * Message-ID, sender and content), oldest first, at most 50. Absent when
+   * there are none. Read in the transaction of the `onInbound` call.
+   */
+  copies?: string[];
   subject: string;
   /**
    * Present whenever the message had any body: the sender's text part, or,

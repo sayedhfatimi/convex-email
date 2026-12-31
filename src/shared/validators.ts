@@ -186,6 +186,7 @@ export const vInboundForApp = v.object({
   to: v.array(vAddr),
   cc: v.array(vAddr),
   deliveredTo: v.optional(v.array(v.string())),
+  copies: v.optional(v.array(v.string())),
   subject: v.string(),
   text: v.optional(v.string()),
   textFromHtml: v.optional(v.literal(true)),
