@@ -41,6 +41,7 @@ Each method of `Email` takes a Convex `ctx` as its first argument, except the tw
 | `listUnhandled`       | query, mutation or action    |
 | `retryInbound`        | action only                  |
 | `purgeInbound`        | mutation or action           |
+| `purgeMessage`        | mutation or action           |
 | `cleanup`             | mutation or action           |
 
 The `ctx` types in the signatures (`QueryCtx`, `MutationCtx` and `ActionCtx`) are not exported by the package. Import them from your app's own `./_generated/server`, as `convex/_generated/server` provides them.
@@ -75,6 +76,6 @@ Each entry is a heading with the bare public name, such as `send`, `suppressions
 - [Suppressions and unsubscribes](suppressions-and-unsubscribes.md): `suppressions.*` and `unsubscribes.*`.
 - [HTTP handlers](http-handlers.md): `webhookHandler`, `handleWebhook` and `unsubscribeHandler`.
 - [Hooks and callbacks](hooks.md): `credentials`, `onInbound`, `onEvent` and `onUnsubscribe`.
-- [Housekeeping](housekeeping.md): `cleanup`.
+- [Housekeeping](housekeeping.md): `cleanup` and `purgeMessage`.
 - [Types and validators](types.md): every exported type and validator.
 - [Testing](testing.md): `register` and the default export of `@sayedhfatimi/convex-email/test`.

@@ -86,14 +86,14 @@ Without `verdicts`, the component reads a trusted Authentication-Results header 
 
 ## Purge one inbound message
 
-[`mail.purgeInbound`](reference/inbound.md#purgeinbound) removes one inbound message now, without waiting for `cleanup`. Pass the message id or the inbound row's `id` from `listUnhandled`.
+[`mail.purgeInbound`](reference/inbound.md#purgeinbound) removes one inbound message now, without waiting for `cleanup`. Pass the message id or the inbound row's `id` from `listUnhandled`. To remove a sent message, or either kind through one call, use [`mail.purgeMessage`](housekeeping.md#delete-one-message).
 
 ```ts
 /**
  * Remove one inbound message now (abuse, a privacy request). Internal: call
  * it from your own functions, after checking who is asking.
  */
-export const purgeMessage = internalMutation({
+export const purgeReceived = internalMutation({
   args: { id: v.string() },
   handler: async (ctx, { id }): Promise<boolean> =>
     (await mail.purgeInbound(ctx, { id })).purged,

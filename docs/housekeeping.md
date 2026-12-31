@@ -1,6 +1,6 @@
 # Housekeeping
 
-This page covers [`cleanup`](reference/housekeeping.md#cleanup), which deletes stored bodies and, with `purge`, old messages.
+This page covers [`cleanup`](reference/housekeeping.md#cleanup), which deletes stored bodies and, with `purge`, old messages, and [`purgeMessage`](reference/housekeeping.md#purgemessage), which deletes one message now.
 
 `cleanup({ olderThanMs })` deletes stored bodies, attachment rows and files (a file another message still uses, such as a forward's, stays until the last one goes), and the kept raw MIME of handled inbound mail, for messages older than the cut-off. It keeps message rows and events, so history and threading survive. It never touches `queued` or `sending` messages, or inbound mail that is unhandled or failed. It is global (not per tenant) and bounded per call: when it returns `more: true`, call it again. A duplicate inbound row never purges the message it points at; only the row that stored that message does.
 
@@ -32,3 +32,27 @@ export const exampleCrons = () => {
 ```
 
 where `internal.email.cleanup` is the `internalMutation` in the example app that calls `mail.cleanup(ctx, { olderThanMs: 90 * 24 * 60 * 60 * 1000 })`.
+
+## Delete one message
+
+[`mail.purgeMessage`](reference/housekeeping.md#purgemessage) deletes any one stored message, sent or received, when you say so rather than by age: for a privacy request, or because your own records decide how long each message is kept.
+
+```ts
+/**
+ * Remove one stored message now, sent or received. Internal: call it from your
+ * own functions, after checking who is asking.
+ */
+export const purgeMessage = internalMutation({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<"purged" | "in_flight" | "nothing"> => {
+    const { purged, reason } = await mail.purgeMessage(ctx, { id });
+    // `in_flight`: still being sent, so call this again later.
+    return reason ?? (purged ? "purged" : "nothing");
+  },
+});
+```
+
+- **A sent message** goes with its events, attachments, stored bodies and a forward's note. While it is `queued` or `sending` nothing changes and the answer is `{ purged: false, reason: "in_flight" }`: ask again later.
+- **A received message** goes as [`purgeInbound`](inbound.md#purge-one-inbound-message) removes it, leaving a tombstone so that the same notification delivered again is still a no-op.
+- **Afterwards** the costs are those of `purge` above: replies to the message no longer find it, its `idempotencyKey` is free again, and a late event for it is stored as an orphan, which may hold the recipient's address until a `purge` removes it.
+- **You authorize the caller.** The component cannot tell who is asking.

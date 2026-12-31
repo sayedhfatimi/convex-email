@@ -120,7 +120,7 @@ tenant?: string;
 The default tenant for calls that do not pass one.
 
 - No default: without it, a call that omits `tenant` has none.
-- Used by `send`, `forward`, `storeAttachment`, `registerUpload`, `suppressions.*`, `unsubscribes.*`, `listUnhandled`, `purgeInbound`, `receiveRaw`, and for a provider webhook request that carries no tenant. A `tenant` passed to a call wins.
+- Used by `send`, `forward`, `storeAttachment`, `registerUpload`, `suppressions.*`, `unsubscribes.*`, `listUnhandled`, `purgeInbound`, `purgeMessage`, `receiveRaw`, and for a provider webhook request that carries no tenant. A `tenant` passed to a call wins.
 
 **See also:** [Tenants](../tenants.md).
 

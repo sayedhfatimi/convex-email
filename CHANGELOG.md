@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `purgeMessage(ctx, { id, tenant? })` deletes any one stored message now, sent or received. A sent message in a final status goes with its events, attachments, stored bodies and a forward's note, in one transaction; while it is `queued` or `sending` nothing changes and the answer is `{ purged: false, reason: "in_flight" }`. A received message's id, or its inbound row's id, does exactly what `purgeInbound` does. Unknown, malformed, already purged and another tenant's ids answer `{ purged: false }`. A message with more than 1000 attachments or events is refused with nothing deleted. `purgeInbound` is unchanged.
+
 ## 0.2.0 — 2026-12-22
 
 `onEvent` receives the addresses an event was for. **Upgrading:** any event may now carry `recipients` (on SES most events do, on any message; on Resend those of a message with one recipient), so an `onEvent` handler whose `args` are written by hand stops receiving those events, because Convex refuses a field its validator doesn't list. Use `args: vEventForApp`, or add the optional `recipients` field (`recipients: v.optional(v.array(v.string()))`). A handler that stores or passes on the whole event (for example `{ ...e }` into a table with a schema) must add `recipients` there too, or pick the fields it keeps.

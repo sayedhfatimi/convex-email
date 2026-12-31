@@ -517,10 +517,23 @@ export const receiveFromRouter = internalAction({
  * Remove one inbound message now (abuse, a privacy request). Internal: call
  * it from your own functions, after checking who is asking.
  */
-export const purgeMessage = internalMutation({
+export const purgeReceived = internalMutation({
   args: { id: v.string() },
   handler: async (ctx, { id }): Promise<boolean> =>
     (await mail.purgeInbound(ctx, { id })).purged,
+});
+
+/**
+ * Remove one stored message now, sent or received. Internal: call it from your
+ * own functions, after checking who is asking.
+ */
+export const purgeMessage = internalMutation({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<"purged" | "in_flight" | "nothing"> => {
+    const { purged, reason } = await mail.purgeMessage(ctx, { id });
+    // `in_flight`: still being sent, so call this again later.
+    return reason ?? (purged ? "purged" : "nothing");
+  },
 });
 
 // --- Forward a message ----------------------------------------------------------

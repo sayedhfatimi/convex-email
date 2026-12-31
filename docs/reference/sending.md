@@ -66,7 +66,7 @@ Queue one message. It works from a mutation or an action, and returns as soon as
 
 - Which recipients get the message: recipients that are suppressed in the tenant are dropped, and so are those who unsubscribed from `category` when one is given. They are listed in `suppressedRecipients` of the stored message. When every To recipient is dropped, or none is left, the status is `suppressed` and nothing is sent; the other recipients are not sent a message without a To.
 - Test mode: with [`testMode`](email-client.md#testmode) on, a message whose remaining recipients are not all in [`testAllowlist`](email-client.md#testallowlist) gets the status `test` and nothing is sent. Otherwise the status is `queued`.
-- Idempotency: when a message with the same `idempotencyKey` exists in the same tenant, `send` returns its id and stores nothing, whatever the new call contains; nothing else is validated or compared. Keys are per tenant. A key can be used again once `cleanup({ purge: true })` has deleted its message.
+- Idempotency: when a message with the same `idempotencyKey` exists in the same tenant, `send` returns its id and stores nothing, whatever the new call contains; nothing else is validated or compared. Keys are per tenant. A key can be used again once `cleanup({ purge: true })` or [`purgeMessage`](housekeeping.md#purgemessage) has deleted its message.
 - Threading: `inReplyTo` as a component id sets the reply headers from that message and puts the reply in its thread. `inReplyTo` as an RFC `Message-ID` is looked up in the same tenant; when a stored message has it, the reply joins that thread, and when none does, the value is used as given for `In-Reply-To` and `References`, and starts a thread named by it. Without `inReplyTo`, the message starts its own thread.
 - Headers: the component adds `Message-ID`, and `In-Reply-To` and `References` for a reply, when it delivers. The headers you pass are sent as given.
 - Text for HTML-only mail: a message with `html` and no `text` is sent with a plain-text part derived from the HTML, so both providers send `multipart/alternative`. The text is derived when the message is delivered, not when `send` is called, and is stored on the message as if you had passed it, so a retry sends the same text and [`get`](#get) shows it. Links keep their URL in brackets and images are dropped. Nothing is derived when the HTML is over 2 MiB, when it has no visible text, or when the text would take the message over the provider's size limit; the message then goes out as HTML only. A message that is never delivered (`test`, `suppressed`) gets no derived text. Your own `text` is always sent as given.
@@ -432,7 +432,7 @@ Get a download URL for one attachment, outbound or inbound. It works from a quer
 
 **Behaviour:**
 
-- Treat the URL as a secret: anyone who has it can fetch the file while it is stored, until [`cleanup`](housekeeping.md#cleanup) or [`purgeInbound`](inbound.md#purgeinbound) deletes it.
+- Treat the URL as a secret: anyone who has it can fetch the file while it is stored, until [`cleanup`](housekeeping.md#cleanup), [`purgeMessage`](housekeeping.md#purgemessage) or [`purgeInbound`](inbound.md#purgeinbound) deletes it.
 - There is no tenant check: the component serves any attachment by its id. Check that the attachment belongs to a message the caller may see before you hand its URL out.
 
 **Example:**
