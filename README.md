@@ -28,7 +28,7 @@ Receiving, from Resend receiving, an SES receipt rule, or raw MIME you already h
 - **Parsed and cleaned.** The message is parsed (MIME for SES and raw mail, the Receiving API's JSON for Resend), the HTML cleaned with an allow-list (remote images kept but flagged), and bodies and attachments stored in file storage.
 - **Verdicts.** SPF, DKIM and DMARC from the provider, from verdicts you pass with raw MIME, or from an `Authentication-Results` header you trust. Spam and virus results too, on SES.
 - **Threading.** A reply joins the thread of the message it answers. When it answers one of yours, `parent` names that message, its tags, and whether the sender was one of its recipients; `parent` is always a message of the reply's own thread.
-- **De-duplication.** A provider that delivers the same notification twice gets one stored message.
+- **De-duplication.** A provider that delivers the same notification twice gets one stored message. A mail that is delivered to each of your addresses by itself reaches your app for each of them.
 - **An `onInbound` hook.** Your mutation gets each message, normalized, and returns `{ handled }`. Unhandled and failed mail stays listable and can be retried.
 - **Text for HTML-only mail.** When the sender sent only HTML, `text` is derived from it and flagged `textFromHtml`.
 

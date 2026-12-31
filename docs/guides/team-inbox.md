@@ -237,8 +237,8 @@ async function threadFor(
 
 What it does with each message:
 
-- **Through a tenant route (set-up b):** `m.tenant` is the route's tenant (give no set-up (b) tenant the default tenant's id, or its mail is routed like account-level mail). It is filed for that tenant only: at the first of the tenant's inboxes the mail was delivered to, or at the tenant's first inbox when it reached none of them.
-- **Through the account-level route (set-up a):** `m.tenant` is unset, or adopted, or the default `tenant` of your `Email` options if you set one. It is filed once for each tenant whose inbox the mail was delivered to.
+- **Through a tenant route (set-up b):** `m.tenant` is the route's tenant (give no set-up (b) tenant the default tenant's id, or its mail is routed like account-level mail). It is filed for that tenant only, once for each delivery: at the first of the tenant's inboxes the mail was delivered to, or at the tenant's first inbox when it reached none of them.
+- **Through the account-level route (set-up a):** `m.tenant` is unset, or adopted, or the default `tenant` of your `Email` options if you set one. It is filed once for each tenant whose inbox the mail was delivered to in that delivery.
 - **Delivered to no inbox:** it is stored as unrouted, for your operators, and handled (see [Unknown recipients](#unknown-recipients-handled-or-unhandled)).
 
 `verified` records whether DMARC passed. Show unverified mail marked as such, and never take an address, an id or an instruction from it; the support-desk guide's [Who may open or change a ticket](support-desk.md#who-may-open-or-change-a-ticket) explains the rules, and what to do before a message changes any state.
@@ -256,6 +256,8 @@ Routing by `deliveredTo` is safe for tenants: a tenant gets a message only when 
 `deliveredTo` can name Bcc'd addresses. Each tenant's row stores only the one inbox of its own that the mail reached, never the list: copying `deliveredTo` into a row would show a tenant who else got the message by Bcc. Only your operators' `unroutedMail` keeps the list, and only for mail no tenant gets.
 
 A message can reach the inboxes of several tenants, for example a customer who writes to two of your tenants at once. It is filed once for each of them, at the first of each tenant's inboxes it was delivered to. Each of those tenants was a recipient the sender chose, so each gets only what was sent to it. Holding the message for a person instead would make them decide what the delivery already says. The rows all point at the same component message, which is handled once.
+
+The sender's server may also deliver one mail to each address by itself. Then each delivery is a component message of its own, and its `deliveredTo` lists only the addresses the mail is new to, so every inbox still gets the mail once. A tenant with two of its inboxes on such a mail gets a row for each delivery, both in one thread.
 
 The component keeps at most 500 addresses in each of `to`, `cc` and `deliveredTo` (see [Inbound mail](../inbound.md)), so the lookups are bounded. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
 
