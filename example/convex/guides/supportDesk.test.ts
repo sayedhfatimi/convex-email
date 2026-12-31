@@ -161,6 +161,66 @@ describe("support-desk guide: fileSupportMail", () => {
     expect(ticket?.status).toBe("open");
     expect(ticket?.latestFromCustomer).toBe("answer");
   });
+
+  type T = Awaited<ReturnType<typeof twoTickets>>["t"];
+  /** Files a message the customer sent in the victim's thread. */
+  const arrive = async (
+    t: T,
+    messageId: string,
+    over: Partial<InboundForApp> = {},
+  ) =>
+    await t.mutation(internal.guides.supportDesk.fileSupportMail, {
+      ...inbound(messageId, "victim@example.org", "victim-thread"),
+      ...over,
+    });
+  const filed = async (t: T) =>
+    await t.run(async (ctx) =>
+      (await ctx.db.query("supportMessages").collect())
+        .filter((m) => m.direction === "inbound")
+        .map((m) => [m.messageId, m.verified]),
+    );
+
+  test("a mail delivered to two addresses is on the ticket once", async () => {
+    const { t, victim } = await twoTickets();
+    await arrive(t, "m1", { deliveredTo: ["support@example.com"] });
+    await t.run(async (ctx) => {
+      await ctx.db.patch(victim, { status: "closed" });
+    });
+    expect(
+      await arrive(t, "m2", {
+        deliveredTo: ["sales@example.com"],
+        copies: ["m1"],
+      }),
+    ).toEqual({ handled: true, note: "already on the ticket" });
+    expect(await filed(t)).toEqual([["m1", true]]);
+    // The second delivery says nothing new: the ticket stays closed.
+    const ticket = await t.run(async (ctx) => await ctx.db.get(victim));
+    expect(ticket).toMatchObject({
+      status: "closed",
+      latestFromCustomer: "m1",
+    });
+  });
+
+  test("the mail that opens a ticket is on it once", async () => {
+    const { t } = await twoTickets();
+    await arrive(t, "m1", { threadId: "new-thread" });
+    await arrive(t, "m2", { threadId: "new-thread", copies: ["m1"] });
+    expect(await filed(t)).toEqual([["m1", true]]);
+  });
+
+  test("a verified copy is filed after an unverified one", async () => {
+    const { t, victim } = await twoTickets();
+    const none = { verdicts: { dmarc: "none" as const } };
+    await arrive(t, "m1", none);
+    await arrive(t, "m2", { copies: ["m1"] });
+    await arrive(t, "m3", { ...none, copies: ["m1", "m2"] });
+    expect(await filed(t)).toEqual([
+      ["m1", false],
+      ["m2", true],
+    ]);
+    const ticket = await t.run(async (ctx) => await ctx.db.get(victim));
+    expect(ticket).toMatchObject({ status: "open", latestFromCustomer: "m2" });
+  });
 });
 
 describe("support-desk guide: who may work tickets", () => {

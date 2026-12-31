@@ -80,7 +80,9 @@ export const issueComments = defineTable({
   body: v.string(),
   messageId: v.optional(v.string()), // the reply it came from, if by email
   at: v.number(),
-}).index("by_issue", ["issueId", "at"]);
+})
+  .index("by_issue", ["issueId", "at"])
+  .index("by_message", ["messageId"]);
 
 // --- Who may comment: the app's own rules ---------------------------------------
 
@@ -282,6 +284,14 @@ export const postReply = internalMutation({
     }
     const body = commentBody(replyText(m.text));
     if (body === null) return ignore("empty or too long");
+    // The same reply, delivered to another of your addresses by itself.
+    for (const copy of m.copies ?? []) {
+      const posted = await ctx.db
+        .query("issueComments")
+        .withIndex("by_message", (q) => q.eq("messageId", copy))
+        .first();
+      if (posted) return ignore("already posted");
+    }
     await postComment(ctx, issue, user, body, m.messageId);
     return { handled: true };
   },
