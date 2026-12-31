@@ -113,8 +113,8 @@ When your mutation throws, the row also ends `unhandled`, and its `appNote` is t
 
 **Behaviour:**
 
-- It is called once for each message that is stored: after the message is fetched, parsed and saved, and its state is `fetched`.
-- It is not called for a message that repeats one already stored, with the same Message-ID, sender and content: that row is marked `handled` with the note `duplicate of a stored message with the same Message-ID`. A reused Message-ID with a different sender or content is stored and delivered as a message of its own, with the note `Message-ID reused by a different message`.
+- It is called once for each message that is stored: after the message is fetched, parsed and saved, and its state is `fetched`. A mail delivered to your addresses in separate deliveries is stored once for each delivery that reaches a new address, and `deliveredTo` then lists only the new ones; see [One mail, several deliveries](../inbound.md).
+- It is not called for a message that repeats one already stored, with the same Message-ID, sender and content, and no new address in `deliveredTo`: that row is marked `handled` with the note `duplicate of a stored message with the same Message-ID`. A reused Message-ID with a different sender or content is stored and delivered as a message of its own, with the note `Message-ID reused by a different message`.
 - It runs on the `callbacks` Workpool, in a transaction of its own, and is not retried. A throw does not undo the stored message. Run [`retryInbound`](inbound.md#retryinbound) on the `unhandled` row to call the hook again with the stored message and nothing else.
 - Resend inbound mail is fetched about once a second by default, so a burst reaches the hook at that pace. See [`inboundFetchRate`](email-client.md#inboundfetchrate).
 - With `resend` among the providers and `onInbound` set, the `resend.ownDomains` option is required. See [`resend`](email-client.md#resend).

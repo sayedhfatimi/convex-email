@@ -143,6 +143,7 @@ Remove one inbound message now, for example after an abuse report or a privacy r
 - The message is deleted with its events, its attachments and its stored bodies. A file that a forward shares stays until the forward's own copy goes.
 - Every inbound row that points at the message becomes a tombstone: state `handled`, `appNote` `"purged"`, keeping only the provider, the provider id and the tenant the notification came with (none for a message that took its tenant from the message it answers). A redelivery of the same notification is therefore still a no-op. [`cleanup`](housekeeping.md#cleanup) with `purge: true` deletes the tombstones later.
 - An id of an inbound row that stored no message of its own (a `failed`, in-flight or duplicate row) becomes a tombstone on its own, and nothing else changes.
+- Only this message goes. The same mail delivered to another of your addresses in a delivery of its own is another message, with its own id and files.
 - A forward of the message that has not been composed yet fails. A forward already queued or sent keeps its own copy: its subject, its default Reply-To, its attachment files and, once composed, its body.
 - An `onInbound` call that is already queued still runs with the message's content, but a `bodyByReference` body and the attachments can no longer be read.
 - The provider's own copy is not touched: the SES object in your S3 bucket and the stored email at Resend stay.
@@ -217,7 +218,7 @@ Hand in a raw RFC 822 message your app already holds. It runs the same pipeline 
 
 - The bytes are stored first, because processing reads them back. They are deleted afterwards unless [`keepRawMime`](email-client.md#keeprawmime) is `true`.
 - It is never rate limited; see [`inboundFetchRate`](email-client.md#inboundfetchrate).
-- Every call stores a new row. A raw row has no provider id, so a repeat call is not a no-op the way a repeated provider notification is; during processing a message with the same `Message-ID`, sender and content as one already stored is marked `handled` with the note `duplicate of a stored message with the same Message-ID`, and is not stored again.
+- Every call stores a new row. A raw row has no provider id, so a repeat call is not a no-op the way a repeated provider notification is; during processing a message with the same `Message-ID`, sender and content as one already stored is marked `handled` with the note `duplicate of a stored message with the same Message-ID`, and is not stored again. That holds whoever the stored one was delivered to, because a raw message doesn't say.
 - `deliveredTo` is absent on messages handed in this way.
 - Call it only from your own authenticated route or function, the one that actually receives the raw message.
 
