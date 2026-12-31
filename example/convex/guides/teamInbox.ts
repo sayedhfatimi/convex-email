@@ -77,7 +77,7 @@ export const inboxMessages = defineTable({
   subject: v.string(),
   text: v.optional(v.string()), // absent when the body came by reference
   bodyByReference: v.boolean(),
-  verified: v.boolean(), // DMARC passed (inbound), or sent by us
+  verified: v.boolean(), // DMARC passed, headers well formed; or sent by us
   attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
   at: v.number(),
 })
@@ -180,7 +180,7 @@ export const fileTeamMail = internalMutation({
         // Absent when the body is over 256 KiB: read it with `messageBody`.
         text: m.text,
         bodyByReference: m.bodyByReference,
-        verified: m.verdicts.dmarc === "pass",
+        verified: m.verdicts.dmarc === "pass" && !m.malformedHeaders,
         attachments: m.attachments.map(({ id, filename }) => ({
           id,
           filename,

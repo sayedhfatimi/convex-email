@@ -254,6 +254,8 @@ export const postReply = internalMutation({
     }
     // ...and only when the sender's domain vouches for that From address.
     if (m.verdicts.dmarc !== "pass") return ignore("DMARC did not pass");
+    // Another program, the one that checked DMARC too, may read another From.
+    if (m.malformedHeaders) return ignore("malformed headers");
     // Out-of-office replies would post a comment, which notifies, and so on.
     if (isAutomatic(m)) return ignore("automatic reply");
     // Headers past the component's cap are dropped, `Auto-Submitted` too.

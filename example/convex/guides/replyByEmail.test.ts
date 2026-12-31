@@ -121,6 +121,14 @@ describe("reply-by-email guide: postReply", () => {
     expect(await comments()).toEqual(["I agree."]);
   });
 
+  test("a reply with malformed headers is not posted", async () => {
+    const { reply, comments } = await setup();
+    expect(await reply("m1", { malformedHeaders: true })).toMatchObject({
+      note: expect.stringContaining("malformed headers"),
+    });
+    expect(await comments()).toEqual([]);
+  });
+
   test("another reply with the same words is posted", async () => {
     const { reply, comments } = await setup();
     await reply("m1");

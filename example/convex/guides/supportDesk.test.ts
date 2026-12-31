@@ -222,6 +222,19 @@ describe("support-desk guide: fileSupportMail", () => {
     expect(ticket).toMatchObject({ status: "open", latestFromCustomer: "m2" });
   });
 
+  test("malformed headers count as no DMARC pass", async () => {
+    const { t, victim } = await twoTickets();
+    await arrive(t, "m1", { malformedHeaders: true });
+    await arrive(t, "m2", { malformedHeaders: true, threadId: "new-thread" });
+    expect(await filed(t)).toEqual([["m1", false]]);
+    const { ticket, held } = await t.run(async (ctx) => ({
+      ticket: await ctx.db.get(victim),
+      held: await ctx.db.query("supportHeld").collect(),
+    }));
+    expect(ticket).toMatchObject({ status: "pending" });
+    expect(held).toMatchObject([{ messageId: "m2" }]);
+  });
+
   test("with tenants of the app's own, each customer's ticket gets the mail", async () => {
     // As in an app that serves several customers from one shared account: the
     // component knows no tenant, so `copies` crosses them, and the app's own

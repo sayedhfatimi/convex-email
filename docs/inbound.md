@@ -11,8 +11,8 @@ export const routeInbound = internalMutation({
     _ctx,
     message,
   ): Promise<{ handled: boolean; note?: string }> => {
-    if (message.verdicts.dmarc !== "pass") {
-      return { handled: false, note: "DMARC did not pass" };
+    if (message.verdicts.dmarc !== "pass" || message.malformedHeaders) {
+      return { handled: false, note: "the sender isn't proved" };
     }
     // `parent.tags` are the tags this app set when it sent the original. A
     // reply from someone who was not a recipient only quotes our Message-ID,
