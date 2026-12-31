@@ -191,7 +191,7 @@ The `Authentication-Results` authserv-ids to trust for inbound verdicts.
 
 - No default: with none, no verdicts are read from headers.
 - Each entry is trimmed and lower-cased. Only the topmost `Authentication-Results` header counts, and only when its first token, the authserv-id, matches an entry. A forged header further down is never read.
-- Used only when the provider gave no verdicts for the message and none were passed to `receiveRaw`.
+- Used only when the provider gave no SPF, DKIM or DMARC verdict for the message and no `verdicts` were passed to `receiveRaw`.
 
 **See also:** [`receiveRaw`](inbound.md#receiveraw), [`InboundForApp`](types.md#inboundforapp).
 
