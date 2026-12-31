@@ -57,6 +57,7 @@ interface EmailMethods {
   listUnhandled(ctx: QueryCtx | MutationCtx | ActionCtx, a: { tenant?: string; limit: number; after?: { receivedAt: number; id: InboundId } }): Promise<InboundView[]>;
   retryInbound(ctx: ActionCtx, id: InboundId): Promise<{ acted: boolean; state: InboundView["state"] }>;
   purgeInbound(ctx: MutationCtx | ActionCtx, a: { id: MessageId | InboundId; tenant?: string }): Promise<{ purged: boolean }>;
+  purgeMessage(ctx: MutationCtx | ActionCtx, a: { id: MessageId | InboundId; tenant?: string }): Promise<{ purged: boolean; reason?: "in_flight" }>;
   cleanup(ctx: MutationCtx | ActionCtx, a: { olderThanMs: number; purge?: boolean }): Promise<{ removed: number; more: boolean }>;
 }
 

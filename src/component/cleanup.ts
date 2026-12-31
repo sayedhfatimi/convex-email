@@ -18,7 +18,7 @@ const EVENT_BUDGET = 1000;
  * deletes messages in these statuses: a delivery still delayed after the
  * retention period never resolves.
  */
-const PURGEABLE: Doc<"messages">["status"][] = [
+export const PURGEABLE: Doc<"messages">["status"][] = [
   "test",
   "suppressed",
   "sent",

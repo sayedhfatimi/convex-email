@@ -272,6 +272,37 @@ describe("Email", () => {
     ).toEqual({ purged: true });
   });
 
+  test("purgeMessage passes the default tenant", async () => {
+    vi.useFakeTimers();
+    const t = convexTest(appSchema, appModules);
+    const component = register(t);
+    const options = {
+      providers: ["resend" as const],
+      sendVia: "resend" as const,
+      credentials,
+    };
+    // Test mode is on by default: the message is stored as `test`, which is final.
+    const mail = new Email(component, { ...options, tenant: "t1" });
+    const other = new Email(component, { ...options, tenant: "t2" });
+    const id = await t.run(async (ctx) =>
+      mail.send(ctx, {
+        from: "Me <me@example.com>",
+        to: "someone@example.org",
+        subject: "hi",
+        text: "hello",
+      }),
+    );
+    // The component would fall back to its stored default, `t1`: only the
+    // client's own tenant can make this miss.
+    expect(await t.run(async (ctx) => other.purgeMessage(ctx, { id }))).toEqual(
+      { purged: false },
+    );
+    expect(
+      await t.run(async (ctx) => other.purgeMessage(ctx, { id, tenant: "t1" })),
+    ).toEqual({ purged: true });
+    expect(await t.run(async (ctx) => mail.get(ctx, id))).toBeNull();
+  });
+
   test("testMode: false sends for real", async () => {
     vi.useFakeTimers();
     resetScript();

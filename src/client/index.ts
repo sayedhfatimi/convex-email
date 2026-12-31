@@ -659,6 +659,29 @@ export class Email {
   }
 
   /**
+   * Remove any one stored message now, sent or received. A sent message goes
+   * with its events, attachments and stored bodies (a file another message
+   * uses stays), once it is in a final status: while it is `queued` or
+   * `sending` nothing changes and the answer is `{ purged: false, reason:
+   * "in_flight" }`. A received message's id, or its inbound row's id, does
+   * exactly what `purgeInbound` does.
+   * `purged: false` with no `reason` covers every case with nothing to purge:
+   * unknown, malformed, already purged, or another tenant's. It throws, with
+   * nothing deleted, for a message with more than 1000 attachments or events.
+   * The component cannot tell who is asking: authorize the caller before
+   * calling this.
+   */
+  async purgeMessage(
+    ctx: RunMutationCtx,
+    a: { id: MessageId | InboundId; tenant?: string },
+  ): Promise<{ purged: boolean; reason?: "in_flight" }> {
+    return await asMutation(ctx).runMutation(this.component.purge.message, {
+      id: a.id,
+      tenant: a.tenant ?? this.options.tenant,
+    });
+  }
+
+  /**
    * Remove bodies and attachment files older than `olderThanMs`, keeping
    * message rows and events. With `purge: true`, also delete the rows:
    * outbound messages in a final status not updated since the cut-off (with
