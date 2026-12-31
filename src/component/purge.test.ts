@@ -805,8 +805,10 @@ describe("purge.message", () => {
       const results = [];
       for (const method of ["purge", "purgeMessage"] as const) {
         const s = await setup();
-        // The second notification is a duplicate of the first.
-        await s.notifyIn("t1", note("in1"), note("in2"));
+        // The second notification is a duplicate of the first. One at a time:
+        // together, either could be stored first.
+        await s.notifyIn("t1", note("in1"));
+        await s.notifyIn("t1", note("in2"));
         const [msg] = await s.messages();
         const duplicate = (await s.rows()).find(
           (r) => r._id !== msg?.inboundId,
