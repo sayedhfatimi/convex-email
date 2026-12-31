@@ -123,7 +123,7 @@ export const retry = internalAction({
 purgeInbound(ctx: MutationCtx | ActionCtx, a: { id: MessageId | InboundId; tenant?: string }): Promise<{ purged: boolean }>;
 ```
 
-Remove one inbound message now, for example after an abuse report or a privacy request. It works from a mutation or an action.
+Remove one inbound message now, for example after an abuse report or a privacy request. It works from a mutation or an action. [`purgeMessage`](housekeeping.md#purgemessage) does the same for these ids and also removes sent messages.
 
 **Parameters:**
 
@@ -153,14 +153,14 @@ Remove one inbound message now, for example after an abuse report or a privacy r
 **Example:**
 
 ```ts
-export const purgeMessage = internalMutation({
+export const purgeReceived = internalMutation({
   args: { id: v.string() },
   handler: async (ctx, { id }): Promise<boolean> =>
     (await mail.purgeInbound(ctx, { id })).purged,
 });
 ```
 
-**See also:** [`cleanup`](housekeeping.md#cleanup), [`listUnhandled`](#listunhandled).
+**See also:** [`purgeMessage`](housekeeping.md#purgemessage), [`cleanup`](housekeeping.md#cleanup), [`listUnhandled`](#listunhandled).
 
 ## `inboundBody`
 

@@ -1,6 +1,6 @@
 # Housekeeping
 
-Remove old bodies, attachment files and rows. The method is on `Email`; construct it as described in [Email client](email-client.md#email). To remove one inbound message at once, use [`purgeInbound`](inbound.md#purgeinbound).
+Remove old bodies, attachment files and rows with [`cleanup`](#cleanup), or one message at once with [`purgeMessage`](#purgemessage). Both methods are on `Email`; construct it as described in [Email client](email-client.md#email).
 
 ## `cleanup`
 
@@ -60,4 +60,56 @@ export const cleanupAll = internalAction({
 });
 ```
 
-**See also:** [`purgeInbound`](inbound.md#purgeinbound), [`keepRawMime`](email-client.md#keeprawmime), [Housekeeping](../housekeeping.md).
+**See also:** [`purgeMessage`](#purgemessage), [`purgeInbound`](inbound.md#purgeinbound), [`keepRawMime`](email-client.md#keeprawmime), [Housekeeping](../housekeeping.md).
+
+## `purgeMessage`
+
+```ts
+purgeMessage(ctx: MutationCtx | ActionCtx, a: { id: MessageId | InboundId; tenant?: string }): Promise<{ purged: boolean; reason?: "in_flight" }>;
+```
+
+Remove any one stored message now, sent or received. It works from a mutation or an action.
+
+**Parameters:**
+
+- `ctx` (`MutationCtx | ActionCtx`), required.
+- `a` (object), required:
+  - `id` ([`MessageId`](types.md#messageid) or [`InboundId`](types.md#inboundid)), required. The message id, or for received mail the `id` of its inbound row from [`listUnhandled`](inbound.md#listunhandled).
+  - `tenant` (`string`), optional. Defaults to the [`tenant`](email-client.md#tenant) option. The message must be in this tenant.
+
+**Returns:** `Promise<{ purged: boolean; reason?: "in_flight" }>`.
+
+- `purged`: `true` when something was removed. It is `false` when nothing was: an unknown or malformed id, a message already purged, another tenant's message, or a message still being sent. All but the last cannot be told apart.
+- `reason`: `"in_flight"` when the message is this tenant's and still `queued` or `sending`. Nothing was changed; call again once it has settled. Absent otherwise.
+
+**Errors:**
+
+- `message too large to purge`: the sent message has more attachments or events than one call can delete (1000 of each). Nothing is deleted. `cleanup` with `purge: true` still removes a message with more events than that, over several calls.
+- `inbound message too large to purge`: the same, for a received message.
+
+**Behaviour:**
+
+- A sent message in a final status (`test`, `suppressed`, `sent`, `delivery_delayed`, `delivered`, `bounced`, `complained`, `failed`, `rejected`) is deleted with its events, its attachments, its stored bodies and, for a forward, its note, all in one transaction. A file that an attachment of another message still uses is kept.
+- A received message's id, or its inbound row's id, does exactly what [`purgeInbound`](inbound.md#purgeinbound) does, tombstones included.
+- Once a sent message is gone, a reply to it no longer finds it. An inbound reply gets no `parent`, does not adopt its tenant and may not join its thread. A [`send`](sending.md#send) with its component id as `inReplyTo` throws `inReplyTo: no such message`: leave `inReplyTo` out and the message is sent in a thread of its own.
+- Its `idempotencyKey` can be used again: a `send` that repeats the key sends again.
+- An event that arrives after its message was purged matches no message. It is stored as an orphan, never reaches [`onEvent`](hooks.md#onevent), and may hold the recipient's address, until `cleanup` with `purge: true` deletes it.
+- Suppressions and unsubscribes stay, and the provider's own copy is not touched.
+- The component cannot tell who is asking. Authorize the caller before you call it.
+
+**Since:** 0.3.0.
+
+**Example:**
+
+```ts
+export const purgeMessage = internalMutation({
+  args: { id: v.string() },
+  handler: async (ctx, { id }): Promise<"purged" | "in_flight" | "nothing"> => {
+    const { purged, reason } = await mail.purgeMessage(ctx, { id });
+    // `in_flight`: still being sent, so call this again later.
+    return reason ?? (purged ? "purged" : "nothing");
+  },
+});
+```
+
+**See also:** [`cleanup`](#cleanup), [`purgeInbound`](inbound.md#purgeinbound), [Housekeeping](../housekeeping.md#delete-one-message).
