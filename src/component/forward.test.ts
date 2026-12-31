@@ -1202,7 +1202,7 @@ describe("delivery composes a forward's body", () => {
     expect(await s.blobExists(m.textStorageId as string)).toBe(true);
   });
 
-  test("a retry after a purge does not recompose onto the purged row", async () => {
+  test("a cleaned forward can't be retried", async () => {
     const s = await setup({}, [{ ok: false, retryable: false, error: "no" }]);
     const inbound = await s.receive();
     const r = await s.forward({ inbound, note: { text: "hello" } });
@@ -1215,18 +1215,32 @@ describe("delivery composes a forward's body", () => {
     );
     const purged = await s.get(r.messageId);
     expect(purged.bodiesPurgedAt).toEqual(expect.any(Number));
-    expect(purged.textStorageId).toBeUndefined();
-    const blobsBefore = await s.blobs();
-    await s.t.run(async (ctx) =>
-      ctx.runMutation(s.email.send.retry, { messageId: r.messageId }),
+    await expect(
+      s.t.run(async (ctx) =>
+        ctx.runMutation(s.email.send.retry, { messageId: r.messageId }),
+      ),
+    ).rejects.toThrow("retrySend: the message's body was removed by cleanup");
+    await s.drain();
+    expect(await s.get(r.messageId)).toEqual(purged);
+    expect(s.fake.sent).toHaveLength(1);
+  });
+
+  // An earlier version could queue such a forward again.
+  test("a queued forward that was cleaned is not recomposed onto its row", async () => {
+    const s = await setup();
+    const inbound = await s.receive();
+    const r = await s.forward({ inbound });
+    await s.inComponent((ctx) =>
+      ctx.db.patch(r.messageId, { bodiesPurgedAt: 1 }),
     );
+    const blobsBefore = await s.blobs();
     await s.drain();
     const m = await s.get(r.messageId);
     expect(m.status).toBe("failed");
     expect(m.error).toBe("the forwarded message's body was removed by cleanup");
     expect(m.textStorageId).toBeUndefined();
     expect(await s.blobs()).toEqual(blobsBefore);
-    expect(s.fake.sent).toHaveLength(1);
+    expect(s.fake.sent).toEqual([]);
   });
 
   test("a failed forward retried in test mode is composed and ends test", async () => {

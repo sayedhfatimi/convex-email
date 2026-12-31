@@ -496,9 +496,13 @@ async function deleteBodies(
   if (attachments === "full") return attachments;
   const { rows, whole } = attachments;
   if (whole) return { removed: await deleteFiles(ctx, message, rows), whole };
-  // A sent message is found by its own row, which must look untouched until
-  // the last part.
+  // A sent message is found by its own row, whose `bodiesPurgedAt` must stay
+  // unset until the last part. The mark stops a failed one being sent again
+  // with some of its files.
   if (message.direction === "outbound") {
+    if (!message.bodiesPurging) {
+      await ctx.db.patch(message._id, { bodiesPurging: true });
+    }
     return { removed: await deleteAttachments(ctx, rows), whole };
   }
   // Received mail can be forwarded, so its bodies go with the first part: a
@@ -530,8 +534,13 @@ async function markPurged(
         }
       : {}),
     bodiesPurgedAt: now,
+    bodiesPurging: undefined,
   });
 }
+
+/** Whether `cleanup` removed a message's bodies or files, all or some. */
+export const isCleaned = (message: Doc<"messages">): boolean =>
+  message.bodiesPurgedAt !== undefined || message.bodiesPurging === true;
 
 /** What finishing a message takes, once its attachments are gone. */
 const toFinish = (message: Doc<"messages">, after: Room): Room => ({

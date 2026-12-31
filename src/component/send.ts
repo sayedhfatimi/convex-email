@@ -17,6 +17,7 @@ import {
 import { internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
+import { isCleaned } from "./cleanup.js";
 import { getConfig, upsertConfig } from "./config.js";
 import { enqueueDelivery } from "./deliver.js";
 import { isSuppressed, isUnsubscribed } from "./suppression.js";
@@ -533,6 +534,10 @@ export const retry = mutation({
       throw new Error(
         "the provider accepted this message and reported the failure later; send it again as a new message",
       );
+    }
+    // Before the check that `force` answers: nothing makes this one sendable.
+    if (isCleaned(message)) {
+      throw new Error("retrySend: the message's body was removed by cleanup");
     }
     if (message.deliveryAmbiguous && force !== true) {
       throw new Error(

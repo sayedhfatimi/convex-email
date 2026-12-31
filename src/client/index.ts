@@ -322,7 +322,9 @@ export class Email {
    * Throws for any other status, or when the provider accepted the message
    * and reported the failure afterwards. When an attempt got no answer from
    * the provider (a network error or timeout) the message may already have
-   * been delivered: that is refused unless `force` is set. Suppression and
+   * been delivered: that is refused unless `force` is set. A message whose
+   * body or files `cleanup` has removed, even in part, is always refused:
+   * send it again as a new message. Suppression and
    * unsubscribes are checked again, and test mode is applied again from the
    * stored config. Returns `queued`, `suppressed` when no To recipient
    * remains, or `test` when test mode is on and a recipient is not in the

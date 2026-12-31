@@ -142,6 +142,12 @@ export default defineSchema({
     /** Set by `cleanup` once the bodies and attachments have been removed. */
     bodiesPurgedAt: v.optional(v.number()),
     /**
+     * Outbound only: set by `cleanup` while it has removed some of the
+     * attachments and has the rest, and the bodies, still to remove. Such a
+     * message must not be sent. `bodiesPurgedAt` replaces it.
+     */
+    bodiesPurging: v.optional(v.literal(true)),
+    /**
      * Outbound only: a forward of the inbound message `of`. Its bodies are
      * composed at delivery (from the original and the stored note); `omitted`
      * lists the original's files left off to fit the provider's limits, and
