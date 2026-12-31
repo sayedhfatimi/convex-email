@@ -23,6 +23,7 @@ Register the component and its three Workpools in a `convex-test` instance. It n
 **Behaviour:**
 
 - It registers the Workpools `<name>/transactional`, `<name>/bulk` and `<name>/callbacks`, then the component itself under `name` with its schema and its modules.
+- [`cleanup`](housekeeping.md#cleanup) asks Convex what its transaction has left, which `convex-test` answers since 0.0.48.
 
 **Example:**
 
