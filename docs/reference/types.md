@@ -162,7 +162,7 @@ A message with its attachments and delivery events, as returned by [`get`](sendi
 - `htmlUrl` and `textUrl` (`string | null`): Convex storage URLs for the bodies (treat them as secrets, see [`get`](sending.md#get)), `null` when the body was not stored or has been removed by `cleanup`.
 - `bodiesPurged` (`boolean`): `true` once `cleanup` has removed the bodies.
 - `truncated` (`boolean`).
-- `malformedHeaders` (`true`), optional: inbound only; the header block isn't written as the standard says, so don't take the sender for proved. Absent when nothing was found, for mail stored before 0.3.0, and always for Resend. See [Malformed headers](../inbound.md).
+- `malformedHeaders` (`true`), optional: inbound only; the header block isn't written as the standard says, so don't take the sender for proved. Absent when nothing was found, for mail stored before 0.3.0, and for Resend, unless a `From` was too much for the limits. See [Malformed headers](../inbound.md).
 - `textFromHtml` (`boolean`): inbound only; the text was derived from the HTML because the sender sent no text part.
 - `forwardOf` ([`MessageId`](#messageid)), optional: outbound only; the inbound message this forwards.
 - `deliveryAmbiguous` (`boolean`): outbound only; an attempt got no provider answer, or its delivery job ended without a recorded outcome, so the message may have been delivered.
@@ -276,8 +276,9 @@ export type InboundForApp = {
    * Set when the message's own header block isn't written as the standard
    * says, so another program may have read other headers in it, another `From`
    * too, than you get here: don't take the sender for proved. Absent when
-   * nothing was found, for mail stored before 0.3.0, and always for Resend,
-   * which doesn't hand over the raw headers.
+   * nothing was found and for mail stored before 0.3.0. Resend doesn't hand
+   * over the raw headers: there it is set only for a `From` that was dropped or
+   * cut to fit the limits, as it is for any provider.
    */
   malformedHeaders?: true;
   /**

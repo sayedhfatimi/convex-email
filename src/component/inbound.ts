@@ -183,6 +183,11 @@ function bound(parsed: ParsedInbound) {
     headers.push({ name: h.name, value });
     headerBytes += size;
   }
+  // A `From` that the app doesn't get whole, but another program does.
+  const isFrom = (h: { name: string }) => h.name.toLowerCase() === "from";
+  const hidesFrom = parsed.headers.some(
+    (h, i) => isFrom(h) && headers[i]?.value !== h.value,
+  );
   // Only the last (nearest) references are kept; the rest are never read.
   if (parsed.references.length > MAX_REFERENCES) truncated = true;
   const refs = parsed.references.slice(-MAX_REFERENCES).flatMap((r) => {
@@ -209,6 +214,7 @@ function bound(parsed: ParsedInbound) {
   return {
     attachments,
     truncated,
+    malformedHeaders: parsed.malformedHeaders === true || hidesFrom,
     rfcMessageId,
     inReplyTo,
     references: refs,
@@ -581,7 +587,7 @@ export const process = internalAction({
         headers: b.headers,
         contentHash: hash,
         truncated: b.truncated || derivedCut,
-        ...(parsed.malformedHeaders ? { malformedHeaders: true as const } : {}),
+        ...(b.malformedHeaders ? { malformedHeaders: true as const } : {}),
         ...(textFromHtml ? { textFromHtml: true as const } : {}),
         textStorageId,
         htmlStorageId,

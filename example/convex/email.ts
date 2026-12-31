@@ -115,7 +115,9 @@ export const route = internalMutation({
       tenantAdopted: message.tenantAdopted,
       at: Date.now(),
     });
-    return { handled: message.verdicts.dmarc === "pass" };
+    return {
+      handled: message.verdicts.dmarc === "pass" && !message.malformedHeaders,
+    };
   },
 });
 

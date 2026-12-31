@@ -58,8 +58,9 @@ type InComponent = {
   ) => Promise<T>;
 };
 
-function mime(replyTo: boolean): ArrayBuffer {
+function mime(replyTo: boolean, malformed: boolean): ArrayBuffer {
   const text =
+    (malformed ? "X-A: a\rFrom: eve@evil.test\r\n" : "") +
     "From: Customer <customer@example.net>\r\n" +
     (replyTo ? "Reply-To: Someone Else <else@example.net>\r\n" : "") +
     "To: support@example.com\r\n" +
@@ -75,13 +76,15 @@ function mime(replyTo: boolean): ArrayBuffer {
  * One received message, filed twice: `rowId` with no tenant (Ann's), and
  * `acmeRowId` in tenant acme (Bob's). Carol works for globex.
  */
-async function setup(opts: { replyTo?: boolean; dmarc?: "pass" } = {}) {
+async function setup(
+  opts: { replyTo?: boolean; dmarc?: "pass"; malformed?: true } = {},
+) {
   setAdapterForTesting("resend", createFakeAdapter());
   const t = convexTest(schema, modules);
   const component = register(t);
   // A received message, filed as the README's `fileInbound` would file it.
   await t.action(internal.readmeExamples.receiveFromRouter, {
-    mime: mime(opts.replyTo === true),
+    mime: mime(opts.replyTo === true, opts.malformed === true),
   });
   await t.finishAllScheduledFunctions(vi.runAllTimers);
   const inComponent = (t as unknown as InComponent).runInComponent;
@@ -278,6 +281,48 @@ describe("README samples: who may call them", () => {
       text: "On its way.",
     });
     expect((await view(id))?.to).toEqual(["customer@example.net"]);
+  });
+
+  test("replyInThread: nor is one on a mail with malformed headers", async () => {
+    const { rowId, view, ann } = await setup({
+      replyTo: true,
+      dmarc: "pass",
+      malformed: true,
+    });
+    const id = await ann.mutation(api.readmeExamples.replyInThread, {
+      rowId,
+      text: "On its way.",
+    });
+    expect((await view(id))?.to).toEqual(["customer@example.net"]);
+  });
+
+  test("routeInbound: takes no sender for proved whose headers are malformed", async () => {
+    const { t } = await setup();
+    const message = {
+      messageId: "m1",
+      provider: "ses" as const,
+      from: { address: "customer@example.net" },
+      to: [],
+      cc: [],
+      subject: "Re: Your ticket",
+      bodyByReference: false,
+      hasRemoteImages: false,
+      attachments: [],
+      verdicts: { dmarc: "pass" as const },
+      threadId: "t1",
+      parent: {
+        messageId: "m0",
+        threadId: "t1",
+        tags: { ticket: "1" },
+        senderWasRecipient: true,
+      },
+      headers: [],
+    };
+    const route = internal.readmeExamples.routeInbound;
+    expect(await t.mutation(route, message)).toEqual({ handled: true });
+    expect(
+      await t.mutation(route, { ...message, malformedHeaders: true }),
+    ).toMatchObject({ handled: false });
   });
 
   test("replyInThread: with a DMARC pass, the Reply-To is answered too", async () => {

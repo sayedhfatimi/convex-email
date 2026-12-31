@@ -1630,6 +1630,29 @@ describe("malformedHeaders", () => {
     expect(view).not.toHaveProperty("malformedHeaders");
   });
 
+  test.each([
+    ["past the limit", `${ANN}${"X-A: a\r\n".repeat(200)}${EVE}`],
+    [
+      "cut to fit",
+      `From: ann@example.test,${" bo@example.test,".repeat(600)} eve@evil.test\r\n`,
+    ],
+  ])(
+    "is set for a From %s, which the app doesn't get whole",
+    async (_, raw) => {
+      const s = await setup({ onInbound: true });
+      await receive(s, `${raw}\r\nhi\r\n`);
+      expect(last()).toMatchObject({ malformedHeaders: true, truncated: true });
+      expect(JSON.stringify(last().headers)).not.toContain("eve@evil.test");
+    },
+  );
+
+  test("is absent when only other headers are dropped", async () => {
+    const s = await setup({ onInbound: true });
+    await receive(s, `${ANN}${"X-A: a\r\n".repeat(300)}\r\nhi\r\n`);
+    expect(last().truncated).toBe(true);
+    expect(last()).not.toHaveProperty("malformedHeaders");
+  });
+
   test("a retry of an unhandled message says the same", async () => {
     const s = await setup({ onInbound: true });
     script.onInbound = () => ({ handled: false });

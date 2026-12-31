@@ -217,9 +217,9 @@ export const replyInThread = mutation({
     const id = await mail.send(ctx, {
       from: "Support <support@example.com>",
       // From the stored message, never from an argument. Its Reply-To only
-      // when DMARC vouched for the sender: otherwise anyone could set it.
+      // when the sender is proved: otherwise anyone could set it.
       to:
-        original.verdicts?.dmarc === "pass"
+        original.verdicts?.dmarc === "pass" && !original.malformedHeaders
           ? [...new Set([...original.replyTo, original.from])]
           : original.from,
       subject,
