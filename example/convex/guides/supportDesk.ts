@@ -209,7 +209,7 @@ export const fileSupportMail = internalMutation({
       ? m.parent.senderWasRecipient && m.parent.threadId === ticket.threadId
       : sender === ticket.customer;
     const verified = m.verdicts.dmarc === "pass" && fromCustomer;
-    if (await alreadyFiled(ctx, m, verified)) {
+    if (await alreadyFiled(ctx, ticket._id, m, verified)) {
       return { handled: true, note: "already on the ticket" };
     }
     await fileMessage(ctx, ticket._id, m, verified);
@@ -227,11 +227,13 @@ export const fileSupportMail = internalMutation({
 
 /**
  * Whether the same mail, delivered to another of your addresses by itself, is
- * filed. A verified copy is still filed after an unverified one: only a
- * verified message may change the ticket.
+ * on this ticket. One on another ticket doesn't count: with tenants of your
+ * own, that may be another customer's. A verified copy is still filed after an
+ * unverified one: only a verified message may change the ticket.
  */
 async function alreadyFiled(
   ctx: GenericMutationCtx<DataModel>,
+  ticketId: GenericId<"supportTickets">,
   m: InboundForApp,
   verified: boolean,
 ): Promise<boolean> {
@@ -239,6 +241,7 @@ async function alreadyFiled(
     const filed = await ctx.db
       .query("supportMessages")
       .withIndex("by_message", (q) => q.eq("messageId", copy))
+      .filter((q) => q.eq(q.field("ticketId"), ticketId))
       .first();
     if (filed && (filed.verified || !verified)) return true;
   }

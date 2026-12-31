@@ -181,7 +181,7 @@ export const fileSupportMail = internalMutation({
       ? m.parent.senderWasRecipient && m.parent.threadId === ticket.threadId
       : sender === ticket.customer;
     const verified = m.verdicts.dmarc === "pass" && fromCustomer;
-    if (await alreadyFiled(ctx, m, verified)) {
+    if (await alreadyFiled(ctx, ticket._id, m, verified)) {
       return { handled: true, note: "already on the ticket" };
     }
     await fileMessage(ctx, ticket._id, m, verified);
@@ -199,11 +199,13 @@ export const fileSupportMail = internalMutation({
 
 /**
  * Whether the same mail, delivered to another of your addresses by itself, is
- * filed. A verified copy is still filed after an unverified one: only a
- * verified message may change the ticket.
+ * on this ticket. One on another ticket doesn't count: with tenants of your
+ * own, that may be another customer's. A verified copy is still filed after an
+ * unverified one: only a verified message may change the ticket.
  */
 async function alreadyFiled(
   ctx: GenericMutationCtx<DataModel>,
+  ticketId: GenericId<"supportTickets">,
   m: InboundForApp,
   verified: boolean,
 ): Promise<boolean> {
@@ -211,6 +213,7 @@ async function alreadyFiled(
     const filed = await ctx.db
       .query("supportMessages")
       .withIndex("by_message", (q) => q.eq("messageId", copy))
+      .filter((q) => q.eq(q.field("ticketId"), ticketId))
       .first();
     if (filed && (filed.verified || !verified)) return true;
   }
@@ -244,7 +247,7 @@ What it does with each message:
 - **New thread, DMARC passed:** it opens a ticket.
 - **New thread, no DMARC pass** (any other verdict, such as `none` or `temperror`, or no verdict at all): it is held for a person, unhandled, with a `supportHeld` row in its tenant. Each run deletes the message's `supportHeld` row first, so the row goes once the message is handled.
 - **Follow-up on an existing ticket:** it is filed on the ticket. It reopens the ticket only when it is verified; otherwise it is filed as unverified and the ticket is left as it was.
-- **A mail that is already on the ticket:** nothing changes. A customer's server may deliver one mail to two of your addresses by itself (`support@` and `sales@`, say), and each delivery is a message of its own in the same thread, with the others in its `copies`. Without this check the mail is on the ticket twice, and the second could reopen a ticket an agent has just closed.
+- **A mail that is already on the ticket:** nothing changes. A customer's server may deliver one mail to two of your addresses by itself (`support@` and `sales@`, say), and each delivery is a message of its own in the same thread, with the others in its `copies`. Without this check the mail is on the ticket twice, and the second could reopen a ticket an agent has just closed. A copy on another ticket doesn't count: it can be another customer's (see [Auth and tenants](#auth-and-tenants)).
 
 `text` is stored with the message so your ticket view can show it without an action. A message whose text and HTML together are over 256 KiB arrives with `bodyByReference: true` and no `text`; read it with `messageBody` below. HTML-only mail has `text` derived from its HTML (`textFromHtml`).
 
@@ -356,7 +359,7 @@ Every public query, mutation and action below calls `requireStaff`. Being signed
 
 No tenant means the `tenant` in your `Email` options, on both sides: the component stores that default on every message that has no tenant of its own, and `listUnhandled` reads it when given none. So `requireStaff` fills the default in for a staff row with no tenant, and `requireTenant` does the same for a ticket's or a message's tenant before it compares them. Without that, a staff member with no tenant would see the tickets on a list but fail the check on each one. A single-tenant app with no default has no tenant anywhere, and the check passes.
 
-The tenant here is the one the component stored. With per-tenant webhook routes, or SES, that is the route's tenant. On one shared Resend account mounted with one account-level route, inbound mail arrives with no tenant (see [Tenants](../tenants.md)); an app that serves several customers from such an account works out the tenant from the recipient address in its own code instead.
+The tenant here is the one the component stored. With per-tenant webhook routes, or SES, that is the route's tenant. On one shared Resend account mounted with one account-level route, inbound mail arrives with no tenant (see [Tenants](../tenants.md)); an app that serves several customers from such an account works out the tenant from the recipient address in its own code instead. The component then takes a mail to two of those customers for one mail, and each one's message names the other's in `copies`. `alreadyFiled` looks at the customer's own ticket only, so each of them gets the mail.
 
 ## The agent's screens
 
