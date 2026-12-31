@@ -223,7 +223,10 @@ export default defineSchema({
       "providerId",
       "orphan",
     ])
-    /** `cleanup`'s purge: orphans by age (the implicit `_creationTime`). */
+    /**
+     * `cleanup`, for `purge` and `orphanedEventsOlderThanMs`: orphans by age
+     * (the implicit `_creationTime`).
+     */
     .index("by_orphan", ["orphan"]),
 
   /** Inbound mail, one row per provider notification (or raw hand-in). */
