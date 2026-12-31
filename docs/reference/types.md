@@ -357,7 +357,7 @@ What is known about an inbound message. A result that was not recorded is absent
 
 The package does not export `Verdict` or `ScanVerdict`. `Verdicts` is the type of `verdicts` in [`InboundForApp`](#inboundforapp) and [`MessageView`](#messageview), and of the `verdicts` argument of [`receiveRaw`](inbound.md#receiveraw).
 
-**Since:** 0.3.0 for `spam` and `virus`.
+**Since:** 0.3.0 for `spam` and `virus`. A validator or table schema of your own that lists the fields of `verdicts` has to take both as optional from that version. That includes the `returns` of a function that returns `verdicts` from [`get`](sending.md#get): without them it throws for every message that carries either. The fields to add are in [`onInbound`](hooks.md#oninbound), under _Since_.
 
 **See also:** [`InboundForApp`](#inboundforapp), [`MessageView`](#messageview).
 

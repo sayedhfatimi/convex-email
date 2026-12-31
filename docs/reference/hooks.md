@@ -120,7 +120,7 @@ When your mutation throws, the row also ends `unhandled`, and its `appNote` is t
 - With `resend` among the providers and `onInbound` set, the `resend.ownDomains` option is required. See [`resend`](email-client.md#resend).
 - The message can name Bcc'd addresses in `deliveredTo`. Show a tenant only its own mail.
 
-**Since:** 0.1.5 for `deliveredTo` and `parent.threadId` in the message. A hook with a hand-written validator has to list both from that version. 0.3.0 for `verdicts.spam` and `verdicts.virus`: from then on a hand-written validator has to take both as optional fields of `verdicts`, or the hook refuses mail that carries them and its row ends `unhandled`. Use `args: vInboundForApp`, or add `spam` and `virus`, each `v.optional(v.union(v.literal("pass"), v.literal("fail"), v.literal("gray"), v.literal("processing_failed")))`. A hook that stores `verdicts` in a table with a schema must add them there too.
+**Since:** 0.1.5 for `deliveredTo` and `parent.threadId` in the message. A hook with a hand-written validator has to list both from that version. 0.3.0 for `verdicts.spam` and `verdicts.virus`: from then on a hand-written validator has to take both as optional fields of `verdicts`, or the hook refuses mail that carries them and its row ends `unhandled`. Use `args: vInboundForApp`, or add `spam` and `virus`, each `v.optional(v.union(v.literal("pass"), v.literal("fail"), v.literal("gray"), v.literal("processing_failed")))`. A hook that stores `verdicts` in a table with a schema must add them there too, and so must a function of yours that returns `verdicts` from [`get`](sending.md#get) under its own `returns` validator: without them it throws for every message that carries either.
 
 **Example:**
 
