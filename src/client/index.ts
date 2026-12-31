@@ -53,7 +53,14 @@ export type AttachmentId = string;
 export type InboundId = string;
 
 type Verdict = NonNullable<InboundForApp["verdicts"]["spf"]>;
-export type Verdicts = { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict };
+type ScanVerdict = NonNullable<InboundForApp["verdicts"]["spam"]>;
+export type Verdicts = {
+  spf?: Verdict;
+  dkim?: Verdict;
+  dmarc?: Verdict;
+  spam?: ScanVerdict;
+  virus?: ScanVerdict;
+};
 
 export type MessageView = NonNullable<
   FunctionReturnType<ComponentApi["queries"]["get"]>

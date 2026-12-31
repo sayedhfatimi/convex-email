@@ -20,11 +20,13 @@ import type {
   ProviderName,
   ResendCredentials,
   RuntimeConfig,
+  ScanVerdict,
   SendResult,
   SesCredentials,
   Stream,
   UnsubscribeCredentials,
   UnsubscribeForApp,
+  Verdicts,
   VerifyResult,
   WebhookRequest,
 } from "./types.js";
@@ -46,12 +48,14 @@ import {
   type vProviderName,
   type vResendCredentials,
   vRuntimeConfig,
+  type vScanVerdict,
   vSendResult,
   vSesCredentials,
   type vStream,
   type vUnsubscribeCredentials,
   type vUnsubscribeForApp,
   type vVerdict,
+  vVerdicts,
   vVerifyResult,
   vWebhookRequest,
 } from "./validators.js";
@@ -69,6 +73,8 @@ type _TypeChecks = [
   Expect<Equal<Infer<typeof vCredentialPurpose>, CredentialPurpose>>,
   Expect<Equal<Infer<typeof vEventType>, EventType>>,
   Expect<Equal<Infer<typeof vVerdict>, Verdict>>,
+  Expect<Equal<Infer<typeof vScanVerdict>, ScanVerdict>>,
+  Expect<Equal<Infer<typeof vVerdicts>, Verdicts>>,
   Expect<Equal<Infer<typeof vResendCredentials>, ResendCredentials>>,
   Expect<Equal<Infer<typeof vSesCredentials>, SesCredentials>>,
   Expect<Equal<Infer<typeof vUnsubscribeCredentials>, UnsubscribeCredentials>>,
@@ -180,6 +186,16 @@ describe("validators", () => {
         location: { kind: "s3", bucket: "b" },
       }),
     ).toBe(false);
+  });
+
+  it("takes scan results in their own vocabulary only", () => {
+    expect(
+      validate(vVerdicts, { spam: "gray", virus: "processing_failed" }),
+    ).toBe(true);
+    expect(validate(vVerdicts, {})).toBe(true);
+    expect(validate(vVerdicts, { spam: "neutral" })).toBe(false);
+    expect(validate(vVerdicts, { virus: "disabled" })).toBe(false);
+    expect(validate(vVerdicts, { spf: "gray" })).toBe(false);
   });
 
   it("validates capabilities and ses credentials", () => {

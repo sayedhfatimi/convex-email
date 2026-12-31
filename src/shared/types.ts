@@ -138,6 +138,21 @@ export type VerifyResult =
   | { ok: true; handled: true; status: number }
   | { ok: false; status: 401 | 400; reason: string };
 
+/**
+ * A provider's spam or virus scan. `gray`: scanned, but the provider could not
+ * tell. `processing_failed`: it could not scan the message.
+ */
+export type ScanVerdict = "pass" | "fail" | "gray" | "processing_failed";
+
+/** What is known about an inbound message; a result nobody reported is absent. */
+export type Verdicts = {
+  spf?: Verdict;
+  dkim?: Verdict;
+  dmarc?: Verdict;
+  spam?: ScanVerdict;
+  virus?: ScanVerdict;
+};
+
 export type InboundNotification = {
   providerId: string;
   /**
@@ -150,7 +165,7 @@ export type InboundNotification = {
   location:
     | { kind: "resend"; emailId: string }
     | { kind: "s3"; bucket: string; key: string };
-  verdicts?: Partial<Record<"spf" | "dkim" | "dmarc", Verdict>>;
+  verdicts?: Verdicts;
 };
 
 export type ParsedWebhook = {
@@ -192,7 +207,7 @@ export type ParsedInbound = {
    * API). They rank with a notification's verdicts: above any
    * Authentication-Results header.
    */
-  verdicts?: Partial<Record<"spf" | "dkim" | "dmarc", Verdict>>;
+  verdicts?: Verdicts;
 };
 
 /** What the app's `onInbound` handler receives for each stored inbound message. */
@@ -229,7 +244,7 @@ export type InboundForApp = {
     contentType: string;
     size: number;
   }[];
-  verdicts: { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict };
+  verdicts: Verdicts;
   threadId: string;
   /** True when sender-controlled content was cut to fit storage limits. */
   truncated?: boolean;
