@@ -1,6 +1,10 @@
-import { vOnCompleteArgs, Workpool } from "@convex-dev/workpool";
+import {
+  NonRetryableError,
+  vOnCompleteArgs,
+  Workpool,
+} from "@convex-dev/workpool";
 import type { FunctionReference } from "convex/server";
-import { getConvexSize, v } from "convex/values";
+import { ConvexError, getConvexSize, v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
 import { normalizeAddress } from "../shared/address.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
@@ -69,7 +73,9 @@ const MAX_COPIES = 500;
 const MAX_COPIES_BYTES = 8 * 1024 * 1024;
 /**
  * What `onInbound` is told of them. The bytes are few because they come out of
- * the app's own transaction.
+ * the app's own transaction. So does one level of nested calls, because only a
+ * mutation around the hook (`callHandler`) can read them in its transaction:
+ * Convex lets the hook nest six deep, and seven when the queue calls it itself.
  */
 const MAX_NAMED_COPIES = 50;
 const MAX_NAMED_COPIES_BYTES = 4 * 1024 * 1024;
@@ -975,6 +981,11 @@ async function route(
  * two deliveries handled at the same moment, whichever commits last has seen
  * the other, and what the app did with it. The mail's identity comes as
  * arguments, because the message may have been purged since.
+ *
+ * Convex would put one more `Uncaught Error: ` before the message of most
+ * errors that pass through here, its own refusals (a timeout, arguments the
+ * handler doesn't take) among them. The message becomes the row's note, so it
+ * goes to the queue as data, which Convex leaves as it is.
  */
 export const callHandler = internalMutation({
   args: {
@@ -998,15 +1009,20 @@ export const callHandler = internalMutation({
       },
       forApp.messageId,
     );
-    return await ctx.runMutation(
-      handler as unknown as FunctionReference<
-        "mutation",
-        "internal",
-        InboundForApp,
-        unknown
-      >,
-      copies.length > 0 ? { ...forApp, copies } : forApp,
-    );
+    try {
+      return await ctx.runMutation(
+        handler as unknown as FunctionReference<
+          "mutation",
+          "internal",
+          InboundForApp,
+          unknown
+        >,
+        copies.length > 0 ? { ...forApp, copies } : forApp,
+      );
+    } catch (e) {
+      if (e instanceof ConvexError) throw e;
+      throw new NonRetryableError(errorText(e));
+    }
   },
 });
 

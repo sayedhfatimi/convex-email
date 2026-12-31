@@ -1,6 +1,12 @@
 /// <reference types="vite/client" />
 import { readFileSync } from "node:fs";
-import { createFunctionHandle, makeFunctionReference } from "convex/server";
+import { isNonRetryableError } from "@convex-dev/workpool";
+import {
+  createFunctionHandle,
+  type FunctionReference,
+  makeFunctionReference,
+} from "convex/server";
+import { ConvexError } from "convex/values";
 import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import appSchema from "../../test/app/schema.js";
@@ -686,6 +692,40 @@ describe("inbound pipeline", () => {
     expect(row?.appNote).toContain("handler broke at [url]");
     expect(row?.appNote).not.toContain("\n");
     expect(row?.appNote).not.toContain("token=abc");
+  });
+
+  test("a handler failure leaves its call with the message as data", async () => {
+    // Convex puts `Uncaught Error: ` before the message of an error that
+    // leaves a function, the test runtime does not. Its own refusals came
+    // without it when the queue called the handler itself, so the call passes
+    // the message on as data, which stays as it is.
+    const s = await setup({ onInbound: true });
+    await s.notify(note());
+    // Internal, so not among the references an app has.
+    const { callHandler } = s.email.inbound as unknown as {
+      callHandler: FunctionReference<"mutation", "internal">;
+    };
+    const call = () =>
+      s.t.mutation(callHandler, {
+        handler: s.config.onInboundHandle,
+        forApp: last(),
+        rfcMessageId: "<m1@example.com>",
+        contentHash: "hash",
+      });
+    const refusal = "Function execution timed out (maximum duration: 1s)";
+    script.onInbound = () => {
+      throw new Error(refusal);
+    };
+    const refused = await call().catch((e: unknown) => e);
+    expect(isNonRetryableError(refused)).toBe(true);
+    expect(refused).toMatchObject({ data: { message: refusal } });
+    // The app's own ConvexError passes as it is.
+    script.onInbound = () => {
+      throw new ConvexError({ code: "nope" });
+    };
+    const thrown = await call().catch((e: unknown) => e);
+    expect(isNonRetryableError(thrown)).toBe(false);
+    expect(thrown).toMatchObject({ data: { code: "nope" } });
   });
 
   test("unhandled is kept: a throwing handler, then retry calls it again", async () => {
@@ -2592,6 +2632,32 @@ describe("one mail delivered more than once", () => {
       await store(s, message, row, 60);
       await s.deliver("ses2", B);
       expect(last().copies).toEqual((await ids(s)).slice(0, 50));
+    });
+
+    test("those past the first 500 messages of the Message-ID are not", async () => {
+      const s = await received({ transactionLimits: true });
+      await s.deliver("ses1", A);
+      const [message] = await s.messages();
+      const [row] = await s.rows();
+      if (!message || !row) throw new Error("not stored");
+      await store(s, { ...message, contentHash: "another" }, row, 498);
+      await store(s, message, row, 3);
+      await s.deliver("ses2", B);
+      const all = await ids(s);
+      expect(last().copies).toEqual([all[0], all[499]]);
+    });
+
+    test("nor those past the first 4 MiB of them", async () => {
+      const s = await received({ transactionLimits: true });
+      await s.deliver("ses1", A);
+      const [message] = await s.messages();
+      const [row] = await s.rows();
+      if (!message || !row) throw new Error("not stored");
+      const headers = [{ name: "X-Big", value: "x".repeat(800_000) }];
+      await store(s, { ...message, headers }, row, 8);
+      await s.deliver("ses2", B);
+      // The sixth of the large ones passes the limit.
+      expect(last().copies).toEqual((await ids(s)).slice(0, 7));
     });
   });
 
