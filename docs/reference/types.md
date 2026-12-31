@@ -162,6 +162,7 @@ A message with its attachments and delivery events, as returned by [`get`](sendi
 - `htmlUrl` and `textUrl` (`string | null`): Convex storage URLs for the bodies (treat them as secrets, see [`get`](sending.md#get)), `null` when the body was not stored or has been removed by `cleanup`.
 - `bodiesPurged` (`boolean`): `true` once `cleanup` has removed the bodies.
 - `truncated` (`boolean`).
+- `malformedHeaders` (`true`), optional: inbound only; the header block isn't written as the standard says, so don't take the sender for proved. Absent when nothing was found, for mail stored before 0.3.0, and always for Resend. See [Malformed headers](../inbound.md).
 - `textFromHtml` (`boolean`): inbound only; the text was derived from the HTML because the sender sent no text part.
 - `forwardOf` ([`MessageId`](#messageid)), optional: outbound only; the inbound message this forwards.
 - `deliveryAmbiguous` (`boolean`): outbound only; an attempt got no provider answer, or its delivery job ended without a recorded outcome, so the message may have been delivered.
@@ -169,6 +170,8 @@ A message with its attachments and delivery events, as returned by [`get`](sendi
 - `attachments`: an array of `{ id, filename, contentType, size, contentId?, disposition }`. `id` is an [`AttachmentId`](#attachmentid), `size` is in bytes and `disposition` is `"attachment"` or `"inline"`.
 - `events`: an array of `{ type, bounceType?, at, detail? }`, oldest first. `type` is an [`EventType`](#eventtype), `bounceType` is `"hard"`, `"soft"` or `"undetermined"`, and `at` is epoch milliseconds.
 - `createdAt` and `updatedAt` (`number`): epoch milliseconds.
+
+**Since:** `malformedHeaders` since 0.3.0. The `returns` of a function of yours that returns the whole view has to take it as optional from that version: without it, the function throws for every message that carries it.
 
 **See also:** [`get`](sending.md#get), [`MessageStatus`](#messagestatus), [`EventType`](#eventtype).
 
@@ -270,6 +273,14 @@ export type InboundForApp = {
   /** True when sender-controlled content was cut to fit storage limits. */
   truncated?: boolean;
   /**
+   * Set when the message's own header block isn't written as the standard
+   * says, so another program may have read other headers in it, another `From`
+   * too, than you get here: don't take the sender for proved. Absent when
+   * nothing was found, for mail stored before 0.3.0, and always for Resend,
+   * which doesn't hand over the raw headers.
+   */
+  malformedHeaders?: true;
+  /**
    * Set when the message arrived with no tenant (an account-level route and
    * no default tenant) and took `tenant` from the outbound message it
    * answers, because the sender was one of that message's recipients.
@@ -296,7 +307,7 @@ export type InboundForApp = {
 
 What your `onInbound` handler receives for each stored inbound message. Declare the handler's `args` as [`vInboundForApp`](#vinboundforapp).
 
-**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies` since 0.3.0.
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies` and `malformedHeaders` since 0.3.0.
 
 **See also:** [`onInbound`](hooks.md#oninbound), [`vInboundForApp`](#vinboundforapp), [`Verdicts`](#verdicts).
 
@@ -511,7 +522,7 @@ The id of an inbound row, as a string. Returned by [`receiveRaw`](inbound.md#rec
 
 A Convex validator (`v.object`) with exactly the fields of [`InboundForApp`](#inboundforapp). Use it as the `args` of your `onInbound` mutation.
 
-**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies` since 0.3.0.
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies` and `malformedHeaders` since 0.3.0.
 
 **See also:** [`InboundForApp`](#inboundforapp), [`onInbound`](hooks.md#oninbound).
 
