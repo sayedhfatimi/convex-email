@@ -221,6 +221,43 @@ describe("support-desk guide: fileSupportMail", () => {
     const ticket = await t.run(async (ctx) => await ctx.db.get(victim));
     expect(ticket).toMatchObject({ status: "open", latestFromCustomer: "m2" });
   });
+
+  test("with tenants of the app's own, each customer's ticket gets the mail", async () => {
+    // As in an app that serves several customers from one shared account: the
+    // component knows no tenant, so `copies` crosses them, and the app's own
+    // tenant, from `deliveredTo`, stands in for `m.tenant`.
+    const { t } = await twoTickets();
+    const from = (tenant: string, messageId: string, ...copies: string[]) =>
+      arrive(t, messageId, { tenant, threadId: "shared", copies });
+    await from("acme", "m1");
+    await from("other", "m2", "m1");
+    // Each has a ticket on the thread now, and the customer writes again.
+    await from("acme", "m3");
+    expect(await from("other", "m4", "m3")).toEqual({ handled: true });
+    // One delivery for both is filed for each, and is a copy to each.
+    await from("acme", "m5");
+    await from("other", "m5");
+    for (const tenant of ["acme", "other"]) {
+      expect(await from(tenant, "m6", "m5")).toEqual({
+        handled: true,
+        note: "already on the ticket",
+      });
+    }
+    const messages = await t.run(async (ctx) => {
+      const tickets = await ctx.db.query("supportTickets").collect();
+      const all = await ctx.db.query("supportMessages").collect();
+      return ["acme", "other"].map((tenant) => {
+        const ticket = tickets.find((row) => row.tenant === tenant);
+        return all
+          .filter((m) => m.ticketId === ticket?._id)
+          .map((m) => m.messageId);
+      });
+    });
+    expect(messages).toEqual([
+      ["m1", "m3", "m5"],
+      ["m2", "m4", "m5"],
+    ]);
+  });
 });
 
 describe("support-desk guide: who may work tickets", () => {
