@@ -272,6 +272,26 @@ describe("Email", () => {
     ).toEqual({ purged: true });
   });
 
+  test("cleanup passes orphanedEventsOlderThanMs", async () => {
+    const t = convexTest(appSchema, appModules);
+    const mail = new Email(register(t), {
+      providers: ["resend"],
+      sendVia: "resend",
+      credentials,
+    });
+    expect(
+      await t.run(async (ctx) =>
+        mail.cleanup(ctx, { olderThanMs: 0, orphanedEventsOlderThanMs: 0 }),
+      ),
+    ).toEqual({ removed: 0, more: false });
+    // Only the component checks the value, so a refusal proves it arrived.
+    await expect(
+      t.run(async (ctx) =>
+        mail.cleanup(ctx, { olderThanMs: 0, orphanedEventsOlderThanMs: -1 }),
+      ),
+    ).rejects.toThrow("orphanedEventsOlderThanMs");
+  });
+
   test("purgeMessage passes the default tenant", async () => {
     vi.useFakeTimers();
     const t = convexTest(appSchema, appModules);

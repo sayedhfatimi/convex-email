@@ -55,12 +55,19 @@ async function setup() {
   };
   const inComponent = <T>(f: (ctx: Ctx) => Promise<T>) =>
     (t as unknown as InComponent).runInComponent("email", f);
-  const cleanup = (olderThanMs: number, purge?: boolean) =>
+  const cleanup = (
+    olderThanMs: number,
+    purge?: boolean,
+    orphanedEventsOlderThanMs?: number,
+  ) =>
     t.run(async (ctx) =>
-      ctx.runMutation(
-        email.cleanup.run,
-        purge === undefined ? { olderThanMs } : { olderThanMs, purge },
-      ),
+      ctx.runMutation(email.cleanup.run, {
+        olderThanMs,
+        ...(purge === undefined ? {} : { purge }),
+        ...(orphanedEventsOlderThanMs === undefined
+          ? {}
+          : { orphanedEventsOlderThanMs }),
+      }),
     );
   return { t, email, config, inComponent, cleanup };
 }
@@ -854,6 +861,190 @@ describe("cleanup.run", () => {
       expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
       expect(await rows(inComponent, "messages")).toHaveLength(0);
       expect(await rows(inComponent, "events")).toHaveLength(0);
+    });
+
+    describe("orphanedEventsOlderThanMs", () => {
+      const YEAR = 365 * DAY;
+      const insertOrphans = (inComponent: InComponentFn, count: number) =>
+        inComponent(async (ctx) => {
+          for (let i = 0; i < count; i++) {
+            await ctx.db.insert("events", orphan(`o${i}`));
+          }
+        });
+
+      test("an orphan event past its own age goes while an old message stays", async () => {
+        const { inComponent, cleanup } = await setup();
+        const id = await inComponent(async (ctx) => {
+          const id = await insertMessage(ctx, { status: "delivered" }, true);
+          await ctx.db.insert("events", event(id));
+          await ctx.db.insert("events", orphan("gone"));
+          return id;
+        });
+        vi.advanceTimersByTime(2 * DAY);
+        expect(await cleanup(YEAR, undefined, DAY)).toEqual({
+          removed: 0,
+          more: false,
+        });
+        expect(await ids(inComponent, "messages")).toEqual([id]);
+        expect(await files(inComponent)).toBe(1);
+        // The message keeps its own event, just as old as the orphan.
+        expect(
+          (await rows(inComponent, "events")).map((r) => r.messageId),
+        ).toEqual([id]);
+      });
+
+      test("without the option nothing changes", async () => {
+        const { inComponent, cleanup } = await setup();
+        await insertOrphans(inComponent, 1);
+        vi.advanceTimersByTime(2 * DAY);
+        expect(await cleanup(DAY)).toEqual({ removed: 0, more: false });
+        expect(await cleanup(YEAR, true)).toEqual({ removed: 0, more: false });
+        expect(await rows(inComponent, "events")).toHaveLength(1);
+        expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
+        expect(await rows(inComponent, "events")).toHaveLength(0);
+      });
+
+      test("an orphan too young stays", async () => {
+        const { inComponent, cleanup } = await setup();
+        await insertOrphans(inComponent, 1);
+        vi.advanceTimersByTime(DAY / 2);
+        expect(await cleanup(0, undefined, DAY)).toEqual({
+          removed: 0,
+          more: false,
+        });
+        expect(await rows(inComponent, "events")).toHaveLength(1);
+      });
+
+      test("with purge the shorter of the two ages applies to orphans", async () => {
+        const { inComponent, cleanup } = await setup();
+        await insertOrphans(inComponent, 1);
+        vi.advanceTimersByTime(2 * DAY);
+        expect(await cleanup(DAY, true, YEAR)).toEqual({
+          removed: 0,
+          more: false,
+        });
+        expect(await rows(inComponent, "events")).toHaveLength(0);
+
+        await insertOrphans(inComponent, 1);
+        vi.advanceTimersByTime(2 * DAY);
+        expect(await cleanup(YEAR, true, DAY)).toEqual({
+          removed: 0,
+          more: false,
+        });
+        expect(await rows(inComponent, "events")).toHaveLength(0);
+      });
+
+      test("orphans of every tenant go", async () => {
+        const { inComponent, cleanup } = await setup();
+        await inComponent(async (ctx) => {
+          await ctx.db.insert("events", { ...orphan("a"), tenant: "t1" });
+          await ctx.db.insert("events", { ...orphan("b"), tenant: "t2" });
+          await ctx.db.insert("events", orphan("c"));
+        });
+        vi.advanceTimersByTime(2 * DAY);
+        expect(await cleanup(YEAR, undefined, DAY)).toEqual({
+          removed: 0,
+          more: false,
+        });
+        expect(await rows(inComponent, "events")).toHaveLength(0);
+      });
+
+      test("more is true while old orphans remain, and false once they are gone", async () => {
+        const { inComponent, cleanup } = await setup();
+        await insertOrphans(inComponent, 2000);
+        vi.advanceTimersByTime(2 * DAY);
+        await insertOrphans(inComponent, 1);
+        expect(await cleanup(YEAR, undefined, DAY)).toEqual({
+          removed: 0,
+          more: true,
+        });
+        expect(await rows(inComponent, "events")).toHaveLength(1001);
+        // Exactly one call's worth is left: nothing old remains after it.
+        expect(await cleanup(YEAR, undefined, DAY)).toEqual({
+          removed: 0,
+          more: false,
+        });
+        expect(await rows(inComponent, "events")).toHaveLength(1);
+      });
+
+      test("old orphans go even when the messages spend the whole budget", async () => {
+        const { inComponent, cleanup } = await setup();
+        await inComponent(async (ctx) => {
+          for (let i = 0; i < 201; i++) {
+            await insertMessage(ctx, { status: "sent" });
+          }
+        });
+        await insertOrphans(inComponent, 1);
+        vi.advanceTimersByTime(2 * DAY);
+        expect(await cleanup(DAY, undefined, DAY)).toEqual({
+          removed: 0,
+          more: true,
+        });
+        expect(await rows(inComponent, "events")).toHaveLength(0);
+      });
+
+      test("orphans and a purge share the event budget, and the calls end", async () => {
+        const { inComponent, cleanup } = await setup();
+        await inComponent(async (ctx) => {
+          const id = await insertMessage(ctx, {
+            status: "sent",
+            bodiesPurgedAt: 1,
+          });
+          for (let i = 0; i < 600; i++) {
+            await ctx.db.insert("events", event(id));
+          }
+        });
+        await insertOrphans(inComponent, 1000);
+        vi.advanceTimersByTime(2 * DAY);
+        // The orphans take the whole budget; the message waits, untouched.
+        expect(await cleanup(DAY, true, DAY)).toEqual({
+          removed: 0,
+          more: true,
+        });
+        expect(await rows(inComponent, "messages")).toHaveLength(1);
+        expect(await rows(inComponent, "events")).toHaveLength(600);
+        expect(await cleanup(DAY, true, DAY)).toEqual({
+          removed: 0,
+          more: false,
+        });
+        expect(await rows(inComponent, "messages")).toHaveLength(0);
+        expect(await rows(inComponent, "events")).toHaveLength(0);
+      });
+
+      test("an early event reaches its message when the age is longer than the wait, and is lost when it is not", async () => {
+        for (const [age, status] of [
+          [DAY, "delivered"],
+          [0, "sent"],
+        ] as const) {
+          const { inComponent, cleanup, enqueue, drain, message } =
+            await sending();
+          const a = await enqueue();
+          // Stored before the send has recorded its provider id.
+          await inComponent((ctx) =>
+            ctx.db.insert("events", { ...orphan("fake-1"), recipients: [] }),
+          );
+          // Moves the clock without starting the queued send.
+          vi.setSystemTime(Date.now() + 1000);
+          await cleanup(YEAR, undefined, age);
+          await drain();
+          expect(await message(a)).toMatchObject({
+            providerId: "fake-1",
+            status,
+          });
+        }
+      });
+
+      test("an age that is not a non-negative number is refused", async () => {
+        const { inComponent, cleanup } = await setup();
+        await insertOrphans(inComponent, 1);
+        vi.advanceTimersByTime(2 * DAY);
+        for (const age of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+          await expect(cleanup(DAY, true, age)).rejects.toThrow(
+            "orphanedEventsOlderThanMs must be a non-negative number",
+          );
+        }
+        expect(await rows(inComponent, "events")).toHaveLength(1);
+      });
     });
   });
   describe("shared attachment blobs", () => {

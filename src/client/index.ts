@@ -694,11 +694,19 @@ export class Email {
    * outbound messages in a final status not updated since the cut-off (with
    * their events), handled inbound mail, and orphan events; never `queued`
    * or `sending` messages, unhandled or failed inbound mail, suppressions or
-   * unsubscribes. Global and bounded per call: call it again while `more`.
+   * unsubscribes. With `orphanedEventsOlderThanMs`, orphan events (delivery
+   * events that match no message) older than that go too, whatever the other
+   * two say; use a day or more, because an event that arrives before its send
+   * is recorded waits as an orphan. Global and bounded per call: call it
+   * again while `more`.
    */
   async cleanup(
     ctx: RunMutationCtx,
-    a: { olderThanMs: number; purge?: boolean },
+    a: {
+      olderThanMs: number;
+      purge?: boolean;
+      orphanedEventsOlderThanMs?: number;
+    },
   ): Promise<{ removed: number; more: boolean }> {
     return await asMutation(ctx).runMutation(this.component.cleanup.run, a);
   }

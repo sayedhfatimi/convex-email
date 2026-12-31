@@ -5,7 +5,7 @@ Remove old bodies, attachment files and rows with [`cleanup`](#cleanup), or one 
 ## `cleanup`
 
 ```ts
-cleanup(ctx: MutationCtx | ActionCtx, a: { olderThanMs: number; purge?: boolean }): Promise<{ removed: number; more: boolean }>;
+cleanup(ctx: MutationCtx | ActionCtx, a: { olderThanMs: number; purge?: boolean; orphanedEventsOlderThanMs?: number }): Promise<{ removed: number; more: boolean }>;
 ```
 
 Remove stored bodies and attachment files older than a cut-off, and with `purge: true` the rows too. It works from a mutation or an action. It covers the whole component, every tenant together, and does a bounded amount of work per call, so call it again while it reports `more`.
@@ -16,6 +16,7 @@ Remove stored bodies and attachment files older than a cut-off, and with `purge:
 - `a` (object), required:
   - `olderThanMs` (`number`), required. An age in milliseconds, zero or more. The cut-off is the time of the call minus this value.
   - `purge` (`boolean`), optional. Defaults to `false`. With `true`, rows are deleted as well as files.
+  - `orphanedEventsOlderThanMs` (`number`), optional. An age in milliseconds, zero or more. Delivery events that match no message (orphans) are deleted once they were stored longer ago than this, whatever `olderThanMs` and `purge` are. Use a day (`24 * 60 * 60 * 1000`) or more; see Behaviour. Without it, only `purge` deletes orphans.
 
 **Returns:** `Promise<{ removed: number; more: boolean }>`.
 
@@ -25,19 +26,22 @@ Remove stored bodies and attachment files older than a cut-off, and with `purge:
 **Errors:**
 
 - `olderThanMs must be a non-negative number`: `olderThanMs` is negative, `NaN` or infinite.
+- `orphanedEventsOlderThanMs must be a non-negative number`: the same, for `orphanedEventsOlderThanMs`.
 
 **Behaviour:**
 
 - Without `purge`, files go and rows stay. For outbound messages in a final status (`test`, `suppressed`, `sent`, `delivery_delayed`, `delivered`, `bounced`, `complained`, `failed`, `rejected`) created before the cut-off, the stored bodies and the attachment rows and files are deleted. The message row and its events stay, and the message's `bodiesPurged` becomes `true`. For inbound mail whose row is `handled` and created before the cut-off, the message's bodies and attachments are deleted in the same way and its kept raw MIME goes too. Attachments never linked to a message and created before the cut-off are deleted.
 - With `purge: true`, the rows go as well: outbound messages in a final status whose last update is before the cut-off, with their events and attachments; handled inbound rows created before the cut-off, with the message each one stored; and events that match no message (orphans).
+- With `orphanedEventsOlderThanMs`, orphans past that age go first in each call, before any message, so a backlog of messages never holds them back. Messages and the events that belong to them are not affected. With `purge: true` as well, an orphan goes at the shorter of the two ages.
+- An event that arrives before its send is recorded waits as an orphan too, and nothing but its age tells it from the others. If it is deleted first, it is lost: the message's status misses it, a bounce or complaint suppresses nobody, and [`onEvent`](hooks.md#onevent) is not called. The wait is normally seconds, but it lasts through the delivery's retries, and on Resend a [`retrySend`](sending.md#retrysend) within 24 hours can still claim events of the first attempt. That is why a day is the shortest safe age, for `purge` as well.
 - Never touched, with or without `purge`: messages that are `queued` or `sending`, inbound rows that are `received`, `fetched`, `unhandled` or `failed`, suppressions and unsubscribes.
 - A file that an attachment of another message still uses is kept; the file is deleted with the last row that uses it.
-- Limits per call: 200 messages, 1000 attachment rows and 1000 events, across all passes. A call that hits a limit returns `more: true`.
+- Limits per call: 200 messages, 1000 attachment rows and 1000 events (a purged message's and orphans together), across all passes. A call that hits a limit returns `more: true`.
 - Costs of `purge: true`: a reply to a purged message no longer joins its thread, a purged inbound row no longer de-duplicates a redelivered notification, and the `idempotencyKey` of a purged message can be used again. Keep your own copy of the events you need; see [Keep a delivery audit trail](../guides/audit-trail.md).
 - A forward of an inbound message whose body `cleanup` removed is refused by [`forward`](sending.md#forward) with `forward: the original's body was removed by cleanup`, and a [`get`](sending.md#get) for a cleaned message returns `null` for its body URLs.
 - The component does not schedule `cleanup`. Call it from your own cron job, for example once a day.
 
-**Since:** the `purge` parameter since 0.1.2.
+**Since:** the `purge` parameter since 0.1.2, `orphanedEventsOlderThanMs` since 0.3.0.
 
 **Example:**
 
@@ -93,7 +97,7 @@ Remove any one stored message now, sent or received. It works from a mutation or
 - A received message's id, or its inbound row's id, does exactly what [`purgeInbound`](inbound.md#purgeinbound) does, tombstones included.
 - Once a sent message is gone, a reply to it no longer finds it. An inbound reply gets no `parent`, does not adopt its tenant and may not join its thread. A [`send`](sending.md#send) with its component id as `inReplyTo` throws `inReplyTo: no such message`: leave `inReplyTo` out and the message is sent in a thread of its own.
 - Its `idempotencyKey` can be used again: a `send` that repeats the key sends again.
-- An event that arrives after its message was purged matches no message. It is stored as an orphan, never reaches [`onEvent`](hooks.md#onevent), and may hold the recipient's address, until `cleanup` with `purge: true` deletes it.
+- An event that arrives after its message was purged matches no message. It is stored as an orphan, never reaches [`onEvent`](hooks.md#onevent), and may hold the recipient's address, until [`cleanup`](#cleanup) deletes it: with `orphanedEventsOlderThanMs` once it is older than that, or with `purge: true` once it is older than `olderThanMs`.
 - Suppressions and unsubscribes stay, and the provider's own copy is not touched.
 - The component cannot tell who is asking. Authorize the caller before you call it.
 
