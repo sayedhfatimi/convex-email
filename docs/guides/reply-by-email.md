@@ -54,7 +54,9 @@ export const issueComments = defineTable({
   body: v.string(),
   messageId: v.optional(v.string()), // the reply it came from, if by email
   at: v.number(),
-}).index("by_issue", ["issueId", "at"]);
+})
+  .index("by_issue", ["issueId", "at"])
+  .index("by_message", ["messageId"]);
 ```
 
 ## Who may comment
@@ -282,6 +284,14 @@ export const postReply = internalMutation({
     }
     const body = commentBody(replyText(m.text));
     if (body === null) return ignore("empty or too long");
+    // The same reply, delivered to another of your addresses by itself.
+    for (const copy of m.copies ?? []) {
+      const posted = await ctx.db
+        .query("issueComments")
+        .withIndex("by_message", (q) => q.eq("messageId", copy))
+        .first();
+      if (posted) return ignore("already posted");
+    }
     await postComment(ctx, issue, user, body, m.messageId);
     return { handled: true };
   },
@@ -315,6 +325,7 @@ The checks, in order, and why each one is there:
 - **The user's current address.** The notification went to the address the user had when it was sent. If they have changed it since, whoever now holds the old address could otherwise still post as them. The comparison expects `users.email` to be a bare address, without a display name; both sides are lower-cased.
 - **The issue's tenant.** A reply is in the tenant of the notification it answers, so it must match the issue's. An issue stored without a tenant is in the `tenant` set in your `Email` options (`mail.options.tenant`, `undefined` when you set none), as the component treats a send without one, so that is what the reply's tenant is compared with.
 - **The same rule as the app:** the issue may have been locked, or the user removed from it, since the notification went out.
+- **Not posted before.** The sender's server may deliver one reply to two of your addresses by itself, for example when the person also copies in your support address. Each delivery is a message of its own with the same `parent`, so without this check the comment is posted, and everybody notified, twice. `copies` names the other deliveries; it comes after the other checks, and looks for a comment rather than for a copy, so that a reply is still posted when an earlier copy was not.
 
 A DMARC pass authenticates the domain, not the mailbox: it does not stop a domain that lets its own users send as each other. A domain with no DMARC record never gets a pass, so its users' replies are ignored; tell them to comment in the app. If the component recorded no verdicts for a message (see Verdicts in [Inbound mail](../inbound.md)), it never gets a pass either.
 
@@ -384,7 +395,7 @@ Mail from clients that send only HTML arrives with `text` derived from the HTML 
 
 A message whose text and HTML together are over 256 KiB arrives with `bodyByReference: true` and no `text`. A reply that large is almost always a long quoted thread or pasted content, so `postReply` ignores it.
 
-To post it anyway, read it in an action. In `postReply`, once the checks on `parent`, `senderWasRecipient`, DMARC and automatic replies have passed, schedule an internal action with the message id, the reply's `From` address (`m.from.address`), the tenant (`m.tenant`) and the user and issue ids from the tags, and return `handled: true`. The action reads the text with [`mail.inboundBody(ctx, messageId)`](../reference/inbound.md#inboundbody) and passes it to an internal mutation that runs it through `replyText` and `commentBody`, runs the checks on the user, the `From` against their current address, the issue's tenant and the issue again, since they can change in between, and then posts it.
+To post it anyway, read it in an action. In `postReply`, once the checks on `parent`, `senderWasRecipient`, DMARC and automatic replies have passed, schedule an internal action with the message id, the reply's `From` address (`m.from.address`), the tenant (`m.tenant`) and the user and issue ids from the tags, and return `handled: true`. The action reads the text with [`mail.inboundBody(ctx, messageId)`](../reference/inbound.md#inboundbody) and passes it to an internal mutation that runs it through `replyText` and `commentBody`, runs the checks on the user, the `From` against their current address, the issue's tenant and the issue again, since they can change in between, looks for a comment from one of the `copies` you passed on, and then posts it.
 
 ## Retention
 

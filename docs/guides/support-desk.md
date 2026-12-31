@@ -181,6 +181,9 @@ export const fileSupportMail = internalMutation({
       ? m.parent.senderWasRecipient && m.parent.threadId === ticket.threadId
       : sender === ticket.customer;
     const verified = m.verdicts.dmarc === "pass" && fromCustomer;
+    if (await alreadyFiled(ctx, m, verified)) {
+      return { handled: true, note: "already on the ticket" };
+    }
     await fileMessage(ctx, ticket._id, m, verified);
     if (!verified) {
       return { handled: true, note: "filed unverified; ticket unchanged" };
@@ -193,6 +196,26 @@ export const fileSupportMail = internalMutation({
     return { handled: true };
   },
 });
+
+/**
+ * Whether the same mail, delivered to another of your addresses by itself, is
+ * filed. A verified copy is still filed after an unverified one: only a
+ * verified message may change the ticket.
+ */
+async function alreadyFiled(
+  ctx: GenericMutationCtx<DataModel>,
+  m: InboundForApp,
+  verified: boolean,
+): Promise<boolean> {
+  for (const copy of m.copies ?? []) {
+    const filed = await ctx.db
+      .query("supportMessages")
+      .withIndex("by_message", (q) => q.eq("messageId", copy))
+      .first();
+    if (filed && (filed.verified || !verified)) return true;
+  }
+  return false;
+}
 
 async function fileMessage(
   ctx: GenericMutationCtx<DataModel>,
@@ -221,6 +244,7 @@ What it does with each message:
 - **New thread, DMARC passed:** it opens a ticket.
 - **New thread, no DMARC pass** (any other verdict, such as `none` or `temperror`, or no verdict at all): it is held for a person, unhandled, with a `supportHeld` row in its tenant. Each run deletes the message's `supportHeld` row first, so the row goes once the message is handled.
 - **Follow-up on an existing ticket:** it is filed on the ticket. It reopens the ticket only when it is verified; otherwise it is filed as unverified and the ticket is left as it was.
+- **A mail that is already on the ticket:** nothing changes. A customer's server may deliver one mail to two of your addresses by itself (`support@` and `sales@`, say), and each delivery is a message of its own in the same thread, with the others in its `copies`. Without this check the mail is on the ticket twice, and the second could reopen a ticket an agent has just closed.
 
 `text` is stored with the message so your ticket view can show it without an action. A message whose text and HTML together are over 256 KiB arrives with `bodyByReference: true` and no `text`; read it with `messageBody` below. HTML-only mail has `text` derived from its HTML (`textFromHtml`).
 
