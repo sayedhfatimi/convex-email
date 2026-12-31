@@ -18,6 +18,7 @@ import type {
 import {
   vAddr,
   vDisposition,
+  vInboundForApp,
   vInboundNotification,
   vRuntimeConfig,
   vVerdicts,
@@ -66,6 +67,12 @@ const MAX_FILENAME = 255;
  */
 const MAX_COPIES = 500;
 const MAX_COPIES_BYTES = 8 * 1024 * 1024;
+/**
+ * What `onInbound` is told of them. The bytes are few because they come out of
+ * the app's own transaction.
+ */
+const MAX_NAMED_COPIES = 50;
+const MAX_NAMED_COPIES_BYTES = 4 * 1024 * 1024;
 /** Our own messages read for one Message-ID (more than one only by mistake). */
 const MAX_SAME_ID = 50;
 const MAX_REFERENCES = 50;
@@ -759,6 +766,19 @@ const deliveredTo = (row: Doc<"inbound"> | null): string[] | undefined =>
     ),
   ].slice(0, MAX_ADDRS);
 
+/** What tells one received mail from another, however often it is delivered. */
+type Mail = {
+  tenant: string | undefined;
+  rfcMessageId: string;
+  from: string;
+  contentHash: string;
+};
+
+/** Whether a received message with `mail`'s Message-ID is that same mail. */
+const isSameMail = (message: Doc<"messages">, mail: Mail): boolean =>
+  message.contentHash === mail.contentHash &&
+  normalizeAddress(message.from) === normalizeAddress(mail.from);
+
 /** What `findCopies` learned about the mail stored under one Message-ID. */
 type Copies = {
   /** The stored message this one repeats: it brings nobody the mail is new to. */
@@ -780,29 +800,20 @@ type Copies = {
  */
 async function findCopies(
   ctx: Pick<MutationCtx, "db">,
-  tenant: string | undefined,
-  mail: {
-    rfcMessageId: string;
-    from: string;
-    contentHash: string;
-    deliveredTo: string[] | undefined;
-  },
+  mail: Mail,
+  recipients: string[] | undefined,
 ): Promise<Copies> {
-  const sender = normalizeAddress(mail.from);
-  let fresh = mail.deliveredTo;
+  let fresh = recipients;
   let copyOf: Doc<"messages"> | undefined;
   let reused = false;
   let count = 0;
   let size = 0;
-  for await (const m of sameId(ctx, tenant, mail.rfcMessageId)) {
+  for await (const m of sameId(ctx, mail.tenant, mail.rfcMessageId)) {
     count += 1;
     size += getConvexSize(m);
     if (m.direction !== "inbound") {
       // Ours: nothing to compare.
-    } else if (
-      normalizeAddress(m.from) !== sender ||
-      m.contentHash !== mail.contentHash
-    ) {
+    } else if (!isSameMail(m, mail)) {
       reused = true;
     } else {
       const row = m.inboundId ? await ctx.db.get(m.inboundId) : null;
@@ -815,6 +826,36 @@ async function findCopies(
     if (count >= MAX_COPIES || size >= MAX_COPIES_BYTES) break;
   }
   return { copyOf, fresh, reused };
+}
+
+/** The other stored messages that are `mail`, for `InboundForApp.copies`. */
+async function otherCopies(
+  ctx: Pick<MutationCtx, "db">,
+  mail: Mail,
+  messageId: string,
+): Promise<string[]> {
+  const ids: string[] = [];
+  let count = 0;
+  let size = 0;
+  for await (const m of sameId(ctx, mail.tenant, mail.rfcMessageId)) {
+    count += 1;
+    size += getConvexSize(m);
+    if (
+      m.direction === "inbound" &&
+      m._id !== messageId &&
+      isSameMail(m, mail)
+    ) {
+      ids.push(m._id);
+    }
+    if (
+      ids.length >= MAX_NAMED_COPIES ||
+      count >= MAX_COPIES ||
+      size >= MAX_NAMED_COPIES_BYTES
+    ) {
+      break;
+    }
+  }
+  return ids;
 }
 
 const vStored = v.object({
@@ -898,6 +939,7 @@ async function route(
   ctx: MutationCtx,
   inboundId: Id<"inbound">,
   forApp: InboundForApp,
+  message: Doc<"messages">,
   config: Doc<"config"> | null,
   note?: string,
 ): Promise<void> {
@@ -910,18 +952,63 @@ async function route(
     });
     return;
   }
-  const handler = config.onInboundHandle as unknown as FunctionReference<
-    "mutation",
-    "internal",
-    InboundForApp,
-    unknown
-  >;
   await ctx.db.patch(inboundId, { state: "fetched", appNote: note });
-  await callbacks.enqueueMutation(ctx, handler, forApp, {
-    onComplete: internal.inbound.handlerDone,
-    context: { inboundId },
-  });
+  await callbacks.enqueueMutation(
+    ctx,
+    internal.inbound.callHandler,
+    {
+      handler: config.onInboundHandle,
+      forApp,
+      rfcMessageId: message.rfcMessageId,
+      // Always set on received mail.
+      contentHash: message.contentHash ?? "",
+    },
+    {
+      onComplete: internal.inbound.handlerDone,
+      context: { inboundId },
+    },
+  );
 }
+
+/**
+ * Calls the app's handler, in one transaction with the look for `copies`: of
+ * two deliveries handled at the same moment, whichever commits last has seen
+ * the other, and what the app did with it. The mail's identity comes as
+ * arguments, because the message may have been purged since.
+ */
+export const callHandler = internalMutation({
+  args: {
+    handler: v.string(),
+    forApp: vInboundForApp,
+    rfcMessageId: v.string(),
+    contentHash: v.string(),
+  },
+  returns: v.any(),
+  handler: async (
+    ctx,
+    { handler, forApp, rfcMessageId, contentHash },
+  ): Promise<unknown> => {
+    const copies = await otherCopies(
+      ctx,
+      {
+        tenant: forApp.tenant,
+        rfcMessageId,
+        from: forApp.from.address,
+        contentHash,
+      },
+      forApp.messageId,
+    );
+    return await ctx.runMutation(
+      handler as unknown as FunctionReference<
+        "mutation",
+        "internal",
+        InboundForApp,
+        unknown
+      >,
+      copies.length > 0 ? { ...forApp, copies } : forApp,
+    );
+  },
+});
 
 /**
  * Store the message (or record a duplicate) and route it. Returns whether it
@@ -987,13 +1074,13 @@ export const commit = internalMutation({
     const all = deliveredTo(row);
     const { duplicateOf, copyOf, fresh, reused } = await findCopies(
       ctx,
-      tenant,
       {
+        tenant,
         rfcMessageId,
         from: args.from.address,
         contentHash: args.contentHash,
-        deliveredTo: all,
       },
+      all,
     );
     if (duplicateOf) {
       // Stored by this same run; no attachment row references them yet, so
@@ -1089,7 +1176,7 @@ export const commit = internalMutation({
       html: args.inline?.html,
       byReference: args.inline === undefined,
     });
-    await route(ctx, row._id, forApp, config, note);
+    await route(ctx, row._id, forApp, message, config, note);
     return true;
   },
 });
@@ -1254,6 +1341,7 @@ export const redeliver = internalMutation({
       ctx,
       row._id,
       forApp,
+      message,
       await getConfig(ctx),
       message.messageIdReused ? REUSED_NOTE : undefined,
     );

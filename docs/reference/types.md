@@ -240,6 +240,13 @@ export type InboundForApp = {
    * for `receiveRaw`.
    */
   deliveredTo?: string[];
+  /**
+   * The `messageId`s of the other stored messages that are this same mail,
+   * delivered to other addresses in deliveries of their own (same tenant,
+   * Message-ID, sender and content), oldest first, at most 50. Absent when
+   * there are none. Read in the transaction of the `onInbound` call.
+   */
+  copies?: string[];
   subject: string;
   /**
    * Present whenever the message had any body: the sender's text part, or,
@@ -289,7 +296,7 @@ export type InboundForApp = {
 
 What your `onInbound` handler receives for each stored inbound message. Declare the handler's `args` as [`vInboundForApp`](#vinboundforapp).
 
-**Since:** `deliveredTo` and `parent.threadId` since 0.1.5.
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies` since 0.3.0.
 
 **See also:** [`onInbound`](hooks.md#oninbound), [`vInboundForApp`](#vinboundforapp), [`Verdicts`](#verdicts).
 
@@ -504,7 +511,7 @@ The id of an inbound row, as a string. Returned by [`receiveRaw`](inbound.md#rec
 
 A Convex validator (`v.object`) with exactly the fields of [`InboundForApp`](#inboundforapp). Use it as the `args` of your `onInbound` mutation.
 
-**Since:** `deliveredTo` and `parent.threadId` since 0.1.5.
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies` since 0.3.0.
 
 **See also:** [`InboundForApp`](#inboundforapp), [`onInbound`](hooks.md#oninbound).
 

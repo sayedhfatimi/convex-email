@@ -257,7 +257,7 @@ Routing by `deliveredTo` is safe for tenants: a tenant gets a message only when 
 
 A message can reach the inboxes of several tenants, for example a customer who writes to two of your tenants at once. It is filed once for each of them, at the first of each tenant's inboxes it was delivered to. Each of those tenants was a recipient the sender chose, so each gets only what was sent to it. Holding the message for a person instead would make them decide what the delivery already says. The rows all point at the same component message, which is handled once.
 
-The sender's server may also deliver one mail to each address by itself. Then each delivery is a component message of its own, and its `deliveredTo` lists only the addresses the mail is new to, so every inbox still gets the mail once. A tenant with two of its inboxes on such a mail gets a row for each delivery, both in one thread.
+The sender's server may also deliver one mail to each address by itself. Then each delivery is a component message of its own, and its `deliveredTo` lists only the addresses the mail is new to. Each is routed by the rules above, on its own, so a tenant can have more than one row for one mail, all in one thread: one for each delivery that reaches another of its inboxes and, through a tenant route, one at its first inbox for each delivery to an address that is in none. One delivery to two inboxes of a tenant is still one row, at the first of them.
 
 The component keeps at most 500 addresses in each of `to`, `cc` and `deliveredTo` (see [Inbound mail](../inbound.md)), so the lookups are bounded. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
 
