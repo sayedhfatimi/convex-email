@@ -171,10 +171,12 @@ export const fileSupportMail = internalMutation({
       )
       .unique();
     const sender = m.from.address.toLowerCase();
+    // With malformed headers, the pass may be for another From than this one.
+    const authenticated = m.verdicts.dmarc === "pass" && !m.malformedHeaders;
 
     if (ticket === null) {
       // A new ticket needs a DMARC pass, or a person who looked at it.
-      if (m.verdicts.dmarc !== "pass" && review?.outcome !== "ticket") {
+      if (!authenticated && review?.outcome !== "ticket") {
         // Not handled: it waits for a person, and the component keeps it
         // until someone acts. Your row is how the review screen finds it.
         await ctx.db.insert("supportHeld", {
@@ -196,7 +198,7 @@ export const fileSupportMail = internalMutation({
         lastMessageAt: Date.now(),
       });
       // Admitted by a person is not authenticated: still unverified.
-      await fileMessage(ctx, ticketId, m, m.verdicts.dmarc === "pass");
+      await fileMessage(ctx, ticketId, m, authenticated);
       return { handled: true };
     }
 
@@ -208,7 +210,7 @@ export const fileSupportMail = internalMutation({
     const fromCustomer = m.parent
       ? m.parent.senderWasRecipient && m.parent.threadId === ticket.threadId
       : sender === ticket.customer;
-    const verified = m.verdicts.dmarc === "pass" && fromCustomer;
+    const verified = authenticated && fromCustomer;
     if (await alreadyFiled(ctx, ticket._id, m, verified)) {
       return { handled: true, note: "already on the ticket" };
     }
@@ -424,7 +426,7 @@ export const reply = mutation({
     // message a person admitted) gets it at its From only: its Reply-To is
     // whatever the unauthenticated sender wrote.
     const to =
-      original.verdicts?.dmarc === "pass"
+      original.verdicts?.dmarc === "pass" && !original.malformedHeaders
         ? [...new Set([...original.replyTo, original.from])]
         : original.from;
     const id = await mail.send(ctx, {

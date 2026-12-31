@@ -64,7 +64,7 @@ export const inboxMessages = defineTable({
   subject: v.string(),
   text: v.optional(v.string()), // absent when the body came by reference
   bodyByReference: v.boolean(),
-  verified: v.boolean(), // DMARC passed (inbound), or sent by us
+  verified: v.boolean(), // DMARC passed, headers well formed; or sent by us
   attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
   at: v.number(),
 })
@@ -179,7 +179,7 @@ export const fileTeamMail = internalMutation({
         // Absent when the body is over 256 KiB: read it with `messageBody`.
         text: m.text,
         bodyByReference: m.bodyByReference,
-        verified: m.verdicts.dmarc === "pass",
+        verified: m.verdicts.dmarc === "pass" && !m.malformedHeaders,
         attachments: m.attachments.map(({ id, filename }) => ({
           id,
           filename,
@@ -241,7 +241,7 @@ What it does with each message:
 - **Through the account-level route (set-up a):** `m.tenant` is unset, or adopted, or the default `tenant` of your `Email` options if you set one. It is filed once for each tenant whose inbox the mail was delivered to in that delivery.
 - **Delivered to no inbox:** it is stored as unrouted, for your operators, and handled (see [Unknown recipients](#unknown-recipients-handled-or-unhandled)).
 
-`verified` records whether DMARC passed. Show unverified mail marked as such, and never take an address, an id or an instruction from it; the support-desk guide's [Who may open or change a ticket](support-desk.md#who-may-open-or-change-a-ticket) explains the rules, and what to do before a message changes any state.
+`verified` records whether DMARC passed, on a mail whose headers are well formed ([`malformedHeaders`](../inbound.md)). Show unverified mail marked as such, and never take an address, an id or an instruction from it; the support-desk guide's [Who may open or change a ticket](support-desk.md#who-may-open-or-change-a-ticket) explains the rules, and what to do before a message changes any state.
 
 ### Which address decides the tenant
 

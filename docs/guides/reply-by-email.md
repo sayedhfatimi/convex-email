@@ -254,6 +254,8 @@ export const postReply = internalMutation({
     }
     // ...and only when the sender's domain vouches for that From address.
     if (m.verdicts.dmarc !== "pass") return ignore("DMARC did not pass");
+    // Another program, the one that checked DMARC too, may read another From.
+    if (m.malformedHeaders) return ignore("malformed headers");
     // Out-of-office replies would post a comment, which notifies, and so on.
     if (isAutomatic(m)) return ignore("automatic reply");
     // Headers past the component's cap are dropped, `Auto-Submitted` too.
@@ -319,6 +321,7 @@ The checks, in order, and why each one is there:
 - **`parent.senderWasRecipient`.** A notification's Message-ID is not a secret: it is in every copy of the notification, and anyone who sees a forwarded copy, or guesses it, can cite it. `senderWasRecipient` is `true` only when the reply's `From` is one of the notification's recipients, so a stranger citing the Message-ID is ignored. The component also gives a stranger no tenant from it.
 - **`verdicts.dmarc === "pass"`.** `From` is just a header the sender writes; `senderWasRecipient` compares addresses and authenticates nothing. A DMARC pass means the sender's domain vouches for the `From` address. Without it, anyone who knows a member's address could post as them.
 - **Not an automatic reply.** An out-of-office reply passes every other check. Posted, it would notify the other members, whose own out-of-office replies would be posted in turn.
+- **No `malformedHeaders`.** Such a mail may have another `From` for the server that checked DMARC than for you (see [Inbound mail](../inbound.md)), so the pass says nothing about the address you see.
 - **Not truncated.** The component marks a message `truncated` when it cut something to fit its limits (see Limits in [Inbound mail](../inbound.md)), and headers past its cap are dropped: an `Auto-Submitted` header among them would be lost, and `isAutomatic` would miss it. A person's reply is rarely that large, so a truncated one is ignored.
 - **Inline text.** See [Large replies](#large-replies).
 - **The user and the issue from the tags,** with `normalizeId`, since a tag is a plain string. The comment is posted as the user the tag names, never as whoever the `From` claims to be.

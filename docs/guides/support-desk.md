@@ -143,10 +143,12 @@ export const fileSupportMail = internalMutation({
       )
       .unique();
     const sender = m.from.address.toLowerCase();
+    // With malformed headers, the pass may be for another From than this one.
+    const authenticated = m.verdicts.dmarc === "pass" && !m.malformedHeaders;
 
     if (ticket === null) {
       // A new ticket needs a DMARC pass, or a person who looked at it.
-      if (m.verdicts.dmarc !== "pass" && review?.outcome !== "ticket") {
+      if (!authenticated && review?.outcome !== "ticket") {
         // Not handled: it waits for a person, and the component keeps it
         // until someone acts. Your row is how the review screen finds it.
         await ctx.db.insert("supportHeld", {
@@ -168,7 +170,7 @@ export const fileSupportMail = internalMutation({
         lastMessageAt: Date.now(),
       });
       // Admitted by a person is not authenticated: still unverified.
-      await fileMessage(ctx, ticketId, m, m.verdicts.dmarc === "pass");
+      await fileMessage(ctx, ticketId, m, authenticated);
       return { handled: true };
     }
 
@@ -180,7 +182,7 @@ export const fileSupportMail = internalMutation({
     const fromCustomer = m.parent
       ? m.parent.senderWasRecipient && m.parent.threadId === ticket.threadId
       : sender === ticket.customer;
-    const verified = m.verdicts.dmarc === "pass" && fromCustomer;
+    const verified = authenticated && fromCustomer;
     if (await alreadyFiled(ctx, ticket._id, m, verified)) {
       return { handled: true, note: "already on the ticket" };
     }
@@ -256,6 +258,7 @@ What it does with each message:
 Threading follows the `In-Reply-To` and `References` headers the sender wrote, so anyone who quotes a thread's Message-ID joins it. The trust rule decides what a message is allowed to do:
 
 - **A new ticket** needs `verdicts.dmarc === "pass"`: the sender's domain vouches for the `From` address. A customer's first email answers none of your mail, so it has no `parent`, and DMARC is the only check there is.
+- **`malformedHeaders` counts as no pass,** here and below: the server that checked DMARC may have read another `From` than you (see [Inbound mail](../inbound.md)).
 - **A reply to your mail** (it has a `parent`) changes a ticket only with a DMARC pass and `parent.senderWasRecipient`: the sender was a recipient of our reply on this ticket. Without `senderWasRecipient`, anyone who saw your reply's Message-ID could reopen the ticket.
 - **The `parent` is always on this ticket.** The component sets `parent` only from the thread the message is filed under: the nearest of your outbound messages it cites that is in that thread. Your reply on another ticket, cited in `References`, is never the `parent`, so a customer of another ticket can't borrow it. `parent.threadId` is always the message's own `threadId`; `fileSupportMail` compares it with the ticket's anyway, as belt and braces.
 - **A follow-up that answers none of your mail** (the customer writing again in their own thread) changes a ticket only with a DMARC pass and the same address that opened the ticket.
@@ -449,7 +452,7 @@ export const reply = mutation({
     // message a person admitted) gets it at its From only: its Reply-To is
     // whatever the unauthenticated sender wrote.
     const to =
-      original.verdicts?.dmarc === "pass"
+      original.verdicts?.dmarc === "pass" && !original.malformedHeaders
         ? [...new Set([...original.replyTo, original.from])]
         : original.from;
     const id = await mail.send(ctx, {
