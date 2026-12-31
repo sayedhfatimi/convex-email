@@ -395,7 +395,13 @@ Mail from clients that send only HTML arrives with `text` derived from the HTML 
 
 A message whose text and HTML together are over 256 KiB arrives with `bodyByReference: true` and no `text`. A reply that large is almost always a long quoted thread or pasted content, so `postReply` ignores it.
 
-To post it anyway, read it in an action. In `postReply`, once the checks on `parent`, `senderWasRecipient`, DMARC and automatic replies have passed, schedule an internal action with the message id, the reply's `From` address (`m.from.address`), the tenant (`m.tenant`) and the user and issue ids from the tags, and return `handled: true`. The action reads the text with [`mail.inboundBody(ctx, messageId)`](../reference/inbound.md#inboundbody) and passes it to an internal mutation that runs it through `replyText` and `commentBody`, runs the checks on the user, the `From` against their current address, the issue's tenant and the issue again, since they can change in between, looks for a comment from one of the `copies` you passed on, and then posts it.
+To post it anyway, read it in an action, and keep a row for it in a table of your own (`largeReplies`, say, with an index on `messageId`) until it is posted. The row has to be written in `postReply` itself: `copies` is only right while the hook runs, so if a scheduled function looked for the other deliveries instead, two of them could each miss the other and both post.
+
+1. **In `postReply`,** run every other check first, those on the user, the issue and its tenant included. Then look for one of `copies` among your comments, as for a small reply, and in `largeReplies`; if either has one, ignore this delivery. Otherwise insert a row with the message id, the reply's `From` address (`m.from.address`), the tenant (`m.tenant`) and the user and issue ids from the tags, schedule an internal action with the row's id and the message id, and return `handled: true`.
+2. **The action** reads the text with [`mail.inboundBody(ctx, messageId)`](../reference/inbound.md#inboundbody) and passes it, with the row's id, to an internal mutation.
+3. **The mutation** stops if the row is gone, and deletes it if not. It runs the text through `replyText` and `commentBody`, runs the checks on the user, the `From` against their current address, the issue's tenant and the issue again, since they can change in between, and posts the comment with the row's message id.
+
+The row goes in the same transaction that posts the comment, so a later delivery finds one or the other, and running the action twice posts once. Convex doesn't run a failed action again: its row stays, so schedule the action again for rows that are still there after a few minutes.
 
 ## Retention
 
