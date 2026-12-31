@@ -37,6 +37,7 @@ export const EMAIL_MEMBERS = [
   "listUnhandled",
   "retryInbound",
   "purgeInbound",
+  "purgeMessage",
   "cleanup",
 ] as const;
 
@@ -94,6 +95,7 @@ export const CONTEXTS = {
   listUnhandled: "query, mutation or action",
   retryInbound: "action only",
   purgeInbound: "mutation or action",
+  purgeMessage: "mutation or action",
   cleanup: "mutation or action",
 } as const;
 

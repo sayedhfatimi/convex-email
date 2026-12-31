@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
-import { deleteMessage } from "./cleanup.js";
+import { type Budget, deleteMessage, PURGEABLE } from "./cleanup.js";
 import { getConfig } from "./config.js";
 
 const PURGED = "purged";
@@ -70,6 +70,70 @@ async function resolve(
   return message?.inboundId === row._id ? { message } : { row };
 }
 
+/** What one call may delete. A message this package stored is far below it. */
+const BUDGET: Budget = { messages: 1, attachments: 1000, events: 1000 };
+
+/**
+ * Delete a message with everything of its own, or throw `refusal`. Whether it
+ * fits is settled before anything is deleted, because `deleteMessage` spends
+ * the event budget before it looks at the attachments.
+ */
+async function deleteWhole(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
+  refusal: string,
+): Promise<void> {
+  const events = await ctx.db
+    .query("events")
+    .withIndex("by_message", (q) => q.eq("messageId", message._id))
+    .take(BUDGET.events + 1);
+  const attachments = await ctx.db
+    .query("attachments")
+    .withIndex("by_message", (q) => q.eq("messageId", message._id))
+    .take(BUDGET.attachments + 1);
+  if (
+    events.length > BUDGET.events ||
+    attachments.length > BUDGET.attachments ||
+    // A copy: it is spent as it goes.
+    (await deleteMessage(ctx, message, { ...BUDGET })) === null
+  ) {
+    throw new Error(refusal);
+  }
+}
+
+/** `purge.inbound`, and `purge.message` for any id that is not outbound. */
+async function purgeInbound(
+  ctx: MutationCtx,
+  id: string,
+  scope: string | undefined,
+): Promise<{ purged: boolean }> {
+  const found = await resolve(ctx, id, scope);
+  if (!found) return { purged: false };
+  const now = Date.now();
+  if ("row" in found) {
+    return { purged: await tombstone(ctx, found.row, now) };
+  }
+
+  const { message } = found;
+  const rows = await ctx.db
+    .query("inbound")
+    .withIndex("by_messageId", (q) => q.eq("messageId", message._id))
+    .collect();
+  const own = message.inboundId;
+  if (own !== undefined && !rows.some((r) => r._id === own)) {
+    const row = await ctx.db.get(own);
+    if (row) rows.push(row);
+  }
+  // Inbound mail holds at most 100 attachments: the budget always suffices.
+  await deleteWhole(ctx, message, "inbound message too large to purge");
+  for (const row of rows) await tombstone(ctx, row, now);
+  return { purged: true };
+}
+
+/** The tenant a call acts in: its own, else the configured default. */
+const scopeOf = async (ctx: MutationCtx, tenant: string | undefined) =>
+  tenant ?? (await getConfig(ctx))?.defaultTenant;
+
 /**
  * Remove one inbound message now. `id` is the message's id or the id of its
  * inbound row. A message goes with its events, attachments and stored
@@ -86,32 +150,43 @@ export const inbound = mutation({
   args: { id: v.string(), tenant: v.optional(v.string()) },
   returns: v.object({ purged: v.boolean() }),
   handler: async (ctx, args) => {
-    const scope = args.tenant ?? (await getConfig(ctx))?.defaultTenant;
-    const found = await resolve(ctx, args.id, scope);
-    if (!found) return { purged: false };
-    const now = Date.now();
-    if ("row" in found) {
-      return { purged: await tombstone(ctx, found.row, now) };
-    }
+    return await purgeInbound(ctx, args.id, await scopeOf(ctx, args.tenant));
+  },
+});
 
-    const { message } = found;
-    const rows = await ctx.db
-      .query("inbound")
-      .withIndex("by_messageId", (q) => q.eq("messageId", message._id))
-      .collect();
-    const own = message.inboundId;
-    if (own !== undefined && !rows.some((r) => r._id === own)) {
-      const row = await ctx.db.get(own);
-      if (row) rows.push(row);
+/**
+ * Remove any one stored message now, sent or received.
+ *
+ * An outbound message in a final status goes with its events, attachments,
+ * stored bodies and a forward's note (a file another message uses stays). One
+ * still `queued` or `sending` is left as it is: `reason: "in_flight"`. Any
+ * other id behaves as in `inbound`.
+ *
+ * `purged: false` with no `reason` whenever there was nothing of it in this
+ * tenant: unknown, malformed, already purged, or another tenant's (in flight
+ * or not). The caller must authorize the request; the component cannot.
+ */
+export const message = mutation({
+  args: { id: v.string(), tenant: v.optional(v.string()) },
+  returns: v.object({
+    purged: v.boolean(),
+    reason: v.optional(v.literal("in_flight")),
+  }),
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{ purged: boolean; reason?: "in_flight" }> => {
+    const scope = await scopeOf(ctx, args.tenant);
+    const messageId = ctx.db.normalizeId("messages", args.id);
+    const row = messageId ? await ctx.db.get(messageId) : null;
+    if (row?.direction !== "outbound") {
+      return await purgeInbound(ctx, args.id, scope);
     }
-    // Inbound mail holds at most 100 attachments: this budget always suffices.
-    const deleted = await deleteMessage(ctx, message, {
-      messages: 1,
-      attachments: 1000,
-      events: 1000,
-    });
-    if (deleted === null) throw new Error("inbound message too large to purge");
-    for (const row of rows) await tombstone(ctx, row, now);
+    if (row.tenant !== scope) return { purged: false };
+    if (!PURGEABLE.includes(row.status)) {
+      return { purged: false, reason: "in_flight" };
+    }
+    await deleteWhole(ctx, row, "message too large to purge");
     return { purged: true };
   },
 });

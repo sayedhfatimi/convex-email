@@ -75,6 +75,7 @@ type Db = {
   query: (table: string) => { collect: () => Promise<unknown[]> };
   get: (id: string) => Promise<unknown>;
   insert: (table: string, doc: object) => Promise<string>;
+  patch: (id: string, doc: object) => Promise<void>;
   delete: (id: string) => Promise<void>;
   system: {
     query: (table: "_storage") => { collect: () => Promise<unknown[]> };
@@ -178,11 +179,61 @@ async function setup(
       id,
       ...(tenant === undefined ? {} : { tenant }),
     });
+  const purgeMessage = async (id: string, tenant?: string) =>
+    await t.mutation(email.purge.message, {
+      id,
+      ...(tenant === undefined ? {} : { tenant }),
+    });
+  /** An outbound message with HTML, text and one file, still `queued`. */
+  const send = async (over: Record<string, unknown> = {}) => {
+    const tenant = over.tenant as string | undefined;
+    const file = await t.mutation(email.attachments.store, {
+      bytes: new TextEncoder().encode("file").buffer as ArrayBuffer,
+      filename: "a.txt",
+      contentType: "text/plain",
+      ...(tenant === undefined ? {} : { tenant }),
+    });
+    const { messageId } = await t.run(async (ctx) =>
+      ctx.runMutation(email.send.enqueue, {
+        config,
+        message: {
+          from: "Example <support@example.com>",
+          to: "bob@example.com",
+          subject: "s",
+          text: "t",
+          html: "<p>t</p>",
+          attachments: [file],
+          ...over,
+        },
+      } as never),
+    );
+    return messageId as string;
+  };
+  /** Marks a message delivered, with the event that says so. */
+  const deliver = (id: string) =>
+    inComponent(async (ctx) => {
+      await ctx.db.patch(id, { status: "delivered" });
+      await ctx.db.insert("events", {
+        messageId: id,
+        provider: "resend",
+        providerId: `p-${id}`,
+        providerEventId: `e-${id}`,
+        type: "delivered",
+        at: 0,
+        orphan: false,
+      });
+    });
+  const message = async (id: string) =>
+    (await inComponent((ctx) => ctx.db.get(id))) as Doc<"messages"> | null;
   return {
     t,
     email,
     config,
     fetches,
+    purgeMessage,
+    send,
+    deliver,
+    message,
     hit,
     notify,
     notifyIn,
@@ -594,5 +645,327 @@ describe("purge.inbound", () => {
     expectTombstone((await s.rows())[0]);
     await s.t.mutation(s.email.cleanup.run, { olderThanMs: 1000, purge: true });
     expect(await s.rows()).toEqual([]);
+  });
+});
+
+describe("purge.message", () => {
+  test("a delivered message goes with its events, attachments and bodies", async () => {
+    const s = await setup();
+    const other = await s.send();
+    const id = await s.send();
+    await s.drain();
+    await s.deliver(other);
+    await s.deliver(id);
+    const before = await s.snapshot();
+    expect(before.events).toHaveLength(2);
+    expect(before.attachments).toHaveLength(2);
+    // HTML, text and the file, twice.
+    expect(before.blobs).toHaveLength(6);
+
+    expect(await s.purgeMessage(id)).toEqual({ purged: true });
+
+    // The other message keeps everything of its own.
+    const after = await s.snapshot();
+    const kept = (await s.message(other)) as Doc<"messages">;
+    expect(after.messages).toEqual([kept]);
+    expect(after.events).toMatchObject([{ messageId: other }]);
+    expect(after.attachments).toMatchObject([{ messageId: other }]);
+    expect([...after.blobs].sort()).toEqual(
+      [
+        kept.htmlStorageId as string,
+        kept.textStorageId as string,
+        after.attachments[0]?.storageId as string,
+      ].sort(),
+    );
+
+    // Again: nothing left.
+    expect(await s.purgeMessage(id)).toEqual({ purged: false });
+    expect(await s.snapshot()).toEqual(after);
+  });
+
+  test("a message in any final status is purged", async () => {
+    const s = await setup();
+    const id = await s.send();
+    await s.drain();
+    const { _id, _creationTime, htmlStorageId, textStorageId, ...copy } =
+      (await s.message(id)) as Doc<"messages">;
+    for (const status of [
+      "test",
+      "suppressed",
+      "sent",
+      "delivery_delayed",
+      "delivered",
+      "bounced",
+      "complained",
+      "failed",
+      "rejected",
+    ]) {
+      const row = await s.inComponent((ctx) =>
+        ctx.db.insert("messages", { ...copy, status }),
+      );
+      expect(await s.purgeMessage(row)).toEqual({ purged: true });
+      expect(await s.message(row)).toBeNull();
+    }
+  });
+
+  test("a queued message stays and answers in_flight", async () => {
+    const s = await setup();
+    const id = await s.send();
+    for (const status of ["queued", "sending"]) {
+      await s.inComponent((ctx) => ctx.db.patch(id, { status }));
+      const before = await s.snapshot();
+      expect(await s.purgeMessage(id)).toEqual({
+        purged: false,
+        reason: "in_flight",
+      });
+      expect(await s.snapshot()).toEqual(before);
+    }
+    // It is still sent, and can be purged once it is.
+    await s.drain();
+    expect((await s.message(id))?.status).toBe("sent");
+    expect(await s.purgeMessage(id)).toEqual({ purged: true });
+    expect(await s.blobs()).toEqual([]);
+  });
+
+  test("a file another message still uses stays", async () => {
+    const s = await setup();
+    await s.notify(note());
+    const [msg] = await s.messages();
+    const forward = await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.forward.enqueue, {
+        config: s.config,
+        forward: {
+          inbound: msg?._id,
+          from: "Support <support@example.com>",
+          to: "ann@x.io",
+        },
+      } as never),
+    );
+    await s.drain();
+    const [file] = await s.attachments();
+    expect(
+      (await s.attachments()).map((a) => [a.messageId, a.storageId]),
+    ).toEqual([
+      [msg?._id, file?.storageId],
+      [forward.messageId, file?.storageId],
+    ]);
+
+    // The forward goes with its own bodies; the original keeps the file.
+    expect(await s.purgeMessage(forward.messageId as string)).toEqual({
+      purged: true,
+    });
+    expect(await s.messages()).toEqual([msg]);
+    expect((await s.blobs()).sort()).toEqual(
+      [
+        msg?.htmlStorageId as string,
+        msg?.textStorageId as string,
+        file?.storageId as string,
+      ].sort(),
+    );
+
+    // The last message that uses it takes it.
+    expect(await s.purgeMessage(msg?._id as string)).toEqual({ purged: true });
+    expect(await s.blobs()).toEqual([]);
+  });
+
+  test("a forward that was never composed goes with its note", async () => {
+    const s = await setup();
+    await s.notify(note());
+    const [msg] = await s.messages();
+    const forward = await s.t.run(async (ctx) =>
+      ctx.runMutation(s.email.forward.enqueue, {
+        config: s.config,
+        forward: {
+          inbound: msg?._id,
+          from: "Support <support@example.com>",
+          to: "ann@x.io",
+          note: { text: "see below", html: "<p>see below</p>" },
+        },
+      } as never),
+    );
+    const id = forward.messageId as string;
+    expect(await s.purgeMessage(msg?._id as string)).toEqual({ purged: true });
+    await s.drain();
+    const failed = await s.message(id);
+    expect(failed?.status).toBe("failed");
+    expect(failed?.forward?.noteTextStorageId).toBeDefined();
+    expect(failed?.forward?.noteHtmlStorageId).toBeDefined();
+    // Both notes and the file it shared.
+    expect(await s.blobs()).toHaveLength(3);
+
+    expect(await s.purgeMessage(id)).toEqual({ purged: true });
+    expect(await s.messages()).toEqual([]);
+    expect(await s.blobs()).toEqual([]);
+  });
+
+  test("an inbound id leaves the same tombstone as purgeInbound", async () => {
+    const strip = ({ _id, _creationTime, purgedAt, ...rest }: Doc<"inbound">) =>
+      rest;
+    for (const by of ["message", "storing row", "duplicate row"] as const) {
+      const results = [];
+      for (const method of ["purge", "purgeMessage"] as const) {
+        const s = await setup();
+        // The second notification is a duplicate of the first.
+        await s.notifyIn("t1", note("in1"), note("in2"));
+        const [msg] = await s.messages();
+        const duplicate = (await s.rows()).find(
+          (r) => r._id !== msg?.inboundId,
+        );
+        const id = {
+          message: msg?._id,
+          "storing row": msg?.inboundId,
+          "duplicate row": duplicate?._id,
+        }[by] as string;
+        expect(await s[method](id, "t2")).toEqual({ purged: false });
+        const first = await s[method](id, "t1");
+        const again = await s[method](id, "t1");
+        const after = await s.snapshot();
+        results.push({
+          first,
+          again,
+          inbound: after.inbound.map(strip),
+          left: [after.messages, after.attachments, after.blobs].map(
+            (rows) => rows.length,
+          ),
+        });
+        if (by === "duplicate row") {
+          expectTombstone(after.inbound.find((r) => r._id === id));
+        } else {
+          for (const row of after.inbound) expectTombstone(row);
+        }
+        resetAdaptersForTesting();
+        vi.useRealTimers();
+      }
+      expect(results[0]).toMatchObject({
+        first: { purged: true },
+        again: { purged: false },
+      });
+      expect(
+        JSON.parse(
+          JSON.stringify(results[1]).replaceAll(
+            /"messageId":"[^"]*"/g,
+            '"messageId":""',
+          ),
+        ),
+      ).toEqual(
+        JSON.parse(
+          JSON.stringify(results[0]).replaceAll(
+            /"messageId":"[^"]*"/g,
+            '"messageId":""',
+          ),
+        ),
+      );
+    }
+  });
+
+  test("another tenant's message is purged: false", async () => {
+    const s = await setup();
+    const sent = await s.send({ tenant: "t1" });
+    await s.drain();
+    const queued = await s.send({ tenant: "t1" });
+    const [attachment] = await s.attachments();
+    const unknown = await s.inComponent(async (ctx) => {
+      const { _id, _creationTime, ...copy } = (await ctx.db.get(
+        sent,
+      )) as Doc<"messages">;
+      const id = await ctx.db.insert("messages", copy);
+      await ctx.db.delete(id);
+      return id;
+    });
+    const before = await s.snapshot();
+    const misses: [string, string | undefined][] = [
+      [sent, undefined],
+      [sent, "t2"],
+      // In flight elsewhere reads as a miss too: no `reason`.
+      [queued, undefined],
+      [queued, "t2"],
+      [unknown, "t1"],
+      [attachment?._id as string, "t1"],
+      ["not-an-id", "t1"],
+      ["", undefined],
+    ];
+    for (const [id, tenant] of misses) {
+      expect(await s.purgeMessage(id, tenant)).toEqual({ purged: false });
+    }
+    expect(await s.snapshot()).toEqual(before);
+    expect(await s.purgeMessage(sent, "t1")).toEqual({ purged: true });
+  });
+
+  test("a message without a tenant is not in a tenant's scope", async () => {
+    const s = await setup();
+    const id = await s.send();
+    await s.drain();
+    expect(await s.purgeMessage(id, "t1")).toEqual({ purged: false });
+    expect(await s.message(id)).not.toBeNull();
+  });
+
+  test("a message over one call's budget is refused with nothing deleted", async () => {
+    for (const over of ["attachments", "events"] as const) {
+      const s = await setup();
+      const id = await s.send();
+      await s.drain();
+      await s.deliver(id);
+      await s.inComponent(async (ctx) => {
+        const [row] = (await ctx.db.query(over).collect()) as {
+          _id: string;
+          _creationTime: number;
+        }[];
+        const { _id, _creationTime, ...copy } = row as NonNullable<typeof row>;
+        for (let i = 0; i < 1000; i++) await ctx.db.insert(over, copy);
+      });
+      const before = await s.snapshot();
+      expect(before[over]).toHaveLength(1001);
+
+      await expect(s.purgeMessage(id)).rejects.toThrow(
+        "message too large to purge",
+      );
+      expect(await s.snapshot()).toEqual(before);
+
+      // Nor when the app catches the refusal and its own mutation commits.
+      const caught = await s.t.run(async (ctx) => {
+        try {
+          await ctx.runMutation(s.email.purge.message, { id });
+          return null;
+        } catch (e) {
+          return (e as Error).message;
+        }
+      });
+      expect(caught).toContain("message too large to purge");
+      expect(await s.snapshot()).toEqual(before);
+
+      // One fewer fits.
+      await s.inComponent(async (ctx) => {
+        const extra = (await ctx.db.query(over).collect()).at(-1);
+        await ctx.db.delete((extra as { _id: string })._id);
+      });
+      expect(await s.purgeMessage(id)).toEqual({ purged: true });
+      expect(await s.snapshot()).toMatchObject({
+        messages: [],
+        attachments: [],
+        events: [],
+        blobs: [],
+      });
+      resetAdaptersForTesting();
+      vi.useRealTimers();
+    }
+  });
+
+  test("a reply to a purged parent still sends when inReplyTo is left out", async () => {
+    const s = await setup();
+    const parent = await s.send();
+    await s.drain();
+    const rfcMessageId = (await s.message(parent))?.rfcMessageId;
+    expect(await s.purgeMessage(parent)).toEqual({ purged: true });
+
+    await expect(s.send({ inReplyTo: parent })).rejects.toThrow(
+      "inReplyTo: no such message",
+    );
+    const reply = await s.send();
+    await s.drain();
+    const sent = await s.message(reply);
+    expect(sent?.status).toBe("sent");
+    expect(sent?.inReplyTo).toBeUndefined();
+    expect(sent?.threadId).toBe(sent?.rfcMessageId);
+    expect(sent?.threadId).not.toBe(rfcMessageId);
   });
 });

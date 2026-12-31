@@ -226,6 +226,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         { purged: boolean },
         Name
       >;
+      message: FunctionReference<
+        "mutation",
+        "internal",
+        { id: string; tenant?: string },
+        { purged: boolean; reason?: "in_flight" },
+        Name
+      >;
     };
     queries: {
       attachmentUrl: FunctionReference<
