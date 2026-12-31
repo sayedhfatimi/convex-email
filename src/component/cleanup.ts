@@ -7,7 +7,7 @@ import { deleteAttachmentRow } from "./attachments.js";
 const BATCH = 200;
 /** Attachment rows deleted per call, across all messages. */
 const ATTACHMENT_BUDGET = 1000;
-/** Events deleted per call by a purge, across messages and orphans. */
+/** Events deleted per call, across purged messages and orphans. */
 const EVENT_BUDGET = 1000;
 
 /**
@@ -45,13 +45,29 @@ export type Budget = { messages: number; attachments: number; events: number };
  * inbound rows (with the message each one stored), and orphan events. Never
  * `queued` or `sending` messages, inbound rows in any other state,
  * suppressions or unsubscribes.
+ *
+ * With `orphanedEventsOlderThanMs`, orphan events stored longer ago than that
+ * go, with or without `purge`; with it, whichever age is shorter applies.
  */
 export const run = mutation({
-  args: { olderThanMs: v.number(), purge: v.optional(v.boolean()) },
+  args: {
+    olderThanMs: v.number(),
+    purge: v.optional(v.boolean()),
+    orphanedEventsOlderThanMs: v.optional(v.number()),
+  },
   returns: v.object({ removed: v.number(), more: v.boolean() }),
-  handler: async (ctx, { olderThanMs, purge }) => {
+  handler: async (ctx, { olderThanMs, purge, orphanedEventsOlderThanMs }) => {
     if (!Number.isFinite(olderThanMs) || olderThanMs < 0) {
       throw new Error("olderThanMs must be a non-negative number");
+    }
+    if (
+      orphanedEventsOlderThanMs !== undefined &&
+      (!Number.isFinite(orphanedEventsOlderThanMs) ||
+        orphanedEventsOlderThanMs < 0)
+    ) {
+      throw new Error(
+        "orphanedEventsOlderThanMs must be a non-negative number",
+      );
     }
     const now = Date.now();
     const cutoff = now - olderThanMs;
@@ -62,6 +78,11 @@ export const run = mutation({
     };
     let removed = 0;
     let more = false;
+
+    // First, so that no backlog of messages can hold these events back.
+    if (orphanedEventsOlderThanMs !== undefined) {
+      more = await deleteOrphans(ctx, now - orphanedEventsOlderThanMs, budget);
+    }
 
     // Outbound.
     let stop = false;
@@ -221,20 +242,33 @@ async function purgeRows(
   }
 
   // Orphan events, with what is left of the event budget.
-  const orphanLimit = budget.events;
+  if (await deleteOrphans(ctx, cutoff, budget)) more = true;
+
+  return { removed, more };
+}
+
+/**
+ * Deletes events that match no message and were stored before `cutoff`,
+ * oldest first, within the event budget. Returns whether any are left. One
+ * may still be waiting for its send to be recorded (`adoptOrphans`): only its
+ * age tells them apart, so the cut-off is the caller's to choose.
+ */
+async function deleteOrphans(
+  ctx: MutationCtx,
+  cutoff: number,
+  budget: Budget,
+): Promise<boolean> {
+  const limit = budget.events;
   const orphans = await ctx.db
     .query("events")
     .withIndex("by_orphan", (q) =>
       q.eq("orphan", true).lt("_creationTime", cutoff),
     )
-    .take(orphanLimit + 1);
-  if (orphans.length > orphanLimit) more = true;
-  for (const event of orphans.slice(0, orphanLimit)) {
-    await ctx.db.delete(event._id);
-  }
-  budget.events -= Math.min(orphans.length, orphanLimit);
-
-  return { removed, more };
+    .take(limit + 1);
+  const due = orphans.slice(0, limit);
+  for (const event of due) await ctx.db.delete(event._id);
+  budget.events -= due.length;
+  return orphans.length > limit;
 }
 
 /** Returns files deleted, or null when the attachment budget is out. */

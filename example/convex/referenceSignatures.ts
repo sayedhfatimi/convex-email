@@ -58,7 +58,7 @@ interface EmailMethods {
   retryInbound(ctx: ActionCtx, id: InboundId): Promise<{ acted: boolean; state: InboundView["state"] }>;
   purgeInbound(ctx: MutationCtx | ActionCtx, a: { id: MessageId | InboundId; tenant?: string }): Promise<{ purged: boolean }>;
   purgeMessage(ctx: MutationCtx | ActionCtx, a: { id: MessageId | InboundId; tenant?: string }): Promise<{ purged: boolean; reason?: "in_flight" }>;
-  cleanup(ctx: MutationCtx | ActionCtx, a: { olderThanMs: number; purge?: boolean }): Promise<{ removed: number; more: boolean }>;
+  cleanup(ctx: MutationCtx | ActionCtx, a: { olderThanMs: number; purge?: boolean; orphanedEventsOlderThanMs?: number }): Promise<{ removed: number; more: boolean }>;
 }
 
 // biome-ignore format: documented signatures are copied verbatim into docs/reference
