@@ -234,6 +234,40 @@ describe("read surface", () => {
     expect((await s.get(inboundId))?.forwardOf).toBeUndefined();
   });
 
+  test("a stored row from 0.2.0 without them still reads", async () => {
+    const s = await setup();
+    // The fields 0.2.0 wrote for an inbound message: no spam, no virus.
+    const messageId = await s.inComponent((ctx) =>
+      ctx.db.insert("messages", {
+        direction: "inbound",
+        provider: "ses",
+        stream: "transactional",
+        from: "bob@example.com",
+        to: ["support@example.com"],
+        cc: [],
+        bcc: [],
+        replyTo: [],
+        subject: "Hello",
+        headers: [],
+        tags: {},
+        rfcMessageId: "<m1@example.com>",
+        references: [],
+        threadId: "<m1@example.com>",
+        status: "received",
+        suppressedRecipients: [],
+        createdAt: 1,
+        updatedAt: 1,
+        verdicts: { spf: "pass", dkim: "pass", dmarc: "fail" },
+        verdictsSource: "provider",
+      }),
+    );
+    expect((await s.get(messageId))?.verdicts).toEqual({
+      spf: "pass",
+      dkim: "pass",
+      dmarc: "fail",
+    });
+  });
+
   test("an inbound message: get, body, attachmentUrl, then purged", async () => {
     const s = await setup();
     await s.t.action(s.email.inbound.receiveRaw, {

@@ -974,7 +974,13 @@ describe("parseWebhook", () => {
           bucket: "my-inbound-bucket",
           key: "mail/o3vrnil0e2ic28trm7dfhrc2v0clambda4nbp0g1",
         },
-        verdicts: { spf: "pass", dkim: "fail", dmarc: "neutral" },
+        verdicts: {
+          spf: "pass",
+          dkim: "fail",
+          dmarc: "neutral",
+          spam: "pass",
+          virus: "pass",
+        },
       },
     ]);
   });
@@ -992,7 +998,43 @@ describe("parseWebhook", () => {
     p.receipt.spfVerdict.status = "PROCESSING_FAILED";
     p.receipt.dkimVerdict.status = "WEIRD";
     const v = parse(p).inbound[0]?.verdicts;
-    expect(v).toEqual({ spf: "temperror", dmarc: "neutral" });
+    expect(v).toEqual({
+      spf: "temperror",
+      dmarc: "neutral",
+      spam: "pass",
+      virus: "pass",
+    });
+  });
+
+  /** The fixture's receipt with these spam and virus results. */
+  const scanned = (spamVerdict: unknown, virusVerdict: unknown) =>
+    parse({
+      ...receivedFixture,
+      receipt: { ...receivedFixture.receipt, spamVerdict, virusVerdict },
+    }).inbound[0]?.verdicts;
+
+  test("GRAY and PROCESSING_FAILED are kept apart from FAIL", () => {
+    expect(
+      scanned({ status: "GRAY" }, { status: "PROCESSING_FAILED" }),
+    ).toMatchObject({ spam: "gray", virus: "processing_failed" });
+    expect(
+      scanned({ status: "PROCESSING_FAILED" }, { status: "GRAY" }),
+    ).toMatchObject({ spam: "processing_failed", virus: "gray" });
+    expect(scanned({ status: "FAIL" }, { status: "FAIL" })).toMatchObject({
+      spam: "fail",
+      virus: "fail",
+    });
+  });
+
+  test("DISABLED and a missing verdict are absent", () => {
+    const authOnly = { spf: "pass", dkim: "fail", dmarc: "neutral" };
+    expect(scanned({ status: "DISABLED" }, undefined)).toEqual(authOnly);
+    expect(scanned(undefined, { status: "DISABLED" })).toEqual(authOnly);
+    // Nothing the library doesn't know reads as a result, least of all a pass.
+    for (const status of ["pass", "PASSED", " PASS", "", "constructor", 1]) {
+      expect(scanned({ status }, { status })).toEqual(authOnly);
+    }
+    expect(scanned("PASS", ["PASS"])).toEqual(authOnly);
   });
 
   test("a receipt without an S3 action is ignored", () => {

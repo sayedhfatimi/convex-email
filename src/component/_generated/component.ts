@@ -194,6 +194,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | "none"
               | "temperror"
               | "permerror";
+            spam?: "pass" | "fail" | "gray" | "processing_failed";
             spf?:
               | "pass"
               | "fail"
@@ -202,6 +203,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | "none"
               | "temperror"
               | "permerror";
+            virus?: "pass" | "fail" | "gray" | "processing_failed";
           };
         },
         string,
@@ -333,6 +335,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | "none"
               | "temperror"
               | "permerror";
+            spam?: "pass" | "fail" | "gray" | "processing_failed";
             spf?:
               | "pass"
               | "fail"
@@ -341,6 +344,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | "none"
               | "temperror"
               | "permerror";
+            virus?: "pass" | "fail" | "gray" | "processing_failed";
           };
         } | null,
         Name

@@ -3,7 +3,6 @@ import type { FunctionReference } from "convex/server";
 import { v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
 import { normalizeAddress } from "../shared/address.js";
-import type { Verdict } from "../shared/authResults.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
 import { mergePages, readPage } from "../shared/creationOrder.js";
 import { htmlToText } from "../shared/htmlToText.js";
@@ -14,6 +13,7 @@ import type {
   InboundForApp,
   ParsedInbound,
   ProviderName,
+  Verdicts,
 } from "../shared/types.js";
 import {
   vAddr,
@@ -200,6 +200,10 @@ function bound(parsed: ParsedInbound) {
     headers,
   };
 }
+
+/** True when a provider reported a spam or virus result and none of the others. */
+const onlyScans = (v: Verdicts | undefined): boolean =>
+  (v?.spam ?? v?.virus) !== undefined && !(v?.spf || v?.dkim || v?.dmarc);
 
 /**
  * Only the topmost Authentication-Results header counts, and only when the
@@ -461,11 +465,15 @@ export const process = internalAction({
 
       // Notification (or caller) verdicts win, then verdicts the provider
       // returned with the fetch; else a trusted host's header.
-      let verdicts: { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict } = {};
+      let verdicts: Verdicts = {};
       let verdictsSource: string | undefined;
       // Explicit verdicts, even `{}`, are authoritative: no header is read.
+      // A notification with only spam or virus results is not: it says
+      // nothing about SPF, DKIM or DMARC, so those are still looked for.
+      const notified = row.notification?.verdicts;
+      const scans = onlyScans(notified) ? notified : undefined;
       const given =
-        row.provider === "raw" ? row.verdicts : row.notification?.verdicts;
+        row.provider === "raw" ? row.verdicts : scans ? undefined : notified;
       if (given !== undefined) {
         verdicts = given;
         verdictsSource = row.provider === "raw" ? row.source : "provider";
@@ -482,6 +490,10 @@ export const process = internalAction({
           verdicts = fromHeader;
           verdictsSource = "authentication-results";
         }
+      }
+      if (scans) {
+        verdicts = { ...verdicts, ...scans };
+        verdictsSource ??= "provider";
       }
       const hash = await contentHash(parsed);
       const b = bound(parsed);

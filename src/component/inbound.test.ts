@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import appSchema from "../../test/app/schema.js";
 import { receivedInbound, resetScript, script } from "../../test/app/script.js";
 import receivingEmail from "../../test/fixtures/resend/receiving-email.json";
+import sesReceived from "../../test/fixtures/ses/received.json";
 import { createFakeAdapter } from "../adapters/fake.js";
 import {
   resetAdaptersForTesting,
@@ -1417,6 +1418,121 @@ describe("fetch rate", () => {
     expect((await s.rows())[0]).toMatchObject({
       state: "handled",
       attempts: 1,
+    });
+  });
+});
+
+describe("spam and virus results", () => {
+  /** Delivers the SES receipt fixture with this receipt, as SES sends it. */
+  const receive = async (
+    s: Awaited<ReturnType<typeof setup>>,
+    receipt: Record<string, unknown>,
+  ) => {
+    const { inbound } = sesAdapter.parseWebhook(
+      { ...sesReceived, receipt: { ...sesReceived.receipt, ...receipt } },
+      "d1",
+      {},
+    );
+    expect(inbound).toHaveLength(1);
+    setAdapterForTesting("ses", s.fake);
+    script.respond = () => ({ provider: "ses" });
+    await s.ingest("ses", ...inbound);
+    await s.drain();
+  };
+
+  test("an SES receipt's spam and virus results reach onInbound", async () => {
+    const s = await setup({ onInbound: true });
+    await receive(s, {
+      spamVerdict: { status: "GRAY" },
+      virusVerdict: { status: "FAIL" },
+    });
+    const verdicts = {
+      spf: "pass",
+      dkim: "fail",
+      dmarc: "neutral",
+      spam: "gray",
+      virus: "fail",
+    };
+    expect(receivedInbound).toHaveLength(1);
+    expect(last().verdicts).toEqual(verdicts);
+    const [msg] = await s.messages();
+    expect(msg?.verdictsSource).toBe("provider");
+    const view = await s.t.run(async (ctx) =>
+      ctx.runQuery(s.email.queries.get, { messageId: msg?._id as string }),
+    );
+    expect(view?.verdicts).toEqual(verdicts);
+  });
+
+  // No SPF, DKIM or DMARC status that the library knows.
+  const scansOnly = {
+    spfVerdict: undefined,
+    dkimVerdict: undefined,
+    dmarcVerdict: undefined,
+    spamVerdict: { status: "PASS" },
+    virusVerdict: { status: "PASS" },
+  };
+
+  test("a receipt with only scan results still reads the trusted header", async () => {
+    const s = await setup({
+      onInbound: true,
+      trustedAuthServIds: ["mx.example"],
+    });
+    s.setMail(
+      mail({
+        headers: [
+          {
+            name: "Authentication-Results",
+            value: "mx.example; spf=pass; dmarc=fail",
+          },
+        ],
+      }),
+    );
+    await receive(s, scansOnly);
+    expect(last().verdicts).toEqual({
+      spf: "pass",
+      dmarc: "fail",
+      spam: "pass",
+      virus: "pass",
+    });
+    expect((await s.messages())[0]?.verdictsSource).toBe(
+      "authentication-results",
+    );
+  });
+
+  test("a receipt with only scan results and no trusted header keeps them", async () => {
+    const s = await setup({ onInbound: true });
+    await receive(s, scansOnly);
+    expect(last().verdicts).toEqual({ spam: "pass", virus: "pass" });
+    expect((await s.messages())[0]?.verdictsSource).toBe("provider");
+  });
+
+  test("receiveRaw takes them, and no header is read", async () => {
+    const s = await setup({
+      onInbound: true,
+      trustedAuthServIds: ["mx.example"],
+    });
+    const eml = new TextEncoder().encode(
+      [
+        "Authentication-Results: mx.example; dmarc=pass",
+        "From: Bob <bob@example.com>",
+        "To: support@example.com",
+        "Subject: Hi",
+        "Message-ID: <raw-1@example.com>",
+        "",
+        "hello",
+        "",
+      ].join("\r\n"),
+    );
+    await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: eml.buffer as ArrayBuffer,
+      source: "mailbox-router",
+      verdicts: { spam: "fail", virus: "processing_failed" },
+    });
+    await s.drain();
+    expect(last().verdicts).toEqual({
+      spam: "fail",
+      virus: "processing_failed",
     });
   });
 });

@@ -5,6 +5,7 @@ import type {
   InboundNotification,
   NormalizedEvent,
   ParsedWebhook,
+  ScanVerdict,
 } from "../../shared/types.js";
 
 type Json = Record<string, unknown>;
@@ -51,8 +52,22 @@ const VERDICTS: Record<string, Verdict> = {
   PROCESSING_FAILED: "temperror",
 };
 
-function verdictOf(receipt: Json, key: string): Verdict | undefined {
-  return VERDICTS[str(section(receipt, key).status)];
+/** Spam and virus results keep SES's own four words, apart from each other. */
+const SCAN_VERDICTS: Record<string, ScanVerdict> = {
+  PASS: "pass",
+  FAIL: "fail",
+  GRAY: "gray",
+  PROCESSING_FAILED: "processing_failed",
+};
+
+/** The status in our words; one `words` doesn't list (`DISABLED`) is absent. */
+function verdictOf<V>(
+  words: Record<string, V>,
+  receipt: Json,
+  key: string,
+): V | undefined {
+  const status = str(section(receipt, key).status);
+  return Object.hasOwn(words, status) ? words[status] : undefined;
 }
 
 function bracketed(id: string): string {
@@ -173,7 +188,14 @@ function parseReceipt(payload: Json): InboundNotification | null {
     ["dkim", "dkimVerdict"],
     ["dmarc", "dmarcVerdict"],
   ] as const) {
-    const v = verdictOf(receipt, field);
+    const v = verdictOf(VERDICTS, receipt, field);
+    if (v) verdicts[name] = v;
+  }
+  for (const [name, field] of [
+    ["spam", "spamVerdict"],
+    ["virus", "virusVerdict"],
+  ] as const) {
+    const v = verdictOf(SCAN_VERDICTS, receipt, field);
     if (v) verdicts[name] = v;
   }
   return {

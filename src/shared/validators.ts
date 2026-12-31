@@ -26,6 +26,20 @@ export const vVerdict = v.union(
   v.literal("temperror"),
   v.literal("permerror"),
 );
+/** A provider's spam or virus scan of inbound mail. */
+export const vScanVerdict = v.union(
+  v.literal("pass"),
+  v.literal("fail"),
+  v.literal("gray"),
+  v.literal("processing_failed"),
+);
+export const vVerdicts = v.object({
+  spf: v.optional(vVerdict),
+  dkim: v.optional(vVerdict),
+  dmarc: v.optional(vVerdict),
+  spam: v.optional(vScanVerdict),
+  virus: v.optional(vScanVerdict),
+});
 export const vDisposition = v.union(
   v.literal("attachment"),
   v.literal("inline"),
@@ -129,24 +143,12 @@ export const vInboundNotification = v.object({
     v.object({ kind: v.literal("resend"), emailId: v.string() }),
     v.object({ kind: v.literal("s3"), bucket: v.string(), key: v.string() }),
   ),
-  verdicts: v.optional(
-    v.object({
-      spf: v.optional(vVerdict),
-      dkim: v.optional(vVerdict),
-      dmarc: v.optional(vVerdict),
-    }),
-  ),
+  verdicts: v.optional(vVerdicts),
 });
 
 export const vAddr = v.object({
   address: v.string(),
   name: v.optional(v.string()),
-});
-
-export const vVerdicts = v.object({
-  spf: v.optional(vVerdict),
-  dkim: v.optional(vVerdict),
-  dmarc: v.optional(vVerdict),
 });
 
 export const vParsedInbound = v.object({

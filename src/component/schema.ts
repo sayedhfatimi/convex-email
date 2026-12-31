@@ -114,7 +114,10 @@ export default defineSchema({
      * point at this message too, but only this row may purge its bodies.
      */
     inboundId: v.optional(v.id("inbound")),
-    /** Inbound only: SPF/DKIM/DMARC verdicts and who vouched for them. */
+    /**
+     * Inbound only: SPF/DKIM/DMARC and spam/virus verdicts, and who vouched
+     * for them (for the first three, when they come from different places).
+     */
     verdicts: v.optional(vVerdicts),
     verdictsSource: v.optional(v.string()),
     /** Inbound only: the cleaned HTML still has remote images (marked). */
