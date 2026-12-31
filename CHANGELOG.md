@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Three additions. `purgeMessage` deletes any one stored message when you say so, received mail carries the provider's spam and virus results, and `cleanup` can delete delivery events that match no message on a schedule of their own. Existing calls behave as before; only the spam and virus results need a look when you upgrade.
+Three additions. `purgeMessage` deletes any one stored message when you say so, received mail carries the provider's spam and virus results, and `cleanup` can delete delivery events that match no message on a schedule of their own. One fix: `cleanup` no longer fails on a large backlog. Existing calls behave as before, except that one `cleanup` call may do more or less than it did; only the spam and virus results need a look when you upgrade.
 
 **Upgrading:** `verdicts` on received mail can carry two new optional fields, `spam` and `virus`, and mail received through SES carries them whenever the receipt rule scans it. Convex refuses a field that a validator doesn't list, so check each place where your app lists the fields of `verdicts` by hand:
 
@@ -18,12 +18,17 @@ Add both to `verdicts`, each as `v.optional(v.union(v.literal("pass"), v.literal
 
 - `purgeMessage(ctx, { id, tenant? })` deletes any one stored message now, sent or received. A sent message in a final status goes with its events, attachments, stored bodies and a forward's note, in one transaction; while it is `queued` or `sending` nothing changes and the answer is `{ purged: false, reason: "in_flight" }`. A received message's id, or its inbound row's id, does exactly what `purgeInbound` does. Unknown, malformed, already purged and another tenant's ids answer `{ purged: false }`. A message with more than 1000 attachments or events is refused with nothing deleted. `sent` counts as final, and a hard bounce or complaint that arrives after the purge adds no suppression, so the next send to that address goes out: if you rely on suppression, wait for `delivered` or a few days. `purgeInbound` is unchanged.
 - `spam` and `virus` in `Verdicts`: the provider's own scan of received mail, each `"pass"`, `"fail"`, `"gray"` (scanned, but the provider could not tell) or `"processing_failed"` (it could not be scanned). They come from SES's `spamVerdict` and `virusVerdict` when the receipt rule scans mail, reach `onInbound` and `get`, and `receiveRaw` accepts them. A result that isn't reported, or a value the library doesn't know (`DISABLED`, for one), is absent, never a pass. Resend reports neither.
-- `cleanup` takes `orphanedEventsOlderThanMs`: delivery events that match no message are deleted once they were stored longer ago than this, whatever `olderThanMs` and `purge` are, within the same limits per call and the same `more`. An event that arrives after its message was deleted, by `purgeMessage` for one, may hold the recipient's address, and until now only `purge` removed it, at the age of the mail. Use a day or more: an event that arrives before its send is recorded waits the same way, and is lost if it is deleted first. Without the option `cleanup` behaves as before.
+- `cleanup` takes `orphanedEventsOlderThanMs`: delivery events that match no message are deleted once they were stored longer ago than this, whatever `olderThanMs` and `purge` are. They take turns with the rest of the work in a call, so neither holds the other back, and `more` covers them too. An event that arrives after its message was deleted, by `purgeMessage` for one, may hold the recipient's address, and until now only `purge` removed it, at the age of the mail. Use a day or more: an event that arrives before its send is recorded waits the same way, and is lost if it is deleted first. Without the option `cleanup` deletes what it did before.
+
+### Fixed
+
+- `cleanup` stays within the limits of its transaction, whatever backlog it meets. Its limits per call were counts of rows that could add up to more than the 4,096 index reads Convex allows. With `purge: true`, a backlog of many attachments and many unmatched events did, so every call failed and deleted nothing. Each call now checks what its transaction has left, including what your own mutation has used, and stops with `more: true` in time.
 
 ### Changed
 
+- `cleanup` has no fixed limits per call any more (they were 200 messages, 1000 attachments and 1000 events). A call does what fits in one transaction, so it may delete more or less than before, and it does a little of each kind of work in turn: bodies, rows, attachments never linked to a message, and events that match no message. Before, the later kinds waited until the earlier ones were done. What `cleanup` deletes, what it keeps and what `removed` and `more` mean are unchanged. In your tests it needs `convex-test` 0.0.48 or later.
 - Docs: the advice on the age at which `purge: true` may delete events that match no message is now a day or more, not hours.
-- More tests (892 → 925).
+- More tests (892 → 934).
 
 ## 0.2.0 — 2026-12-22
 
