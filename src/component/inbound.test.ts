@@ -1582,6 +1582,67 @@ describe("spam and virus results", () => {
   });
 });
 
+describe("malformedHeaders", () => {
+  const EVE = "From: eve@evil.test\r\n";
+  const ANN = "From: ann@example.test\r\nSubject: Order\r\n";
+  const mime = (raw: string) => new TextEncoder().encode(raw).buffer;
+  const receive = async (
+    s: Awaited<ReturnType<typeof setup>>,
+    raw: string,
+  ): Promise<void> => {
+    await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: mime(raw) as ArrayBuffer,
+      source: "router",
+      verdicts: { dmarc: "pass" },
+    });
+    await s.drain();
+  };
+
+  test("is on the hook's message, the stored one and get's view, and changes nothing else", async () => {
+    const s = await setup({ onInbound: true });
+    await receive(s, `X-A: a\r${EVE}${ANN}\r\nhi\r\n`);
+    const [m] = await s.messages();
+    expect(m?.malformedHeaders).toBe(true);
+    expect(last()).toMatchObject({
+      malformedHeaders: true,
+      from: { address: "ann@example.test" },
+      subject: "Order",
+      text: expect.stringMatching(/^hi\s*$/),
+      verdicts: { dmarc: "pass" },
+    });
+    const view = await s.t.query(s.email.queries.get, {
+      messageId: m?._id as Id<"messages">,
+    });
+    expect(view).toMatchObject({ malformedHeaders: true, truncated: false });
+    expect((await s.rows())[0]).toMatchObject({ state: "handled" });
+  });
+
+  test("is absent when the headers are well-formed", async () => {
+    const s = await setup({ onInbound: true });
+    await receive(s, `${ANN}\r\nhi\r\n`);
+    const [m] = await s.messages();
+    expect(m).not.toHaveProperty("malformedHeaders");
+    expect(last()).not.toHaveProperty("malformedHeaders");
+    const view = await s.t.query(s.email.queries.get, {
+      messageId: m?._id as Id<"messages">,
+    });
+    expect(view).not.toHaveProperty("malformedHeaders");
+  });
+
+  test("a retry of an unhandled message says the same", async () => {
+    const s = await setup({ onInbound: true });
+    script.onInbound = () => ({ handled: false });
+    await receive(s, `${ANN}junk\r\n${EVE}\r\nhi\r\n`);
+    const [row] = await s.rows();
+    expect(row?.state).toBe("unhandled");
+    await s.t.action(s.email.inbound.retry, { id: row?._id as Id<"inbound"> });
+    await s.drain();
+    expect(receivedInbound).toHaveLength(2);
+    expect(last().malformedHeaders).toBe(true);
+  });
+});
+
 describe("receiveRaw", () => {
   test("receiveRaw runs the same pipeline", async () => {
     const s = await setup({ onInbound: true });

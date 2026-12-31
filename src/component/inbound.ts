@@ -581,6 +581,7 @@ export const process = internalAction({
         headers: b.headers,
         contentHash: hash,
         truncated: b.truncated || derivedCut,
+        ...(parsed.malformedHeaders ? { malformedHeaders: true as const } : {}),
         ...(textFromHtml ? { textFromHtml: true as const } : {}),
         textStorageId,
         htmlStorageId,
@@ -923,6 +924,7 @@ async function buildForApp(
     verdicts: message.verdicts ?? {},
     threadId: message.threadId,
     ...(message.truncated ? { truncated: true } : {}),
+    ...(message.malformedHeaders ? { malformedHeaders: true as const } : {}),
     ...(message.tenantAdopted ? { tenantAdopted: true as const } : {}),
     ...(outbound
       ? {
@@ -1045,6 +1047,7 @@ export const commit = internalMutation({
     headers: v.array(v.object({ name: v.string(), value: v.string() })),
     contentHash: v.string(),
     truncated: v.boolean(),
+    malformedHeaders: v.optional(v.literal(true)),
     textFromHtml: v.optional(v.literal(true)),
     textStorageId: v.optional(v.id("_storage")),
     htmlStorageId: v.optional(v.id("_storage")),
@@ -1152,6 +1155,7 @@ export const commit = internalMutation({
       addrs: { from: args.from, to: args.to, cc: args.cc },
       contentHash: args.contentHash,
       ...(args.truncated ? { truncated: true } : {}),
+      ...(args.malformedHeaders ? { malformedHeaders: true as const } : {}),
       ...(args.textFromHtml ? { textFromHtml: true as const } : {}),
       ...(reused ? { messageIdReused: true } : {}),
       ...(adopted !== undefined ? { tenantAdopted: true as const } : {}),

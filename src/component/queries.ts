@@ -47,6 +47,8 @@ const vMessageView = v.object({
   textUrl: v.union(v.string(), v.null()),
   bodiesPurged: v.boolean(),
   truncated: v.boolean(),
+  /** Inbound: the header block isn't written as the standard says. */
+  malformedHeaders: v.optional(v.literal(true)),
   /** Inbound: the text was derived from the HTML (the sender sent no text part). */
   textFromHtml: v.boolean(),
   /** Outbound: the inbound message this forwards. */
@@ -127,6 +129,7 @@ export const get = query({
         : null,
       bodiesPurged: m.bodiesPurgedAt !== undefined,
       truncated: m.truncated === true,
+      malformedHeaders: m.malformedHeaders,
       textFromHtml: m.textFromHtml === true,
       forwardOf: m.forward?.of,
       deliveryAmbiguous: m.deliveryAmbiguous === true,
