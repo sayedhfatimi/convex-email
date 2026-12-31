@@ -446,8 +446,9 @@ async function attachmentsToDelete(
   const cost = ATTACHMENT_COST;
   const now = less(await room(ctx), after);
   if (now.reads < 1 || now.bytes < LARGEST_ROW) return "full";
-  // What the message can count on in a call that comes to it first: the two
-  // passes before it take a turn and a half each at most.
+  // What the message can count on once the passes before it have little left:
+  // two of them take a turn and a half each at most. With `purge` there are
+  // more, so it can wait some calls longer; they have less to do each time.
   const alone = less(less(call.start, after), {
     reads: 3 * call.turn.reads,
     bytes: 3 * call.turn.bytes,
