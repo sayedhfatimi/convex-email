@@ -21,7 +21,7 @@ Remove stored bodies and attachment files older than a cut-off, and with `purge:
 **Returns:** `Promise<{ removed: number; more: boolean }>`.
 
 - `removed`: how many stored files were deleted in this call (bodies, attachment files and kept raw MIME). Deleted rows are not counted.
-- `more`: `true` when the call stopped because its transaction was nearly full, so more work may remain. What it deleted stays deleted. Call `cleanup` again until it is `false`.
+- `more`: `true` when the call found more work than its transaction had room for. What it deleted stays deleted. Call `cleanup` again until it is `false`. A call with next to no room left can't look for work, and answers `true` too; see Behaviour.
 
 **Errors:**
 
@@ -38,8 +38,9 @@ Remove stored bodies and attachment files older than a cut-off, and with `purge:
 - A file that an attachment of another message still uses is kept; the file is deleted with the last row that uses it.
 - How much one call does: what fits in one transaction, with some room left over. Convex allows [4,096 index reads](https://docs.convex.dev/production/state/limits#transactions) in a transaction, and `cleanup` meets that limit first: an event takes about 1, an attachment 3, and a message with an HTML and a text body about 4, or 5 when its row goes too. Large rows can meet the limit on bytes sooner. A call that runs out of room returns `more: true`.
 - What comes first: nothing. While several kinds of work are waiting (bodies, rows, attachments never linked to a message, orphans), a call does a little of each in turn, and what one kind doesn't need goes to the others.
-- A message's attachments go in one call, together. The events of a purged message can go over several calls, and its row goes last.
-- Call it from a mutation that does little else, and repeat it from an action, as below. Whatever the calling mutation has read or written counts towards the same limits, so a mutation that is nearly full gets `more: true` with nothing deleted, and a loop inside one mutation can fail and undo it all.
+- A message's attachments go in one call, together, when a call has room for them all: up to about 1,170 when the calling mutation does nothing else, fewer when it leaves less room. With more than that, each call deletes as many as fit, and the message and the rest of its attachments stay for the next one. Until the last, [`get`](sending.md#get) can show the message with some of its attachments. No file is ever left without its row, or a row without its file. The events of a purged message can go over several calls, and its row goes last.
+- A forward of a received message that is partly cleaned is refused, like that of a cleaned one, so it never goes out with some of the files: the first of those calls also deletes the message's bodies, and `bodiesPurged` is `true` from then on. Received mail has at most 100 attachments, so this happens only when the calling mutation leaves little room. A sent message can't be forwarded; its bodies go with the last of its attachments.
+- Call it from a mutation that does little else, and repeat it from an action, as below. Whatever the calling mutation has read or written counts towards the same limits, so a loop inside one mutation can fail and undo it all. With less room a call does less, and it still deletes something each time, down to about 300 of the 4,096 index reads and 2 of the 16 MiB (of reads, and of writes). `cleanup` leaves the last 256 reads and 1 MiB to your mutation. Below that it deletes nothing, and `more` still says whether there is work, down to about 50 index reads and 2 MiB of reads; with less it is always `true`. Rows near Convex's limit of 1 MiB each need more room: up to about 8 MiB.
 - Costs of `purge: true`: a reply to a purged message no longer joins its thread, a purged inbound row no longer de-duplicates a redelivered notification, and the `idempotencyKey` of a purged message can be used again. Keep your own copy of the events you need; see [Keep a delivery audit trail](../guides/audit-trail.md).
 - A forward of an inbound message whose body `cleanup` removed is refused by [`forward`](sending.md#forward) with `forward: the original's body was removed by cleanup`, and a [`get`](sending.md#get) for a cleaned message returns `null` for its body URLs.
 - The component does not schedule `cleanup`. Call it from your own cron job, for example once a day.
@@ -91,7 +92,7 @@ Remove any one stored message now, sent or received. It works from a mutation or
 
 **Errors:**
 
-- `message too large to purge`: the sent message has more attachments or events than one call can delete (1000 of each). Nothing is deleted. `cleanup` with `purge: true` still removes a message with more events than that, over several calls.
+- `message too large to purge`: the sent message has more attachments or events than one call can delete (1000 of each). Nothing is deleted. `cleanup` with `purge: true` still removes such a message, over several calls.
 - `inbound message too large to purge`: the same, for a received message.
 
 **Behaviour:**
