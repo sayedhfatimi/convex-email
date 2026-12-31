@@ -294,6 +294,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           htmlUrl: string | null;
           id: string;
           inReplyTo?: string;
+          malformedHeaders?: true;
           provider: "resend" | "ses" | "raw";
           replyTo: Array<string>;
           rfcMessageId: string;

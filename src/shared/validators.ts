@@ -175,6 +175,7 @@ export const vParsedInbound = v.object({
     }),
   ),
   truncated: v.optional(v.boolean()),
+  malformedHeaders: v.optional(v.literal(true)),
   verdicts: v.optional(vVerdicts),
 });
 
@@ -204,6 +205,7 @@ export const vInboundForApp = v.object({
   verdicts: vVerdicts,
   threadId: v.string(),
   truncated: v.optional(v.boolean()),
+  malformedHeaders: v.optional(v.literal(true)),
   tenantAdopted: v.optional(v.literal(true)),
   parent: v.optional(
     v.object({

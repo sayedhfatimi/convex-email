@@ -203,6 +203,11 @@ export type ParsedInbound = {
   /** True when the adapter skipped content (attachment caps, size limits). */
   truncated?: boolean;
   /**
+   * Set when the message's own header block isn't written as the standard
+   * says. Only raw MIME can tell: absent for Resend, which sends JSON.
+   */
+  malformedHeaders?: true;
+  /**
    * Verdicts the provider itself reported at fetch time (Resend's Receiving
    * API). They rank with a notification's verdicts: above any
    * Authentication-Results header.
@@ -257,6 +262,14 @@ export type InboundForApp = {
   threadId: string;
   /** True when sender-controlled content was cut to fit storage limits. */
   truncated?: boolean;
+  /**
+   * Set when the message's own header block isn't written as the standard
+   * says, so another program may have read other headers in it, another `From`
+   * too, than you get here: don't take the sender for proved. Absent when
+   * nothing was found, for mail stored before 0.3.0, and always for Resend,
+   * which doesn't hand over the raw headers.
+   */
+  malformedHeaders?: true;
   /**
    * Set when the message arrived with no tenant (an account-level route and
    * no default tenant) and took `tenant` from the outbound message it

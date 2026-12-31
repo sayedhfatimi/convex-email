@@ -1,5 +1,6 @@
 import PostalMime, { addressParser } from "postal-mime";
 import { parseAddressList } from "./address";
+import { hasMalformedHeaders } from "./headerBlock";
 import type { Addr, ParsedInbound } from "./types";
 
 type PmAddress = {
@@ -78,6 +79,9 @@ export async function parseMime(bytes: ArrayBuffer): Promise<ParsedInbound> {
     html: email.html,
     headers: email.headers.map((h) => ({ name: h.key, value: h.value })),
     date: Number.isNaN(date) ? undefined : date,
+    ...(hasMalformedHeaders(new Uint8Array(bytes))
+      ? { malformedHeaders: true as const }
+      : {}),
     attachments: email.attachments.map((a) => {
       // postal-mime (attachmentEncoding "arraybuffer") already hands back a
       // standalone ArrayBuffer, so keep it; only copy the other shapes.
