@@ -357,6 +357,25 @@ describe("deliver.run", () => {
     );
   });
 
+  // An earlier version could queue such a message again.
+  test.each([
+    ["wholly", { bodiesPurgedAt: 1, textStorageId: undefined }],
+    ["partly", { bodiesPurging: true }],
+  ])(
+    "a queued message that was %s cleaned fails, and is never sent",
+    async (_, cleaned) => {
+      const { t, fake, send, get, drain } = await setup();
+      const r = await send();
+      await patchComponent(t, (db) => db.patch(r.messageId, cleaned));
+      await drain();
+      expect(await get(r.messageId)).toMatchObject({
+        status: "failed",
+        error: "the message's body was removed by cleanup",
+      });
+      expect(fake.sent).toEqual([]);
+    },
+  );
+
   test("a List-Unsubscribe message with no stored settings fails permanently", async () => {
     const { t, fake, send, get, drain } = await setup();
     const r = await send({ category: "news" });
@@ -838,6 +857,36 @@ describe("retrySend", () => {
       t.mutation(email.send.retry, { messageId: r.messageId as never }),
     ).rejects.toThrow(/provider accepted/);
     expect((await get(r.messageId)).status).toBe("failed");
+  });
+
+  test("refuses a message whose body cleanup removed, whatever force says", async () => {
+    const { t, email, fake, send, get, drain } = await setup([
+      { ok: false, retryable: false, error: "invalid" },
+    ]);
+    const r = await send();
+    await drain();
+    vi.setSystemTime(Date.now() + 1000);
+    await t.mutation(email.cleanup.run, { olderThanMs: 0 });
+    // An earlier attempt with no answer doesn't hide the reason.
+    await patchComponent(t, (db) =>
+      db.patch(r.messageId, { deliveryAmbiguous: true }),
+    );
+    const before = await get(r.messageId);
+    expect(before).toMatchObject({
+      status: "failed",
+      bodiesPurgedAt: expect.any(Number),
+    });
+    for (const force of [undefined, true]) {
+      await expect(
+        t.mutation(email.send.retry, {
+          messageId: r.messageId as never,
+          ...(force ? { force } : {}),
+        }),
+      ).rejects.toThrow("retrySend: the message's body was removed by cleanup");
+    }
+    await drain();
+    expect(await get(r.messageId)).toEqual(before);
+    expect(fake.sent).toHaveLength(1);
   });
 
   test("an attempt with no provider answer needs force", async () => {

@@ -1292,6 +1292,50 @@ describe("cleanup.run", () => {
         },
       );
 
+      test.each([[false], [true]])(
+        "a failed message too large for one call can't be sent again in part (purge: %s)",
+        async (purge) => {
+          const { t, email, inComponent, cleanup } = await setup(QUARTER);
+          const giant = await inComponent((ctx) =>
+            message(ctx, {}, { status: "failed" }),
+          );
+          await seed(inComponent, 600, (ctx) => attach(ctx, giant));
+          vi.advanceTimersByTime(2 * DAY);
+          const retry = (force: boolean) =>
+            t.run(async (ctx) =>
+              ctx.runMutation(email.send.retry, {
+                messageId: giant,
+                force,
+              } as never),
+            );
+          expect((await cleanup(DAY, purge)).more).toBe(true);
+          const left = (await rows(inComponent, "attachments")).length;
+          expect(left).toBeGreaterThan(0);
+          expect(left).toBeLessThan(600);
+          for (const force of [false, true]) {
+            await expect(retry(force)).rejects.toThrow(
+              "retrySend: the message's body was removed by cleanup",
+            );
+          }
+          expect((await rows(inComponent, "messages"))[0]).toMatchObject({
+            status: "failed",
+            bodiesPurging: true,
+          });
+          await drain(() => cleanup(DAY, purge));
+          expect(await files(inComponent)).toBe(0);
+          expect(await rows(inComponent, "attachments")).toHaveLength(0);
+          const after = await rows(inComponent, "messages");
+          expect(after).toHaveLength(purge ? 0 : 1);
+          if (!purge) {
+            // The mark goes with the last part; what is left is refused too.
+            expect(after[0]).not.toHaveProperty("bodiesPurging");
+            await expect(retry(true)).rejects.toThrow(
+              "retrySend: the message's body was removed by cleanup",
+            );
+          }
+        },
+      );
+
       test("a day's orphans as large as a call never hold the purge back", async () => {
         const { inComponent, cleanup } = await setup(QUARTER);
         await seed(inComponent, 60, (ctx) => message(ctx, { events: 5 }));

@@ -24,6 +24,7 @@ import {
   internalQuery,
   type MutationCtx,
 } from "./_generated/server.js";
+import { isCleaned } from "./cleanup.js";
 import {
   CREDENTIALS_FAILED,
   cleanError,
@@ -676,6 +677,11 @@ export const run = internalAction({
       );
       if (!composed) return null;
       ({ message, attachments } = composed);
+    }
+    // `cleanup` leaves a message in flight alone and `send.retry` refuses a
+    // cleaned one, but an earlier version could queue it: never send a blank.
+    if (isCleaned(message)) {
+      return await fail("the message's body was removed by cleanup");
     }
 
     const creds = await fetchCredentials(ctx, config, {
