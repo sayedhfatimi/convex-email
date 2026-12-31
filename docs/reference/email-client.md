@@ -165,7 +165,7 @@ keepRawMime?: boolean;
 Whether the raw message handed to `receiveRaw` is kept after it is processed.
 
 - Default `false`: `receiveRaw` stores the bytes, reads them back to process the message, and deletes them afterwards.
-- With `true` the file is kept until `cleanup` or `purgeInbound` removes it.
+- With `true` the file is kept until `cleanup`, `purgeInbound` or `purgeMessage` removes it.
 - It applies to `receiveRaw` only. Mail that arrives through a provider is not stored raw.
 
 **See also:** [`receiveRaw`](inbound.md#receiveraw), [`cleanup`](housekeeping.md#cleanup).
