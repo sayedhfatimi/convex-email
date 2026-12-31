@@ -1,0 +1,57 @@
+{
+  "get-started/README.md": { "title": "Get started", "weight": 10 },
+  "get-started/resend.md": { "title": "Resend set-up", "weight": 20 },
+  "get-started/ses.md": { "title": "Amazon SES set-up", "weight": 30 },
+  "get-started/test-mode.md": { "title": "Test mode", "weight": 40 },
+  "what-your-app-writes.md": { "title": "What your app writes", "weight": 50 },
+  "mailbox.md": { "title": "Build a mailbox", "weight": 60 },
+  "sending.md": { "title": "Sending", "weight": 70 },
+  "security.md": {
+    "title": "Credentials and the security model",
+    "weight": 80
+  },
+  "tenants.md": { "title": "Tenants", "weight": 90 },
+  "delivery-events.md": { "title": "Delivery events", "weight": 100 },
+  "inbound.md": { "title": "Inbound mail", "weight": 110 },
+  "housekeeping.md": { "title": "Housekeeping", "weight": 120 },
+  "verified-live.md": { "title": "Verified live", "weight": 130 },
+  "guides/README.md": { "title": "Guides", "weight": 140 },
+  "guides/support-desk.md": { "title": "Build a support desk", "weight": 150 },
+  "guides/reply-by-email.md": { "title": "Reply by email", "weight": 160 },
+  "guides/team-inbox.md": {
+    "title": "Build a team inbox per tenant",
+    "weight": 170
+  },
+  "guides/forward-to-a-person.md": {
+    "title": "Forward to a person",
+    "weight": 180
+  },
+  "guides/newsletter.md": { "title": "Send a newsletter", "weight": 190 },
+  "guides/audit-trail.md": {
+    "title": "Keep a delivery audit trail",
+    "weight": 200
+  },
+  "providers/README.md": { "title": "Providers", "weight": 210 },
+  "providers/split-sending-and-receiving.md": {
+    "title": "Send on one provider, receive on another",
+    "weight": 215
+  },
+  "providers/resend-to-ses.md": {
+    "title": "Moving from Resend to SES",
+    "weight": 220
+  },
+  "reference/README.md": { "title": "API reference", "weight": 230 },
+  "reference/email-client.md": { "title": "Email client", "weight": 240 },
+  "reference/mounting.md": { "title": "Mounting", "weight": 250 },
+  "reference/sending.md": { "title": "Sending", "weight": 260 },
+  "reference/inbound.md": { "title": "Inbound", "weight": 270 },
+  "reference/suppressions-and-unsubscribes.md": {
+    "title": "Suppressions and unsubscribes",
+    "weight": 280
+  },
+  "reference/http-handlers.md": { "title": "HTTP handlers", "weight": 290 },
+  "reference/hooks.md": { "title": "Hooks and callbacks", "weight": 300 },
+  "reference/housekeeping.md": { "title": "Housekeeping", "weight": 310 },
+  "reference/types.md": { "title": "Types and validators", "weight": 320 },
+  "reference/testing.md": { "title": "Testing", "weight": 330 }
+}
