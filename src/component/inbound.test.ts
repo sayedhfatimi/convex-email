@@ -1646,6 +1646,23 @@ describe("malformedHeaders", () => {
     },
   );
 
+  test("is set for a sender's address that was cut, which can end in another domain", async () => {
+    const s = await setup({ onInbound: true });
+    const local = "x".repeat(320 - "@good.example".length);
+    await receive(s, `From: <${local}@good.example.evil.test>\r\n\r\nhi\r\n`);
+    expect(last()).toMatchObject({
+      malformedHeaders: true,
+      from: { address: `${local}@good.example` },
+    });
+  });
+
+  test("is set for a From cut to fit on a message from any adapter", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ headers: [{ name: "From", value: "x".repeat(9000) }] }));
+    await s.notify(note());
+    expect(last()).toMatchObject({ malformedHeaders: true, truncated: true });
+  });
+
   test("is absent when only other headers are dropped", async () => {
     const s = await setup({ onInbound: true });
     await receive(s, `${ANN}${"X-A: a\r\n".repeat(300)}\r\nhi\r\n`);

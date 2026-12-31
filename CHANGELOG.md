@@ -45,7 +45,7 @@ An `onInbound` call that this version has queued can't run after you go back, be
 - `onInbound` is called by a mutation of the component, no longer by its queue directly, so that `copies` is read in its transaction. That takes one level of nested calls: inside the hook, `ctx.runMutation` and `ctx.runQuery` can now be nested six deep, where seven worked, and calls into components count. Deeper than that, Convex refuses the call with `Cross component call depth limit exceeded`, and the row ends `unhandled`.
 - `cleanup` has no fixed limits per call any more (they were 200 messages, 1000 attachments and 1000 events). A call does what fits in one transaction, so it may delete more or less than before, and it does a little of each kind of work in turn: bodies, rows, attachments never linked to a message, and events that match no message. Before, the later kinds waited until the earlier ones were done. What `cleanup` deletes, what it keeps and what `removed` and `more` mean are unchanged. In your tests it needs `convex-test` 0.0.48 or later.
 - Docs: the advice on the age at which `purge: true` may delete events that match no message is now a day or more, not hours.
-- More tests (892 → 1047).
+- More tests (892 → 1049).
 
 ## 0.2.0 — 2026-12-22
 

@@ -246,7 +246,7 @@ async function fileMessage(
 What it does with each message:
 
 - **DMARC failed:** forged. It goes in the spam folder and is handled.
-- **New thread, DMARC passed:** it opens a ticket.
+- **New thread, DMARC passed** (and no `malformedHeaders`): it opens a ticket.
 - **New thread, no DMARC pass** (any other verdict, such as `none` or `temperror`, or no verdict at all): it is held for a person, unhandled, with a `supportHeld` row in its tenant. Each run deletes the message's `supportHeld` row first, so the row goes once the message is handled.
 - **Follow-up on an existing ticket:** it is filed on the ticket. It reopens the ticket only when it is verified; otherwise it is filed as unverified and the ticket is left as it was.
 - **A mail that is already on the ticket:** nothing changes. A customer's server may deliver one mail to two of your addresses by itself (`support@` and `sales@`, say), and each delivery is a message of its own in the same thread, with the others in its `copies`. Without this check the mail is on the ticket twice, and the second could reopen a ticket an agent has just closed. A copy on another ticket doesn't count: it can be another customer's (see [Auth and tenants](#auth-and-tenants)).
