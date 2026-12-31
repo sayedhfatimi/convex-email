@@ -137,7 +137,11 @@ export default defineSchema({
      * sender was one of that outbound message's recipients).
      */
     tenantAdopted: v.optional(v.literal(true)),
-    /** Inbound only: another inbound message already used this Message-ID. */
+    /**
+     * Inbound only: an inbound message with another sender or other content
+     * already used this Message-ID. The same mail delivered to another address
+     * is a message of its own too, and doesn't count as one.
+     */
     messageIdReused: v.optional(v.boolean()),
     /** Set by `cleanup` once the bodies and attachments have been removed. */
     bodiesPurgedAt: v.optional(v.number()),
@@ -242,7 +246,11 @@ export default defineSchema({
     tenant: v.optional(v.string()),
     /** `tenant` was adopted from our message the mail answers, not the route's. */
     tenantAdopted: v.optional(v.literal(true)),
-    /** What the provider told us: where the content lives, who it was for. */
+    /**
+     * What the provider told us: where the content lives, who it was for. Once
+     * the message is stored, `recipients` leaves out the addresses that had the
+     * same mail in an earlier one.
+     */
     notification: v.optional(vInboundNotification),
     source: v.optional(v.string()),
     /** Verdicts the caller handed to `receiveRaw`. */

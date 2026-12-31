@@ -223,7 +223,9 @@ export type InboundForApp = {
    * recipients; Resend: `received_for`, or the headers when it has none,
    * only addresses at your `ownDomains`, so it can be empty when the mail
    * was delivered to none of them), lower-cased. Can name Bcc'd addresses:
-   * show a tenant only its own. Absent for `receiveRaw`.
+   * show a tenant only its own. A mail that is delivered again for more
+   * addresses is another message, which names only those new to it. Absent
+   * for `receiveRaw`.
    */
   deliveredTo?: string[];
   subject: string;
