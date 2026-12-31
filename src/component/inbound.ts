@@ -183,11 +183,6 @@ function bound(parsed: ParsedInbound) {
     headers.push({ name: h.name, value });
     headerBytes += size;
   }
-  // A `From` that the app doesn't get whole, but another program does.
-  const isFrom = (h: { name: string }) => h.name.toLowerCase() === "from";
-  const hidesFrom = parsed.headers.some(
-    (h, i) => isFrom(h) && headers[i]?.value !== h.value,
-  );
   // Only the last (nearest) references are kept; the rest are never read.
   if (parsed.references.length > MAX_REFERENCES) truncated = true;
   const refs = parsed.references.slice(-MAX_REFERENCES).flatMap((r) => {
@@ -204,6 +199,12 @@ function bound(parsed: ParsedInbound) {
       a.contentId === undefined ? undefined : cut(a.contentId, MAX_FILENAME),
   }));
   const from = list([parsed.from])[0] ?? { address: "" };
+  // A `From` that the app doesn't get whole, but another program does. A cut
+  // address can even end in another domain.
+  const isFrom = (h: { name: string }) => h.name.toLowerCase() === "from";
+  const hidesFrom =
+    from.address !== parsed.from.address ||
+    parsed.headers.some((h, i) => isFrom(h) && headers[i]?.value !== h.value);
   const to = list(parsed.to);
   const cc = list(parsed.cc);
   const replyTo = list(parsed.replyTo);
