@@ -27,7 +27,20 @@ type InComponent = {
   runInComponent: <T>(path: string, f: (ctx: Ctx) => Promise<T>) => Promise<T>;
 };
 
-async function setup() {
+/**
+ * A quarter of Convex's limits, enforced. `convex-test` doesn't charge a
+ * delete as the index read it is on a real backend, only as a document
+ * written, so writes get the limit of index reads here.
+ */
+const QUARTER = {
+  databaseQueries: 1024,
+  documentsWritten: 1024,
+  documentsRead: 8000,
+};
+
+async function setup(
+  transactionLimits: boolean | Record<string, number> = false,
+) {
   vi.useFakeTimers();
   resetScript();
   script.respond = () => ({
@@ -36,7 +49,11 @@ async function setup() {
     webhookSecret: "w",
   });
   setAdapterForTesting("resend", createFakeAdapter());
-  const t = convexTest(appSchema, appModules);
+  const t = convexTest({
+    schema: appSchema,
+    modules: appModules,
+    transactionLimits,
+  });
   const email = register(t);
   const handle = await t.run(
     async () =>
@@ -133,10 +150,10 @@ describe("cleanup.run", () => {
     ).toHaveLength(0);
   });
 
-  test("is bounded per call: removes up to the batch and reports more", async () => {
-    const { inComponent, cleanup } = await setup();
+  test("is bounded per call: removes what fits and reports more", async () => {
+    const { inComponent, cleanup } = await setup(QUARTER);
     await inComponent(async (ctx) => {
-      for (let i = 0; i < 205; i++) {
+      for (let i = 0; i < 900; i++) {
         const storageId = await ctx.storage.store(new Blob([`f${i}`]));
         await ctx.db.insert("attachments", {
           storageId,
@@ -148,8 +165,13 @@ describe("cleanup.run", () => {
       }
     });
     vi.advanceTimersByTime(2 * DAY);
-    expect(await cleanup(DAY)).toEqual({ removed: 200, more: true });
-    expect(await cleanup(DAY)).toEqual({ removed: 5, more: false });
+    const first = await cleanup(DAY);
+    expect(first.more).toBe(true);
+    expect(first.removed).toBeGreaterThan(0);
+    expect(await cleanup(DAY)).toEqual({
+      removed: 900 - first.removed,
+      more: false,
+    });
     expect(await cleanup(DAY)).toEqual({ removed: 0, more: false });
   });
 
@@ -356,12 +378,11 @@ describe("cleanup.run", () => {
     expect(await cleanup(DAY)).toEqual({ removed: 1, more: false });
   });
 
-  test("a run that spends the whole budget on outbound reports more", async () => {
-    const { inComponent, cleanup } = await setup();
+  test("a backlog of outbound mail never holds inbound mail back", async () => {
+    const { inComponent, cleanup } = await setup(QUARTER);
     await inComponent(async (ctx) => {
-      // `rejected` is the last outbound status scanned: exactly the batch.
-      for (let i = 0; i < 200; i++) {
-        await insertMessage(ctx, { status: "rejected" }, true);
+      for (let i = 0; i < 500; i++) {
+        await insertMessage(ctx, { status: "rejected" });
       }
       const messageId = await insertMessage(
         ctx,
@@ -379,8 +400,9 @@ describe("cleanup.run", () => {
       );
     });
     vi.advanceTimersByTime(2 * DAY);
-    expect(await cleanup(DAY)).toEqual({ removed: 200, more: true });
-    expect(await cleanup(DAY)).toEqual({ removed: 1, more: false });
+    // The one stored file is the inbound message's body.
+    expect(await cleanup(DAY)).toEqual({ removed: 1, more: true });
+    expect(await cleanup(DAY)).toEqual({ removed: 0, more: false });
   });
 
   test("a handled duplicate row never purges the original's bodies", async () => {
@@ -428,24 +450,25 @@ describe("cleanup.run", () => {
   });
 
   describe("purge", () => {
-    test("purge waits for the next call when the body passes spend the budget", async () => {
-      const { inComponent, cleanup } = await setup();
-      // Ten messages with 100 attachments each spend the whole attachment
-      // budget (1000) while the message budget is not touched.
-      await inComponent(async (ctx) => {
-        for (let i = 0; i < 10; i++) {
+    test("a purge of messages with many attachments takes several calls, each with some of them", async () => {
+      const { inComponent, cleanup } = await setup(QUARTER);
+      for (let i = 0; i < 10; i++) {
+        await inComponent(async (ctx) => {
           const id = await insertMessage(ctx, { status: "rejected" }, true);
           for (let a = 0; a < 100; a++) await attach(ctx, id);
-        }
-      });
+        });
+      }
       vi.advanceTimersByTime(2 * DAY);
-      expect(await cleanup(DAY, true)).toEqual({ removed: 1010, more: true });
-      expect(await rows(inComponent, "messages")).toHaveLength(10);
+      let removed = 0;
       let more = true;
       for (let i = 0; i < 10 && more; i++) {
-        more = (await cleanup(DAY, true)).more;
+        const call = await cleanup(DAY, true);
+        expect(call.removed).toBeGreaterThan(0);
+        removed += call.removed;
+        more = call.more;
       }
       expect(more).toBe(false);
+      expect(removed).toBe(1010);
       expect(await rows(inComponent, "messages")).toHaveLength(0);
     });
 
@@ -822,10 +845,9 @@ describe("cleanup.run", () => {
     });
 
     test("repeated calls drain with more", async () => {
-      const { inComponent, cleanup } = await setup();
+      const { inComponent, cleanup } = await setup(QUARTER);
       await inComponent(async (ctx) => {
-        for (let i = 0; i < 250; i++) {
-          // Bodies already gone, so the body pass leaves the row budget whole.
+        for (let i = 0; i < 350; i++) {
           const id = await insertMessage(ctx, {
             status: "sent",
             bodiesPurgedAt: 1,
@@ -835,32 +857,255 @@ describe("cleanup.run", () => {
       });
       vi.advanceTimersByTime(2 * DAY);
       expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: true });
-      expect(await rows(inComponent, "messages")).toHaveLength(50);
-      expect(await rows(inComponent, "events")).toHaveLength(50);
+      const left = (await rows(inComponent, "messages")).length;
+      expect(left).toBeGreaterThan(0);
+      expect(left).toBeLessThan(350);
+      // A message goes with its events.
+      expect(await rows(inComponent, "events")).toHaveLength(left);
       expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
       expect(await rows(inComponent, "messages")).toHaveLength(0);
       expect(await rows(inComponent, "events")).toHaveLength(0);
     });
 
     test("repeated calls drain with more: a message with more events than one call deletes", async () => {
-      const { inComponent, cleanup } = await setup();
-      await inComponent(async (ctx) => {
-        const id = await insertMessage(ctx, {
-          status: "sent",
-          bodiesPurgedAt: 1,
+      const { inComponent, cleanup } = await setup(QUARTER);
+      const id = await inComponent((ctx) =>
+        insertMessage(ctx, { status: "sent", bodiesPurgedAt: 1 }),
+      );
+      for (let i = 0; i < 2; i++) {
+        await inComponent(async (ctx) => {
+          for (let j = 0; j < 500; j++) {
+            await ctx.db.insert("events", event(id));
+          }
         });
-        for (let i = 0; i < 1500; i++) {
-          await ctx.db.insert("events", event(id));
-        }
-      });
+      }
       vi.advanceTimersByTime(2 * DAY);
       expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: true });
       // The events deleted so far stay deleted; the row waits for the rest.
       expect(await rows(inComponent, "messages")).toHaveLength(1);
-      expect(await rows(inComponent, "events")).toHaveLength(500);
+      const left = (await rows(inComponent, "events")).length;
+      expect(left).toBeGreaterThan(0);
+      expect(left).toBeLessThan(1000);
       expect(await cleanup(DAY, true)).toEqual({ removed: 0, more: false });
       expect(await rows(inComponent, "messages")).toHaveLength(0);
       expect(await rows(inComponent, "events")).toHaveLength(0);
+    });
+
+    describe("the limits of one transaction", () => {
+      const HTML_AND_TEXT = 2;
+      /** Seeds in several transactions, since the limits hold there too. */
+      const seed = async (
+        inComponent: InComponentFn,
+        count: number,
+        one: (ctx: Ctx) => Promise<unknown>,
+      ) => {
+        for (let i = 0; i < count; i += 10) {
+          await inComponent(async (ctx) => {
+            for (let j = i; j < Math.min(count, i + 10); j++) await one(ctx);
+          });
+        }
+      };
+      const seedOrphans = (inComponent: InComponentFn, count: number) =>
+        seed(inComponent, count, (ctx) =>
+          ctx.db.insert("events", orphan("late")),
+        );
+      const message = async (
+        ctx: Ctx,
+        with_: { attachments?: number; events?: number },
+        over: Record<string, unknown> = {},
+      ) => {
+        const id = await insertMessage(
+          ctx,
+          {
+            status: "delivered",
+            htmlStorageId: await ctx.storage.store(new Blob(["<p>h</p>"])),
+            ...over,
+          },
+          true,
+        );
+        for (let i = 0; i < (with_.attachments ?? 0); i++) {
+          await attach(ctx, id);
+        }
+        for (let i = 0; i < (with_.events ?? 0); i++) {
+          await ctx.db.insert("events", event(id));
+        }
+        return id;
+      };
+      const drain = async (
+        call: () => Promise<{ removed: number; more: boolean }>,
+      ) => {
+        const calls: { removed: number; more: boolean }[] = [];
+        do {
+          calls.push(await call());
+          expect(calls.length).toBeLessThan(50);
+        } while (calls.at(-1)?.more);
+        return {
+          calls: calls.length,
+          removed: calls.reduce((sum, c) => sum + c.removed, 0),
+        };
+      };
+      const orphans = async (inComponent: InComponentFn) =>
+        (await rows(inComponent, "events")).filter((r) => r.orphan).length;
+
+      test("messages with files and many orphans: each call keeps its work, and the calls end", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
+        await seed(inComponent, 60, (ctx) => message(ctx, { attachments: 4 }));
+        await seedOrphans(inComponent, 800);
+        vi.advanceTimersByTime(2 * DAY);
+        const { calls, removed } = await drain(() =>
+          cleanup(DAY, undefined, DAY),
+        );
+        expect(calls).toBeGreaterThan(1);
+        expect(removed).toBe(60 * (4 + HTML_AND_TEXT));
+        expect(await files(inComponent)).toBe(0);
+        expect(await rows(inComponent, "attachments")).toHaveLength(0);
+        expect(await rows(inComponent, "events")).toHaveLength(0);
+        expect(await rows(inComponent, "messages")).toHaveLength(60);
+      });
+
+      test("a purge of messages, their events and orphans: the same", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
+        await seed(inComponent, 30, (ctx) =>
+          message(ctx, { attachments: 10, events: 3 }),
+        );
+        await seedOrphans(inComponent, 900);
+        vi.advanceTimersByTime(2 * DAY);
+        const { calls, removed } = await drain(() => cleanup(DAY, true));
+        expect(calls).toBeGreaterThan(1);
+        expect(removed).toBe(30 * (10 + HTML_AND_TEXT));
+        for (const table of ["messages", "attachments", "events"]) {
+          expect(await rows(inComponent, table)).toHaveLength(0);
+        }
+        expect(await files(inComponent)).toBe(0);
+      });
+
+      test("large events stay within the bytes a transaction may read", async () => {
+        const { inComponent, cleanup } = await setup(true);
+        // 16 KB each: 600 of them, read and then deleted, pass 16 MiB.
+        const recipients = Array.from({ length: 50 }, () => "a".repeat(320));
+        await seed(inComponent, 600, (ctx) =>
+          ctx.db.insert("events", { ...orphan("late"), recipients }),
+        );
+        vi.advanceTimersByTime(2 * DAY);
+        const { calls } = await drain(() => cleanup(DAY, undefined, DAY));
+        expect(calls).toBeGreaterThan(1);
+        expect(await rows(inComponent, "events")).toHaveLength(0);
+      });
+
+      test("what the calling mutation has already read counts", async () => {
+        const { t, email, inComponent } = await setup(QUARTER);
+        await seed(inComponent, 60, (ctx) => message(ctx, { attachments: 4 }));
+        vi.advanceTimersByTime(2 * DAY);
+        const result = await t.run(async (ctx) => {
+          for (let i = 0; i < 600; i++) {
+            await ctx.db.system.query("_storage").first();
+          }
+          return await ctx.runMutation(email.cleanup.run, { olderThanMs: DAY });
+        });
+        expect(result.more).toBe(true);
+        expect(result.removed).toBeGreaterThan(0);
+        expect(await files(inComponent)).toBe(60 * 6 - result.removed);
+      });
+
+      test("a message's files go together or wait together", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
+        await seed(inComponent, 8, (ctx) => message(ctx, { attachments: 90 }));
+        vi.advanceTimersByTime(2 * DAY);
+        let calls = 0;
+        let more = true;
+        while (more) {
+          calls += 1;
+          more = (await cleanup(DAY)).more;
+          const left = await rows(inComponent, "attachments");
+          for (const m of await rows(inComponent, "messages")) {
+            expect(left.filter((a) => a.messageId === m._id)).toHaveLength(
+              m.bodiesPurgedAt === undefined ? 90 : 0,
+            );
+          }
+        }
+        expect(calls).toBeGreaterThan(1);
+        expect(await files(inComponent)).toBe(0);
+      });
+
+      test("a day's orphans as large as a call never hold the purge back", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
+        await seed(inComponent, 60, (ctx) => message(ctx, { events: 5 }));
+        for (let day = 0; day < 6; day++) {
+          await seedOrphans(inComponent, 1000);
+          vi.advanceTimersByTime(2 * DAY);
+          const before = await orphans(inComponent);
+          // One call a day, whatever it reports.
+          await cleanup(DAY, true, DAY);
+          expect(await orphans(inComponent)).toBeLessThan(before);
+        }
+        expect(await rows(inComponent, "messages")).toHaveLength(0);
+      });
+
+      test("a backlog of messages never holds the orphans back", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
+        await seed(inComponent, 400, (ctx) => message(ctx, { events: 2 }));
+        await seedOrphans(inComponent, 100);
+        vi.advanceTimersByTime(2 * DAY);
+        expect((await cleanup(DAY, true)).more).toBe(true);
+        expect(await orphans(inComponent)).toBe(0);
+        expect((await rows(inComponent, "messages")).length).toBeGreaterThan(0);
+      });
+
+      test("orphans take what is left once nothing else is waiting", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
+        await seed(inComponent, 1, (ctx) => message(ctx, { events: 2 }));
+        await seedOrphans(inComponent, 1000);
+        vi.advanceTimersByTime(2 * DAY);
+        expect((await cleanup(DAY, true)).more).toBe(true);
+        expect(await rows(inComponent, "messages")).toHaveLength(0);
+        // Well past any share: most of what the call could do.
+        expect(await orphans(inComponent)).toBeLessThan(500);
+      });
+
+      test("every kind of clean-up moves in one call", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
+        // Kept by the purge, since they changed after the cut-off.
+        await seed(inComponent, 100, (ctx) =>
+          message(ctx, { attachments: 1 }, { updatedAt: Date.now() + 9 * DAY }),
+        );
+        await seed(inComponent, 100, (ctx) =>
+          message(ctx, { attachments: 1, events: 1 }, { status: "sent" }),
+        );
+        await seed(inComponent, 200, async (ctx) =>
+          ctx.db.insert("inbound", {
+            provider: "raw",
+            state: "handled",
+            rawStorageId: await ctx.storage.store(new Blob(["raw"])),
+          }),
+        );
+        await seed(inComponent, 200, async (ctx) =>
+          ctx.db.insert("attachments", {
+            storageId: await ctx.storage.store(new Blob(["loose"])),
+            filename: "a.txt",
+            contentType: "text/plain",
+            size: 5,
+            disposition: "attachment",
+          }),
+        );
+        await seedOrphans(inComponent, 800);
+        vi.advanceTimersByTime(2 * DAY);
+        expect((await cleanup(DAY, true)).more).toBe(true);
+        const messages = await rows(inComponent, "messages");
+        const kept = messages.filter((m) => m.status === "delivered");
+        expect(kept).toHaveLength(100);
+        expect(messages.some((m) => m.bodiesPurgedAt !== undefined)).toBe(true);
+        expect(messages.length - kept.length).toBeLessThan(100);
+        expect((await rows(inComponent, "inbound")).length).toBeLessThan(200);
+        const loose = (await rows(inComponent, "attachments")).filter(
+          (a) => a.messageId === undefined,
+        );
+        expect(loose.length).toBeLessThan(200);
+        expect(await orphans(inComponent)).toBeLessThan(800);
+        await drain(() => cleanup(DAY, true));
+        expect(await rows(inComponent, "messages")).toHaveLength(100);
+        expect(await files(inComponent)).toBe(0);
+        expect(await orphans(inComponent)).toBe(0);
+      });
     });
 
     describe("orphanedEventsOlderThanMs", () => {
@@ -950,16 +1195,17 @@ describe("cleanup.run", () => {
       });
 
       test("more is true while old orphans remain, and false once they are gone", async () => {
-        const { inComponent, cleanup } = await setup();
-        await insertOrphans(inComponent, 2000);
+        const { inComponent, cleanup } = await setup(QUARTER);
+        await insertOrphans(inComponent, 900);
         vi.advanceTimersByTime(2 * DAY);
         await insertOrphans(inComponent, 1);
         expect(await cleanup(YEAR, undefined, DAY)).toEqual({
           removed: 0,
           more: true,
         });
-        expect(await rows(inComponent, "events")).toHaveLength(1001);
-        // Exactly one call's worth is left: nothing old remains after it.
+        const left = (await rows(inComponent, "events")).length;
+        expect(left).toBeGreaterThan(1);
+        expect(left).toBeLessThan(901);
         expect(await cleanup(YEAR, undefined, DAY)).toEqual({
           removed: 0,
           more: false,
@@ -967,10 +1213,10 @@ describe("cleanup.run", () => {
         expect(await rows(inComponent, "events")).toHaveLength(1);
       });
 
-      test("old orphans go even when the messages spend the whole budget", async () => {
-        const { inComponent, cleanup } = await setup();
+      test("old orphans go even when the messages fill the call", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
         await inComponent(async (ctx) => {
-          for (let i = 0; i < 201; i++) {
+          for (let i = 0; i < 900; i++) {
             await insertMessage(ctx, { status: "sent" });
           }
         });
@@ -983,9 +1229,9 @@ describe("cleanup.run", () => {
         expect(await rows(inComponent, "events")).toHaveLength(0);
       });
 
-      test("orphans and a purge share the event budget, and the calls end", async () => {
-        const { inComponent, cleanup } = await setup();
-        await inComponent(async (ctx) => {
+      test("orphans and a purge share a call, and the calls end", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
+        const id = await inComponent(async (ctx) => {
           const id = await insertMessage(ctx, {
             status: "sent",
             bodiesPurgedAt: 1,
@@ -993,16 +1239,21 @@ describe("cleanup.run", () => {
           for (let i = 0; i < 600; i++) {
             await ctx.db.insert("events", event(id));
           }
+          return id;
         });
-        await insertOrphans(inComponent, 1000);
+        await insertOrphans(inComponent, 600);
         vi.advanceTimersByTime(2 * DAY);
-        // The orphans take the whole budget; the message waits, untouched.
         expect(await cleanup(DAY, true, DAY)).toEqual({
           removed: 0,
           more: true,
         });
-        expect(await rows(inComponent, "messages")).toHaveLength(1);
-        expect(await rows(inComponent, "events")).toHaveLength(600);
+        // Neither waited for the other.
+        const left = await rows(inComponent, "events");
+        const own = left.filter((r) => r.messageId === id).length;
+        expect(own).toBeGreaterThan(0);
+        expect(own).toBeLessThan(600);
+        expect(left.length - own).toBeGreaterThan(0);
+        expect(left.length - own).toBeLessThan(600);
         expect(await cleanup(DAY, true, DAY)).toEqual({
           removed: 0,
           more: false,

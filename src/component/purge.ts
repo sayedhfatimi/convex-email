@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
-import { type Budget, deleteMessage, PURGEABLE } from "./cleanup.js";
+import { deleteFiles, PURGEABLE } from "./cleanup.js";
 import { getConfig } from "./config.js";
 
 const PURGED = "purged";
@@ -70,13 +70,12 @@ async function resolve(
   return message?.inboundId === row._id ? { message } : { row };
 }
 
-/** What one call may delete. A message this package stored is far below it. */
-const BUDGET: Budget = { messages: 1, attachments: 1000, events: 1000 };
+/** Events, and attachments, one call may delete: far more than mail has. */
+const LIMIT = 1000;
 
 /**
  * Delete a message with everything of its own, or throw `refusal`. Whether it
- * fits is settled before anything is deleted, because `deleteMessage` spends
- * the event budget before it looks at the attachments.
+ * fits is settled before anything is deleted.
  */
 async function deleteWhole(
   ctx: MutationCtx,
@@ -86,19 +85,17 @@ async function deleteWhole(
   const events = await ctx.db
     .query("events")
     .withIndex("by_message", (q) => q.eq("messageId", message._id))
-    .take(BUDGET.events + 1);
+    .take(LIMIT + 1);
   const attachments = await ctx.db
     .query("attachments")
     .withIndex("by_message", (q) => q.eq("messageId", message._id))
-    .take(BUDGET.attachments + 1);
-  if (
-    events.length > BUDGET.events ||
-    attachments.length > BUDGET.attachments ||
-    // A copy: it is spent as it goes.
-    (await deleteMessage(ctx, message, { ...BUDGET })) === null
-  ) {
+    .take(LIMIT + 1);
+  if (events.length > LIMIT || attachments.length > LIMIT) {
     throw new Error(refusal);
   }
+  for (const event of events) await ctx.db.delete(event._id);
+  await deleteFiles(ctx, message, attachments);
+  await ctx.db.delete(message._id);
 }
 
 /** `purge.inbound`, and `purge.message` for any id that is not outbound. */
