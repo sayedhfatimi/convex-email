@@ -25,12 +25,13 @@ How long it keeps them is up to your `cleanup` schedule (see [Housekeeping](../h
 
 - `cleanup({ olderThanMs })` deletes stored bodies and attachments, and keeps message rows and events. The status and the event log survive.
 - `cleanup({ olderThanMs, purge: true })` also deletes the rows: outbound messages in a final status not updated since the cut-off, with their events, handled inbound mail, and orphan events. After that, `mail.get` returns `null` for the message.
+- `orphanedEventsOlderThanMs`, with or without `purge`, deletes orphan events past an age of their own. A message and the events in its log are not affected.
 
 ### What the component does not keep
 
 - **Bodies and attachments after `cleanup`.** `mail.get` then returns `null` for the body URLs and `bodiesPurged: true`. If your trail needs what a message said, store it yourself when you send.
 - **Anything about a message after `cleanup({ purge: true })`.** Its row, its status and its events are gone.
-- **Unmatched events.** An event that matches no message of the component's (one from another product on a shared provider account, say) is stored as an orphan. It never reaches `onEvent`, and a purge deletes it. An event that only arrived early, before the send recorded its provider id, is held the same way and applied once the send is recorded: it joins the message's log and reaches `onEvent` then, so it is not lost from the trail.
+- **Unmatched events.** An event that matches no message of the component's (one from another product on a shared provider account, say) is stored as an orphan. It never reaches `onEvent`, and `cleanup` deletes it, with `purge: true` or with `orphanedEventsOlderThanMs`. An event that only arrived early, before the send recorded its provider id, is held the same way and applied once the send is recorded: it joins the message's log and reaches `onEvent` then, so it is not lost from the trail, as long as `cleanup` leaves orphans alone for a day or more ([why a day](../reference/housekeeping.md#cleanup)).
 - **A tenant on the events it passes to `onEvent`.** The event has the message id, type, `bounceType`, time, the message's tags and the addresses it was for (`recipients`, when it is known), so your own row has to say which tenant a message belongs to.
 
 ## How it fits together
