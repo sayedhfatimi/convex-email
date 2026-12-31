@@ -209,7 +209,7 @@ Hand in a raw RFC 822 message your app already holds. It runs the same pipeline 
   - `mime` (`ArrayBuffer`), required. The raw message.
   - `tenant` (`string`), optional. Defaults to the [`tenant`](email-client.md#tenant) option.
   - `source` (`string`), required. A label you choose for where the message came from. It is stored on the inbound row and returned as `source` by [`listUnhandled`](#listunhandled).
-  - `verdicts` ([`Verdicts`](types.md#verdicts)), optional. SPF, DKIM and DMARC results your own router computed. When omitted, the verdicts are read from a trusted `Authentication-Results` header (see [`trustedAuthServIds`](email-client.md#trustedauthservids)), or none are recorded.
+  - `verdicts` ([`Verdicts`](types.md#verdicts)), optional. SPF, DKIM, DMARC, spam and virus results your own router computed. When omitted, the verdicts are read from a trusted `Authentication-Results` header (see [`trustedAuthServIds`](email-client.md#trustedauthservids)), or none are recorded.
 
 **Returns:** `Promise<InboundId>`, the id of the new inbound row ([`InboundId`](types.md#inboundid)), as soon as the bytes are stored. Parsing, storing the message and calling `onInbound` happen afterwards in the background; a failure there is recorded on the row, not thrown.
 

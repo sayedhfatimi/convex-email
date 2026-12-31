@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+`verdicts` on received mail can carry two new optional fields, `spam` and `virus`. **Upgrading:** mail received through SES carries them whenever the receipt rule scans it, so an `onInbound` handler whose `args` are written by hand stops receiving that mail, because Convex refuses a field its validator doesn't list; each such message is stored and left `unhandled`, and `retryInbound` hands it over again once the handler takes the fields. Use `args: vInboundForApp`, or add both to `verdicts`, each as `v.optional(v.union(v.literal("pass"), v.literal("fail"), v.literal("gray"), v.literal("processing_failed")))`. A handler that stores or passes on `verdicts` (for example into a table with a schema) must add them there too, or pick the fields it keeps.
+
+**Rollback:** once a stored message carries `spam` or `virus`, Convex refuses a deploy of 0.2.0 or earlier, because their schema doesn't list the fields. No data step is needed to upgrade: messages stored before simply have neither.
+
 ### Added
 
+- `spam` and `virus` in `Verdicts`: the provider's own scan of received mail, each `"pass"`, `"fail"`, `"gray"` (scanned, but the provider could not tell) or `"processing_failed"` (it could not be scanned). They come from SES's `spamVerdict` and `virusVerdict` when the receipt rule scans mail, reach `onInbound` and `get`, and `receiveRaw` accepts them. A result that isn't reported, or a value the library doesn't know (`DISABLED`, for one), is absent, never a pass. Resend reports neither.
 - `purgeMessage(ctx, { id, tenant? })` deletes any one stored message now, sent or received. A sent message in a final status goes with its events, attachments, stored bodies and a forward's note, in one transaction; while it is `queued` or `sending` nothing changes and the answer is `{ purged: false, reason: "in_flight" }`. A received message's id, or its inbound row's id, does exactly what `purgeInbound` does. Unknown, malformed, already purged and another tenant's ids answer `{ purged: false }`. A message with more than 1000 attachments or events is refused with nothing deleted. `purgeInbound` is unchanged.
 
 ## 0.2.0 — 2026-12-22

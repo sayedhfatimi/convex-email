@@ -256,7 +256,7 @@ export type InboundForApp = {
     contentType: string;
     size: number;
   }[];
-  verdicts: { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict };
+  verdicts: Verdicts;
   threadId: string;
   /** True when sender-controlled content was cut to fit storage limits. */
   truncated?: boolean;
@@ -341,10 +341,23 @@ What your `onUnsubscribe` handler receives for each new opt-out. Declare the han
 ## `Verdicts`
 
 ```ts
-export type Verdicts = { spf?: Verdict; dkim?: Verdict; dmarc?: Verdict };
+export type Verdicts = {
+  spf?: Verdict;
+  dkim?: Verdict;
+  dmarc?: Verdict;
+  spam?: ScanVerdict;
+  virus?: ScanVerdict;
+};
 ```
 
-The SPF, DKIM and DMARC results for an inbound message. Each is one of `"pass"`, `"fail"`, `"softfail"`, `"neutral"`, `"none"`, `"temperror"` or `"permerror"`, and a result that was not recorded is absent. It is the type of `verdicts` in [`InboundForApp`](#inboundforapp) and [`MessageView`](#messageview), and of the `verdicts` argument of [`receiveRaw`](inbound.md#receiveraw).
+What is known about an inbound message. A result that was not recorded is absent.
+
+- `spf`, `dkim`, `dmarc` (`Verdict`): each is one of `"pass"`, `"fail"`, `"softfail"`, `"neutral"`, `"none"`, `"temperror"` or `"permerror"`.
+- `spam`, `virus` (`ScanVerdict`): the provider's scan of the message. Each is one of `"pass"`, `"fail"`, `"gray"` (scanned, but the provider could not tell) or `"processing_failed"` (it could not be scanned). SES reports them when the receipt rule scans mail; Resend does not. Absent means "not known", never "clean".
+
+The package does not export `Verdict` or `ScanVerdict`. `Verdicts` is the type of `verdicts` in [`InboundForApp`](#inboundforapp) and [`MessageView`](#messageview), and of the `verdicts` argument of [`receiveRaw`](inbound.md#receiveraw).
+
+**Since:** 0.3.0 for `spam` and `virus`.
 
 **See also:** [`InboundForApp`](#inboundforapp), [`MessageView`](#messageview).
 

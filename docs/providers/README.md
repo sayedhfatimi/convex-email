@@ -5,6 +5,7 @@ This page compares what the two providers support.
 |                                | Resend                                                         | Amazon SES                                                                                       |
 | ------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | Inbound                        | yes (Receiving API)                                            | yes (receipt rule to S3 + SNS)                                                                   |
+| Spam and virus results         | no                                                             | yes, when the receipt rule scans mail                                                            |
 | Forward a received message     | yes (inline, attachments shared)                               | yes (inline, attachments shared)                                                                 |
 | Provider-side tenants          | no (tenant kept by the component only)                         | yes (`TenantName`)                                                                               |
 | Provider-side list management  | no                                                             | available in SES; unused, because the component sends its own `List-Unsubscribe` headers on both |
