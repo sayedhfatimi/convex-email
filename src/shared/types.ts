@@ -266,8 +266,9 @@ export type InboundForApp = {
    * Set when the message's own header block isn't written as the standard
    * says, so another program may have read other headers in it, another `From`
    * too, than you get here: don't take the sender for proved. Absent when
-   * nothing was found, for mail stored before 0.3.0, and always for Resend,
-   * which doesn't hand over the raw headers.
+   * nothing was found and for mail stored before 0.3.0. Resend doesn't hand
+   * over the raw headers: there it is set only for a `From` that was dropped or
+   * cut to fit the limits, as it is for any provider.
    */
   malformedHeaders?: true;
   /**

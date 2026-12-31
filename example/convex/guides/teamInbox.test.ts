@@ -2,7 +2,7 @@
 import { defineSchema } from "convex/server";
 import { convexTest } from "convex-test";
 import { describe, expect, test, vi } from "vitest";
-import { api } from "../_generated/api.js";
+import { api, internal } from "../_generated/api.js";
 import {
   inboxMessages,
   staff,
@@ -69,6 +69,43 @@ async function setup() {
     }),
   };
 }
+
+describe("team-inbox guide: fileTeamMail", () => {
+  test("a mail with malformed headers is filed unverified", async () => {
+    const { t, ann } = await setup();
+    await t.run(async (ctx) => {
+      await ctx.db.insert("tenantInboxes", {
+        address: "acme@inbox.example.com",
+        tenant: "acme",
+      });
+    });
+    const arrive = async (messageId: string, malformedHeaders?: true) =>
+      await t.mutation(internal.guides.teamInbox.fileTeamMail, {
+        messageId,
+        provider: "ses",
+        from: { address: "customer@example.net" },
+        to: [{ address: "acme@inbox.example.com" }],
+        cc: [],
+        subject: "Hello",
+        text: "Hi",
+        bodyByReference: false,
+        hasRemoteImages: false,
+        attachments: [],
+        verdicts: { dmarc: "pass" },
+        threadId: messageId,
+        headers: [],
+        malformedHeaders,
+      });
+    await arrive("well");
+    await arrive("odd", true);
+    const verified = async (threadId: string) =>
+      (await ann.query(api.guides.teamInbox.thread, { threadId })).map(
+        (m) => m.verified,
+      );
+    expect(await verified("well")).toEqual([true]);
+    expect(await verified("odd")).toEqual([false]);
+  });
+});
 
 describe("team-inbox guide: who may read and answer", () => {
   test("the lists refuse non-members and show only the caller's tenant", async () => {

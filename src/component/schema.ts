@@ -133,8 +133,8 @@ export default defineSchema({
     /** Inbound only: a field was cut to fit the bounds (set only when true). */
     truncated: v.optional(v.boolean()),
     /**
-     * Inbound only: the header block isn't written as the standard says (set
-     * only when true, and never on mail stored before 0.3.0 or from Resend).
+     * Inbound only: the header block isn't written as the standard says, or a
+     * `From` didn't fit whole (set only when true, never before 0.3.0).
      */
     malformedHeaders: v.optional(v.literal(true)),
     /**

@@ -169,9 +169,9 @@ export const replyInThread = mutation({
     const id = await mail.send(ctx, {
       from: "Support <support@example.com>",
       // From the stored message, never from an argument. Its Reply-To only
-      // when DMARC vouched for the sender: otherwise anyone could set it.
+      // when the sender is proved: otherwise anyone could set it.
       to:
-        original.verdicts?.dmarc === "pass"
+        original.verdicts?.dmarc === "pass" && !original.malformedHeaders
           ? [...new Set([...original.replyTo, original.from])]
           : original.from,
       subject,
@@ -196,7 +196,7 @@ export const replyInThread = mutation({
 });
 ```
 
-The reply goes to the stored message's `From`, and also to its `Reply-To` only when DMARC passed (`verdicts.dmarc === "pass"`): without a pass, anyone could have written the `Reply-To`, and your answer would go to them. When the customer answers your reply, the answer arrives with the same `threadId` and a `parent` naming your message, so it lands in the same conversation.
+The reply goes to the stored message's `From`, and also to its `Reply-To` only when the sender is proved, by a DMARC pass (`verdicts.dmarc === "pass"`) on a mail without [`malformedHeaders`](inbound.md): otherwise anyone could have written the `Reply-To`, and your answer would go to them. When the customer answers your reply, the answer arrives with the same `threadId` and a `parent` naming your message, so it lands in the same conversation.
 
 What your app owns:
 

@@ -324,6 +324,63 @@ describe("support-desk guide: who may work tickets", () => {
     expect(await bob.query(sd.heldMail, {})).toHaveLength(0);
   });
 
+  test("a Reply-To is answered only when the sender is proved", async () => {
+    const { t, victim, ann } = await desk();
+    const { runInComponent } = t as unknown as {
+      runInComponent: <T>(
+        path: string,
+        fn: (ctx: {
+          db: {
+            insert: (table: string, row: object) => Promise<string>;
+            get: (id: string) => Promise<{ to: string[] } | null>;
+          };
+        }) => Promise<T>,
+      ) => Promise<T>;
+    };
+    const answeredTo = async (over: object) => {
+      const original = await runInComponent("email", (ctx) =>
+        ctx.db.insert("messages", {
+          direction: "inbound",
+          provider: "ses",
+          stream: "transactional",
+          rfcMessageId: "<help@example.org>",
+          status: "received",
+          from: "victim@example.org",
+          to: ["support@example.com"],
+          cc: [],
+          bcc: [],
+          replyTo: ["else@example.net"],
+          subject: "help",
+          threadId: "victim-thread",
+          references: [],
+          headers: [],
+          tags: {},
+          suppressedRecipients: [],
+          createdAt: 0,
+          updatedAt: 0,
+          verdicts: { dmarc: "pass" },
+          ...over,
+        }),
+      );
+      await t.run(async (ctx) => {
+        await ctx.db.patch(victim, { latestFromCustomer: original });
+      });
+      const id = await ann.mutation(api.guides.supportDesk.reply, {
+        ticketId: victim,
+        text: "hi",
+      });
+      const sent = await runInComponent("email", (ctx) => ctx.db.get(id));
+      return [...(sent?.to ?? [])].sort();
+    };
+    expect(await answeredTo({})).toEqual([
+      "else@example.net",
+      "victim@example.org",
+    ]);
+    expect(await answeredTo({ malformedHeaders: true })).toEqual([
+      "victim@example.org",
+    ]);
+  });
+
   test("a ticket refuses non-staff and staff of another tenant", async () => {
     const { victim, ann, annId, bob, mallory } = await desk();
     const sd = api.guides.supportDesk;

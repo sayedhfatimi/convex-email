@@ -87,7 +87,7 @@ export const credentials = internalAction({
 export const route = internalMutation({
   args: vInboundForApp,
   handler: async (_ctx, message) => ({
-    handled: message.verdicts.dmarc === "pass",
+    handled: message.verdicts.dmarc === "pass" && !message.malformedHeaders,
   }),
 });
 
