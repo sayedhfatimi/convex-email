@@ -98,7 +98,8 @@ Remove any one stored message now, sent or received. It works from a mutation or
 - Once a sent message is gone, a reply to it no longer finds it. An inbound reply gets no `parent`, does not adopt its tenant and may not join its thread. A [`send`](sending.md#send) with its component id as `inReplyTo` throws `inReplyTo: no such message`: leave `inReplyTo` out and the message is sent in a thread of its own.
 - Its `idempotencyKey` can be used again: a `send` that repeats the key sends again.
 - An event that arrives after its message was purged matches no message. It is stored as an orphan, never reaches [`onEvent`](hooks.md#onevent), and may hold the recipient's address, until [`cleanup`](#cleanup) deletes it: with `orphanedEventsOlderThanMs` once it is older than that, or with `purge: true` once it is older than `olderThanMs`.
-- Suppressions and unsubscribes stay, and the provider's own copy is not touched.
+- `sent` is a final status, so a message can be purged before the provider reports what became of it. A hard bounce or complaint that arrives after the purge adds no suppression, so the next `send` to that address goes out. If your app relies on [suppression](../delivery-events.md#suppression), purge a sent message once it is `delivered`, or a few days after the send. The few days are safer: a complaint usually comes after `delivered`, and with several recipients `delivered` may be about only one of them.
+- Suppressions and unsubscribes already stored stay, and the provider's own copy is not touched.
 - The component cannot tell who is asking. Authorize the caller before you call it.
 
 **Since:** 0.3.0.

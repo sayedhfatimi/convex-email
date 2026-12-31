@@ -675,6 +675,10 @@ export class Email {
    * `purged: false` with no `reason` covers every case with nothing to purge:
    * unknown, malformed, already purged, or another tenant's. It throws, with
    * nothing deleted, for a message with more than 1000 attachments or events.
+   * `sent` is final too, so a message can go before its provider reports a
+   * bounce. A hard bounce or complaint that arrives after the purge adds no
+   * suppression, and the next send to that address goes out: if you rely on
+   * suppression, wait for `delivered` or a few days.
    * The component cannot tell who is asking: authorize the caller before
    * calling this.
    */
