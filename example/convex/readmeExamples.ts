@@ -713,3 +713,13 @@ export const exampleCrons = () => {
   crons.interval("clean email", { hours: 24 }, internal.email.cleanup);
   return crons;
 };
+
+/** Bodies go after five years, events that match no message after a week. */
+export const cleanupOrphanedEvents = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<{ removed: number; more: boolean }> =>
+    await mail.cleanup(ctx, {
+      olderThanMs: 5 * 365 * 24 * 60 * 60 * 1000,
+      orphanedEventsOlderThanMs: 7 * 24 * 60 * 60 * 1000,
+    }),
+});
