@@ -175,7 +175,7 @@ Read the text and HTML of a stored message. It needs an action `ctx`, because on
 - `ctx` (`ActionCtx`), required.
 - `id` ([`MessageId`](types.md#messageid)), required. The message id, for example the `messageId` of an `onInbound` message that arrived `bodyByReference`.
 
-**Returns:** `Promise<{ text?: string; html?: string }>`. A part that was never stored, or that [`cleanup`](housekeeping.md#cleanup) or [`purgeInbound`](#purgeinbound) removed, is left out. An id with no message gives an empty object.
+**Returns:** `Promise<{ text?: string; html?: string }>`. A part that was never stored, or that [`cleanup`](housekeeping.md#cleanup), [`purgeInbound`](#purgeinbound) or [`purgeMessage`](housekeeping.md#purgemessage) removed, is left out. An id with no message gives an empty object.
 
 **Behaviour:**
 
