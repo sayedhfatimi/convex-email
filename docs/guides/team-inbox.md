@@ -259,7 +259,7 @@ A message can reach the inboxes of several tenants, for example a customer who w
 
 The sender's server may also deliver one mail to each address by itself. Then each delivery is a component message of its own, and its `deliveredTo` lists only the addresses the mail is new to. Each is routed by the rules above, on its own, so a tenant can have more than one row for one mail, all in one thread: one for each delivery that reaches another of its inboxes and, through a tenant route, one at its first inbox for each delivery to an address that is in none. One delivery to two inboxes of a tenant is still one row, at the first of them.
 
-The component keeps at most 500 addresses in each of `to`, `cc` and `deliveredTo` (see [Inbound mail](../inbound.md)), so the lookups are bounded. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
+The component keeps at most 500 addresses in each of `to`, `cc` and `deliveredTo` (see [Inbound mail](../inbound.md)), so the lookups are bounded. A message that was delivered to more, or to an address over 320 characters, has `deliveredToCut: true`: return `handled: false` for it after filing if a person should look at it. If an address is in `tenantInboxes` twice, `unique()` throws and the message is left unhandled, filed for neither tenant, until you fix the table.
 
 ### What `tenantAdopted` means here
 
