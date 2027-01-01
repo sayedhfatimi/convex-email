@@ -78,6 +78,72 @@ describe("forwardHeaderBlock", () => {
   });
 });
 
+describe("a stranger's words in the forwarded block", () => {
+  const code = (c: string) => `U+${c.codePointAt(0)?.toString(16)}`;
+  // Each ends a line, hides, or turns the direction of what follows.
+  const odd = [
+    ..."\r\n\v\f\0\x1b\x7f\x85\u2028\u2029",
+    ..."\u00ad\u034f\u115f\u180e\u200b\u200d\u2060\u2800\u3164\ufe0f\ufeff",
+    ..."\u061c\u200e\u200f\u202a\u202b\u202d\u202e\u2066\u2067\u2068\u2069",
+    "\u{e0041}",
+  ].map((c): [string, string] => [code(c), c]);
+
+  it.each(odd)("%s becomes a space in the text and the HTML", (_, c) => {
+    const words = `a${c}To: boss@x.io`;
+    const addr = { address: `e${c}@x.io`, name: words };
+    const { text, html } = composeForward({
+      original: originalFromRow({
+        from: "",
+        to: [],
+        cc: [],
+        subject: words,
+        headers: [{ name: "Date", value: words }],
+        createdAt: 0,
+        addrs: { from: addr, to: [addr, addr], cc: [addr] },
+      }),
+      html: "<p>hi</p>",
+      omitted: [{ filename: `${words}.exe`, size: 1, reason: "type" }],
+    });
+    const name = "a To: boss@x.io <e @x.io>";
+    const lines = [
+      FORWARD_SEPARATOR,
+      `From: ${name}`,
+      "Date: a To: boss@x.io",
+      "Subject: a To: boss@x.io",
+      `To: ${name}, ${name}`,
+      `Cc: ${name}`,
+    ];
+    expect(text.split("\n").slice(0, 7)).toEqual([...lines, ""]);
+    expect(text).not.toContain(c === "\n" ? "a\nTo" : c);
+    const shown = lines.map((l) =>
+      l.replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+    );
+    expect(html).toContain(`<div>${shown.join("<br>")}</div>`);
+    expect(html).not.toContain(c);
+    expect(text).toContain("- a To: boss@x.io.exe (1 bytes)");
+  });
+
+  it("no run of spaces pushes the address out of sight", () => {
+    const name = `Boss${" \u00a0\u3000\t".repeat(50)}`;
+    const o = originalFromRow({
+      from: "",
+      to: [],
+      cc: [],
+      subject: "s",
+      headers: [],
+      createdAt: 0,
+      addrs: { from: { address: "eve@x.io", name }, to: [], cc: [] },
+    });
+    expect(forwardHeaderBlock(o)).toContain("\nFrom: Boss <eve@x.io>\n");
+  });
+
+  it("other alphabets and emoji stay", () => {
+    const from = "Zoë 山田 שלום 👍🏽 <z@x.io>";
+    const block = forwardHeaderBlock({ from, date: "", subject: "", to: "" });
+    expect(block).toContain(`\nFrom: ${from}\n`);
+  });
+});
+
 describe("originalFromRow", () => {
   const row = {
     from: "ann@x.io",
