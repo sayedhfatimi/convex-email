@@ -2443,9 +2443,8 @@ describe("what a mail answers", () => {
   test("adds nothing but its own id when it cites none", async () => {
     const s = await setup({ onInbound: true });
     await s.notify(note());
-    expect(Object.keys(last()).filter((k) => /cited|parent/.test(k))).toEqual(
-      [],
-    );
+    const extra = /cited|parent|ownSent|Cut/;
+    expect(Object.keys(last()).filter((k) => extra.test(k))).toEqual([]);
     expect(last().mailId).toBe("<m1@example.com>");
   });
 

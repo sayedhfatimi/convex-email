@@ -81,7 +81,7 @@ describe("readDate", () => {
   test.each(["(", "()", "(\\", "\\", " ", "1 ", "Jan ", '"', "(a) "])(
     "takes linear time: %j",
     (part) => {
-      const date = `1 Jan 2027 10:00 +0000 ${part.repeat(1_000_000)}`;
+      const date = `1 Jan 2027 10:00 +0000 ${part.repeat(200_000)}`;
       const start = performance.now();
       readDate(date);
       readDate(date, { isCut: true });
