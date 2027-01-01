@@ -214,6 +214,8 @@ Hand in a raw RFC 822 message your app already holds. It runs the same pipeline 
 
 **Returns:** `Promise<InboundId>`, the id of the new inbound row ([`InboundId`](types.md#inboundid)), as soon as the bytes are stored. Parsing, storing the message and calling `onInbound` happen afterwards in the background; a failure there is recorded on the row, not thrown.
 
+**Errors:** Convex refuses arguments over 16 MiB, with `Arguments for inbound.js:receiveRaw are too large`. Nothing is stored then. A smaller mail can still be too large to be read, and its row ends `failed`: see **Limits** in [Inbound mail](../inbound.md).
+
 **Behaviour:**
 
 - The bytes are stored first, because processing reads them back. They are deleted afterwards unless [`keepRawMime`](email-client.md#keeprawmime) is `true`.

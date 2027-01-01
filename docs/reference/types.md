@@ -244,6 +244,12 @@ export type InboundForApp = {
    */
   deliveredTo?: string[];
   /**
+   * Set when this message was delivered to an address that `deliveredTo` leaves
+   * out: it has at most 500, and none over 320 characters. Not known for an
+   * address that a version before 0.3.0 left out of a later delivery.
+   */
+  deliveredToCut?: true;
+  /**
    * The `messageId`s of the other stored messages that are this same mail,
    * delivered in deliveries of their own, oldest first, at most 50. One that
    * differs in anything an app goes by (its Reply-To, say) isn't listed, nor
@@ -354,6 +360,20 @@ export type InboundForApp = {
    * or handed over for one mail was reached.
    */
   citedSentCut?: true;
+  /**
+   * Your own sent message whose Message-ID this mail has as its own, in this
+   * message's tenant: most likely that message came back to you, as somebody
+   * redirected it or a list passed it on. Anyone who knows the id can write it,
+   * so it is a hint and no proof. As in `parent`, `senderWasRecipient` is about
+   * the `From` of this mail, which is your own address when it came back as it
+   * was. Absent when there is none.
+   */
+  ownSent?: {
+    messageId: string;
+    threadId: string;
+    tags: Record<string, string>;
+    senderWasRecipient: boolean;
+  };
   headers: { name: string; value: string }[];
 };
 ```
@@ -362,7 +382,7 @@ export type InboundForApp = {
 
 What your `onInbound` handler receives for each stored inbound message. Declare the handler's `args` as [`vInboundForApp`](#vinboundforapp).
 
-**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies`, `malformedHeaders`, `mailId`, `mailKey`, `citedIds`, `citedIdsCut`, `citedSent` and `citedSentCut` since 0.3.0.
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies`, `malformedHeaders`, `mailId`, `mailKey`, `citedIds`, `citedIdsCut`, `citedSent`, `citedSentCut`, `ownSent` and `deliveredToCut` since 0.3.0.
 
 **See also:** [`onInbound`](hooks.md#oninbound), [`vInboundForApp`](#vinboundforapp), [`Verdicts`](#verdicts), [`readMessageIds`](inbound.md#readmessageids).
 
@@ -577,7 +597,7 @@ The id of an inbound row, as a string. Returned by [`receiveRaw`](inbound.md#rec
 
 A Convex validator (`v.object`) with exactly the fields of [`InboundForApp`](#inboundforapp). Use it as the `args` of your `onInbound` mutation.
 
-**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies`, `malformedHeaders`, `mailId`, `mailKey`, `citedIds`, `citedIdsCut`, `citedSent` and `citedSentCut` since 0.3.0.
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies`, `malformedHeaders`, `mailId`, `mailKey`, `citedIds`, `citedIdsCut`, `citedSent`, `citedSentCut`, `ownSent` and `deliveredToCut` since 0.3.0.
 
 **See also:** [`InboundForApp`](#inboundforapp), [`onInbound`](hooks.md#oninbound).
 

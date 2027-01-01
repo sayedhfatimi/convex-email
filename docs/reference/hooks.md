@@ -120,13 +120,14 @@ When your mutation throws, the row also ends `unhandled`, and its `appNote` is t
 - Resend inbound mail is fetched about once a second by default, so a burst reaches the hook at that pace. See [`inboundFetchRate`](email-client.md#inboundfetchrate).
 - With `resend` among the providers and `onInbound` set, the `resend.ownDomains` option is required. See [`resend`](email-client.md#resend).
 - `malformedHeaders: true` says that another program may have read other headers in the mail than you get, another `From` too. Don't take the sender for proved then, whatever `verdicts` says. It is absent when nothing was found, on mail stored before 0.3.0, and on mail from Resend, unless a `From` was too much for the limits. See [Malformed headers](../inbound.md).
-- `mailId` and `citedIds` are the mail's own Message-ID and all that it cites, in one form that you can compare as strings. `citedSent` names each of your own messages among those, in this message's tenant, with what `parent` says. `citedIdsCut` and `citedSentCut` are set when something was left out. See [What a mail answers](../inbound.md).
+- `mailId` and `citedIds` are the mail's own Message-ID and all that it cites, in one form that you can compare as strings. `citedSent` names each of your own messages among those, in this message's tenant, with what `parent` says. `citedIdsCut` and `citedSentCut` are set when something was left out. `ownSent` names your own message whose Message-ID the mail has as its own, as one that came back to you does; anyone can write that id. See [What a mail answers](../inbound.md).
 - `mailKey` is one string for each mail, the same for every delivery of it in a tenant. Keep it with your record of a mail, and look it up before you make another. A forged copy word for word has the same key, so look at `verdicts` too. See [One record for each mail](../inbound.md).
+- `deliveredToCut: true` says that `deliveredTo` leaves out an address, past 500 or over 320 characters. Hold such a mail for a person if you file by address.
 - The message can name Bcc'd addresses in `deliveredTo`. Show a tenant only its own mail.
 
 **Since:** 0.1.5 for `deliveredTo` and `parent.threadId` in the message. A hook with a hand-written validator has to list both from that version. 0.3.0 for `verdicts.spam` and `verdicts.virus`: from then on a hand-written validator has to take both as optional fields of `verdicts`, or the hook refuses mail that carries them and its row ends `unhandled`. Use `args: vInboundForApp`, or add `spam` and `virus`, each `v.optional(v.union(v.literal("pass"), v.literal("fail"), v.literal("gray"), v.literal("processing_failed")))`. A hook that stores `verdicts` in a table with a schema must add them there too, and so must a function of yours that returns `verdicts` from [`get`](sending.md#get) under its own `returns` validator: without them it throws for every message that carries either. 0.3.0 for `copies` as well: a hand-written validator needs `copies: v.optional(v.array(v.string()))`, or the hook refuses a mail that was also delivered in another message, and its row ends `unhandled`. 0.3.0 for `malformedHeaders`: a hand-written validator needs `malformedHeaders: v.optional(v.literal(true))`, or the hook refuses each mail that carries it, and its row ends `unhandled`.
 
-**0.3.0 also adds what a mail is and what it answers,** and **every mail carries `mailId` and `mailKey`**: a hook with a hand-written validator that lacks one of them refuses all mail, and each row ends `unhandled`. Add all six, each optional. In each case without the field, the hook refuses the mail that carries it:
+**0.3.0 also adds what a mail is and what it answers,** and **every mail carries `mailId` and `mailKey`**: a hook with a hand-written validator that lacks one of them refuses all mail, and each row ends `unhandled`. Add all eight, each optional. In each case without the field, the hook refuses the mail that carries it:
 
 - `mailId: v.optional(v.string())`: every mail.
 - `mailKey: v.optional(v.string())`: every mail.
@@ -134,6 +135,8 @@ When your mutation throws, the row also ends `unhandled`, and its `appNote` is t
 - `citedSent: v.optional(v.array(v.object({ messageId: v.string(), threadId: v.string(), tags: v.record(v.string(), v.string()), senderWasRecipient: v.boolean() })))`: every mail that cites one of your messages.
 - `citedIdsCut: v.optional(v.literal(true))`: a mail that cites more than is kept.
 - `citedSentCut: v.optional(v.literal(true))`: a mail for which `citedSent` may not be complete.
+- `ownSent: v.optional(v.object({ messageId: v.string(), threadId: v.string(), tags: v.record(v.string(), v.string()), senderWasRecipient: v.boolean() }))`: a mail with the Message-ID of one of your messages.
+- `deliveredToCut: v.optional(v.literal(true))`: a mail delivered to an address that `deliveredTo` leaves out.
 
 [`retryInbound`](inbound.md#retryinbound) hands such a mail over again once the hook takes the fields. A table with a schema that you store the whole message in needs them too.
 
