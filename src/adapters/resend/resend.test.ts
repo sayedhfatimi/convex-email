@@ -1237,6 +1237,36 @@ describe("fetchInbound", () => {
     expect(parsed.truncated).toBeUndefined();
   });
 
+  test("leaves out one that can't be stored, and passes on any type", async () => {
+    const type = `application/x; name=${"x".repeat(400)}`;
+    const big = ["a", "b", "c"].map((id) => ({ id, size: 6 * MiB }));
+    const email = emailWith(big);
+    for (const a of email.attachments) a.content_type = type;
+    route({
+      [EMAIL_URL]: () => jsonResponse(email),
+      ...Object.fromEntries(
+        big.flatMap(({ id }) => [
+          [attUrl(id), meta(id)],
+          [cdn(id), () => new Response(new Uint8Array(6 * MiB))],
+        ]),
+      ),
+    });
+    const own = createFakeKeep();
+    let count = 0;
+    const parsed = await resendAdapter.fetchInbound(creds, notification, {
+      ...own,
+      store: async (file) => (count++ === 0 ? null : await own.store(file)),
+    });
+    expect(parsed.attachments.map((a) => a.filename)).toEqual([
+      "a.bin",
+      "c.bin",
+    ]);
+    expect(parsed.truncated).toBe(true);
+    // Cut, it could be one that storage refuses.
+    expect(own.files.map((f) => f.type)).toEqual([type]);
+    expect(parsed.attachments.map((a) => a.contentType)).toEqual([type, type]);
+  });
+
   /**
    * A receiving body of valid JSON, `html` padded to `mib` MiB, streamed in
    * 1 MiB chunks with no length declared; `pulled` counts chunks read.

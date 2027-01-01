@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import { noControl } from "../shared/control.js";
+import { storableType } from "../shared/fileType.js";
 import { vDisposition } from "../shared/validators.js";
 import type { Doc } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
@@ -51,7 +52,7 @@ export const store = mutation({
     // Before the bytes are stored, so a refusal leaves no file behind.
     checkMetadata(args);
     const storageId = await ctx.storage.store(
-      new Blob([args.bytes], { type: args.contentType }),
+      new Blob([args.bytes], { type: storableType(args.contentType) }),
     );
     return await ctx.db.insert("attachments", {
       storageId,

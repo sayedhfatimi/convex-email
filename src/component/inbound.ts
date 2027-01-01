@@ -65,7 +65,7 @@ import {
 import { findCited, isProved, Room, sameId, within } from "./byMessageId.js";
 import { getConfig } from "./config.js";
 import { cleanError, fetchCredentials, secretStrings } from "./credentials.js";
-import { dropHeld } from "./held.js";
+import { dropHeld, NotStored, RunFiles } from "./held.js";
 import { fetchRate, reserve } from "./rateLimit.js";
 import { vInboundProvider, vInboundState } from "./schema.js";
 
@@ -595,40 +595,11 @@ export const process = internalAction({
     if (loaded?.row.state !== "received") return null;
     const { row, config } = loaded;
     const secrets: string[] = [];
-    const storedIds: Id<"_storage">[] = [];
-    const discard = async () => {
-      if (storedIds.length === 0) return;
-      try {
-        await ctx.runMutation(internal.held.discard, {
-          inboundId,
-          files: storedIds,
-        });
-      } catch (e) {
-        // How the run ended still has to be recorded.
-        console.error(
-          `[convex-email] files of inbound mail ${inboundId} were not removed: ${errorText(e)}`,
-        );
-      }
-    };
-    const store = async (data: BlobPart, type: string) => {
-      const id = await ctx.storage.store(new Blob([data], { type }));
-      storedIds.push(id);
-      return id;
-    };
-    const held: Id<"_storage">[] = [];
+    const isLastTry = (row.attempts ?? 0) >= FETCH_RETRY_MS.length;
+    const files = new RunFiles(ctx, inboundId, isLastTry);
     const keep: Keep = {
       ...(rerun === "withoutHtml" ? LATER_LIMITS : LIMITS),
-      store: async (file) => {
-        const storageId = await ctx.storage.store(file);
-        storedIds.push(storageId);
-        const stored = await ctx.runMutation(internal.held.hold, {
-          inboundId,
-          storageId,
-        });
-        if (!stored) throw new Error("the message is no longer waited for");
-        held.push(storageId);
-        return { storageId, ...stored };
-      },
+      store: (file) => files.store(file),
     };
     let fetching = false;
     let mailId: string | undefined;
@@ -673,7 +644,6 @@ export const process = internalAction({
         verdicts = { ...verdicts, ...scans };
         verdictsSource ??= "provider";
       }
-      const hash = await contentHash(parsed);
       const b = bound(parsed);
       ({ mailId } = idsForApp(b));
 
@@ -682,16 +652,26 @@ export const process = internalAction({
         rerun === "withoutHtml",
       );
 
-      const textStorageId =
-        text === undefined ? undefined : await store(text, "text/plain");
-      const htmlStorageId =
-        html === undefined ? undefined : await store(html, "text/html");
+      const [textStorageId, htmlStorageId, ...fileIds] = await files.storeAll([
+        text === undefined ? undefined : { data: text, type: "text/plain" },
+        html === undefined ? undefined : { data: html, type: "text/html" },
+        // With the type as it was written: a cut one may be another.
+        ...parsed.attachments
+          .slice(0, b.attachments.length)
+          .map((a) =>
+            a.stored ? undefined : { data: a.content, type: a.contentType },
+          ),
+      ]);
+      const isLeftOut =
+        textStorageId === null ||
+        htmlStorageId === null ||
+        fileIds.includes(null);
       const attachments: Stored[] = [];
-      for (const a of b.attachments) {
+      for (const [i, a] of b.attachments.entries()) {
+        const id = a.stored?.storageId ?? fileIds[i];
+        if (!id) continue;
         attachments.push({
-          storageId:
-            (a.stored?.storageId as Id<"_storage"> | undefined) ??
-            (await store(a.content, a.contentType)),
+          storageId: id as Id<"_storage">,
           filename: a.filename,
           contentType: a.contentType,
           size: a.size,
@@ -699,6 +679,11 @@ export const process = internalAction({
           disposition: a.disposition,
         });
       }
+      const hash = await contentHash({
+        ...parsed,
+        attachments: parsed.attachments.filter((_, i) => fileIds[i] !== null),
+        truncated: parsed.truncated || isLeftOut,
+      });
 
       const bodyByReference = bytes(text) + bytes(html) > BODY_INLINE_LIMIT;
       const took: boolean = await ctx.runMutation(internal.inbound.commit, {
@@ -714,26 +699,26 @@ export const process = internalAction({
         subject: b.subject,
         headers: b.headers,
         contentHash: hash,
-        truncated: b.truncated || cut,
+        truncated: b.truncated || cut || isLeftOut,
         ...(b.malformedHeaders ? { malformedHeaders: true as const } : {}),
         ...(textFromHtml ? { textFromHtml: true as const } : {}),
-        textStorageId,
-        htmlStorageId,
+        textStorageId: textStorageId ?? undefined,
+        htmlStorageId: htmlStorageId ?? undefined,
         hasRemoteImages,
         verdicts,
         verdictsSource,
         attachments,
-        held,
+        held: files.held,
         inline: bodyByReference ? undefined : { text, html },
       });
       // Another run took the row, or it was purged mid-fetch.
-      if (!took) await discard();
+      if (!took) await files.discard();
     } catch (e) {
-      await discard();
+      await files.discard();
       const failure = truncate(cleanError(errorText(e), secrets), MAX_FAILURE);
       // A provider fetch may fail for a moment only, and so may storing the
-      // mail: try again on a schedule.
-      if (fetching || isForNow(e)) {
+      // mail or a file of it: try again on a schedule.
+      if (fetching || e instanceof NotStored || isForNow(e)) {
         await ctx.runMutation(internal.inbound.fetchFailed, {
           inboundId,
           failure,
@@ -1600,11 +1585,11 @@ export const commit = internalMutation({
     if (row?.state !== "received") return false;
     // Another run of it ended, and what the two had stored went with it.
     if (args.held?.some((id) => !row.heldFiles?.includes(id))) return false;
-    await dropHeld(
-      ctx,
-      row,
-      args.attachments.map((a) => a.storageId),
-    );
+    await dropHeld(ctx, row, [
+      args.textStorageId,
+      args.htmlStorageId,
+      ...args.attachments.map((a) => a.storageId),
+    ]);
     const config = await getConfig(ctx);
     const room = new Room(LOOKUP_BYTES);
     const adopted =
