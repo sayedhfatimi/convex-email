@@ -265,7 +265,7 @@ A row is open while it has no `arrivedAs`. Some are never closed in this way: on
 
 - **`acted` is `false` and `state` is `handled` or `fetched`:** the mail was taken in, so close the row.
 - **`acted` is `true` and `state` is `unhandled`:** it was taken in too, and `onInbound` is called for it again.
-- **`state` is `received`:** it is still being tried, which can take a quarter of an hour. Ask again later.
+- **`state` is `received`:** it is still being tried, which can take a quarter of an hour, and some hours when a try was [lost](../inbound.md). Ask again later.
 - **`acted` is `true` and `state` is `failed`:** it hadn't arrived, and is tried again now.
 - **It throws `no such inbound message`:** `cleanup` has removed the row, which it does only with one that is `handled`.
 
