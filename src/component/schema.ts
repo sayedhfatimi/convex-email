@@ -283,7 +283,10 @@ export default defineSchema({
     attempts: v.optional(v.number()),
     /** Times it was queued to be taken in, from 2 on, until it is stored. */
     tries: v.optional(v.number()),
-    /** The run it waits for, while it is `received` (never before 0.3.0). */
+    /**
+     * The run it waits for, while it is `received` or `fetched` (never before
+     * 0.3.0).
+     */
     run: v.optional(v.object({ workId: vWorkId, rerun: v.optional(vRerun) })),
     /** Files that are stored already for the message that isn't yet. */
     heldFiles: v.optional(v.array(v.id("_storage"))),

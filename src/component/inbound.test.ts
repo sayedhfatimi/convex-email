@@ -54,10 +54,20 @@ type RunMutation = (
   f: FunctionReference<"mutation", "public" | "internal">,
   args: object,
 ) => unknown;
+/** How a call of the app's handler ended, as the queue says it. */
+type HandlerEnd = {
+  workId: string;
+  context: { inboundId: string };
+  result: object;
+};
 const mutations = vi.hoisted(() => ({
   /** Called for each mutation an action calls: `run` does what was asked for. */
   around: undefined as
     | ((name: string, run: () => unknown) => unknown)
+    | undefined,
+  /** Called in place of `handlerDone`, which `record` runs. */
+  atHandlerEnd: undefined as
+    | ((args: HandlerEnd, record: () => unknown) => unknown)
     | undefined,
 }));
 vi.mock("./_generated/server.js", async (importActual) => {
@@ -71,9 +81,29 @@ vi.mock("./_generated/server.js", async (importActual) => {
     };
     return { ...ctx, runMutation: runAround };
   };
-  type Definition = { handler: (ctx: object, args: object) => unknown };
+  type Definition = {
+    args?: { fields?: { context?: { fields?: object } } };
+    handler: (ctx: object, args: object) => unknown;
+  };
   return {
     ...actual,
+    internalMutation: (f: Definition) => {
+      const context = f.args?.fields?.context?.fields ?? {};
+      // Its context is the row alone: `processed` is told the turn too.
+      if (Object.keys(context).join() !== "inboundId") {
+        return actual.internalMutation(f as never);
+      }
+      return actual.internalMutation({
+        ...f,
+        handler: (ctx: object, args: object) => {
+          const record = () => f.handler(ctx, args);
+          const { atHandlerEnd } = mutations;
+          return atHandlerEnd
+            ? atHandlerEnd(args as HandlerEnd, record)
+            : record();
+        },
+      } as never);
+    },
     internalAction: (f: Definition) =>
       actual.internalAction({
         ...f,
@@ -295,6 +325,7 @@ const refuseFiles = (...also: Parameters<typeof refuseFilesAsConvexDoes>) => {
 afterEach(() => {
   refusals?.mockRestore();
   mutations.around = undefined;
+  mutations.atHandlerEnd = undefined;
   vi.useRealTimers();
   resetAdaptersForTesting();
   resetScript();
@@ -6333,15 +6364,20 @@ describe("a received mail whose run was lost", () => {
     await s.drain();
   };
   /** What a look would find if it were this much later. */
-  const lostIn = async (s: S, ms: number) =>
-    (
-      (await inComponent(s, (ctx) =>
+  const lostIn = async (s: S, ms: number) => {
+    const lost: unknown[] = [];
+    for (const state of ["received", "fetched"]) {
+      const part = await inComponent(s, (ctx) =>
         ctx.runQuery(internal.inbound.lostRuns, {
+          state,
           now: Date.now() + ms,
           after: 0,
         }),
-      )) as { lost: unknown[] }
-    ).lost;
+      );
+      lost.push(...(part as { lost: unknown[] }).lost);
+    }
+    return lost;
+  };
   /** A run ends, and how it ended is never recorded. */
   const lose = (isLost: () => boolean = () => true) => {
     mutations.around = async (name, run) =>
@@ -6539,6 +6575,7 @@ describe("a received mail whose run was lost", () => {
       let after: number | undefined = 0;
       while (after !== undefined) {
         const part = (await ctx.runQuery(internal.inbound.lostRuns, {
+          state: "received",
           now: Date.now() + 25 * HOUR,
           after,
         })) as { lost: unknown[]; next?: number };
@@ -6613,9 +6650,261 @@ describe("a received mail whose run was lost", () => {
     await s.drain();
   });
 
+  describe("once it is stored", () => {
+    const LOST_NOTE =
+      "how the onInbound call ended was never recorded: it may have done its work";
+    /** `onInbound` was called for a mail, and how that ended isn't recorded. */
+    const setUpLostEnd = async (
+      answer: () => unknown = () => ({ handled: true }),
+    ) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const s = await setup({ onInbound: true, onInboundFailed: true });
+      script.onInbound = answer as typeof script.onInbound;
+      const ends: HandlerEnd[] = [];
+      mutations.atHandlerEnd = (end) => {
+        ends.push(end);
+        return null;
+      };
+      await s.notify(note());
+      expect(receivedInbound).toHaveLength(1);
+      expect((await s.rows())[0]?.state).toBe("fetched");
+      return { ...s, ends };
+    };
+    const recordEnd = async (s: S, end: HandlerEnd | undefined, over = {}) => {
+      mutations.atHandlerEnd = undefined;
+      await inComponent(s, async (ctx) => {
+        await ctx.runMutation(internal.inbound.handlerDone, {
+          ...(end as HandlerEnd),
+          ...over,
+        });
+      });
+    };
+    const retry = async (s: S) => {
+      const [row] = await s.rows();
+      return await s.t.action(s.email.inbound.retry, {
+        id: row?._id as string,
+      });
+    };
+    const listed = async (s: S) =>
+      await s.t.query(s.email.inbound.listUnhandled, { limit: 10 });
+    /** As 0.2.0 left it, which kept no note of the call. */
+    const forgetRun = async (s: S) =>
+      await inComponent(s, async (ctx) => {
+        const [row] = await ctx.db.query("inbound").collect();
+        await ctx.db.patch(row?._id as string, { run: undefined });
+      });
+
+    test("is unhandled, and the app's handler is called again only by a retry", async () => {
+      const s = await setUpLostEnd();
+      expect(await retry(s)).toEqual({ acted: false, state: "fetched" });
+      for (let i = 0; i < 3; i++) await later(s);
+      const [row] = await s.rows();
+      expect(await listed(s)).toMatchObject([
+        { id: row?._id, state: "unhandled", appNote: LOST_NOTE },
+      ]);
+      expect(receivedInbound).toHaveLength(1);
+      expect(failures()).toEqual([]);
+      await hasEnded(s);
+
+      // The call after a retry can be lost as well.
+      expect(await retry(s)).toEqual({ acted: true, state: "unhandled" });
+      await s.drain();
+      expect((await s.rows())[0]?.state).toBe("fetched");
+      await later(s);
+      expect(await listed(s)).toHaveLength(1);
+
+      mutations.atHandlerEnd = undefined;
+      await retry(s);
+      await s.drain();
+      expect(receivedInbound).toHaveLength(3);
+      expect((await s.rows())[0]?.state).toBe("handled");
+      expect(s.fetches).toHaveLength(1);
+      await hasEnded(s);
+    });
+
+    test("isn't one whose call waits in a full queue or goes on", async () => {
+      const s = await setup({ onInbound: true });
+      script.onInbound = () => ({ handled: false });
+      await s.notify(note("old"));
+      const going: (() => void)[] = [];
+      s.setFetch(async (_creds, n) => {
+        await new Promise<void>((resolve) => going.push(resolve));
+        return mail({ messageId: `<${n.providerId}@example.com>` });
+      });
+      await s.ingest("resend", ...[1, 2, 3, 4, 5].map((i) => note(`${i}`)));
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(going).toHaveLength(5);
+
+      script.onInbound = () => ({ handled: true });
+      await retry(s);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await s.rows())[0]?.state).toBe("fetched");
+      expect(receivedInbound).toHaveLength(1);
+      expect(await lostIn(s, 100 * HOUR)).toEqual([]);
+
+      // Until the handler has run, no moment looks like the end of it.
+      for (const end of going.splice(0)) end();
+      while (receivedInbound.length === 1) {
+        expect(await lostIn(s, 100 * HOUR)).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      await s.drain();
+      expect((await s.rows())[0]?.state).toBe("handled");
+    });
+
+    test("isn't one whose end is recorded between the two looks", async () => {
+      const s = await setUpLostEnd();
+      vi.setSystemTime(Date.now() + HOUR);
+      await look(s);
+      await vi.advanceTimersByTimeAsync(MINUTE);
+      expect((await s.rows())[0]?.state).toBe("fetched");
+      await recordEnd(s, s.ends[0]);
+      await s.drain();
+      expect((await s.rows())[0]?.state).toBe("handled");
+      expect(console.error).not.toHaveBeenCalled();
+      await hasEnded(s);
+    });
+
+    test.each([
+      [
+        "handled",
+        { kind: "success", returnValue: { handled: true, note: "filed" } },
+        { state: "handled", appNote: "filed" },
+      ],
+      [
+        "not handled",
+        { kind: "success", returnValue: { handled: false } },
+        { state: "unhandled", appNote: undefined },
+      ],
+      [
+        "failed",
+        { kind: "failed", error: "boom" },
+        { state: "unhandled", appNote: "boom" },
+      ],
+    ])(
+      "takes an end that is recorded late for what it says: %s",
+      async (_, result, expected) => {
+        const s = await setUpLostEnd();
+        await later(s);
+        expect((await s.rows())[0]?.appNote).toBe(LOST_NOTE);
+        await recordEnd(s, s.ends[0], { result });
+        const [row] = await s.rows();
+        expect({ state: row?.state, appNote: row?.appNote }).toEqual(expected);
+        // And once only.
+        await recordEnd(s, s.ends[0], { result: { kind: "canceled" } });
+        expect(await s.rows()).toEqual([row]);
+        await hasEnded(s);
+      },
+    );
+
+    test("goes by the call after the app's retry, not by one before it", async () => {
+      const s = await setUpLostEnd();
+      await later(s);
+      await retry(s);
+      // The retry's own call is still to come.
+      await recordEnd(s, s.ends[0], { result: { kind: "failed", error: "x" } });
+      expect((await s.rows())[0]?.state).toBe("fetched");
+      await recordEnd(s, s.ends[0]);
+      expect((await s.rows())[0]?.state).toBe("fetched");
+
+      script.onInbound = () => ({ handled: false, note: "for a person" });
+      await s.drain();
+      const [row] = await s.rows();
+      expect(row).toMatchObject({
+        state: "unhandled",
+        appNote: "for a person",
+      });
+      await recordEnd(s, s.ends[0]);
+      expect(await s.rows()).toEqual([row]);
+      expect(receivedInbound).toHaveLength(2);
+    });
+
+    test("of an earlier version, which kept no note of the call, is given a day", async () => {
+      const s = await setUpLostEnd();
+      await forgetRun(s);
+      await later(s, 23 * HOUR);
+      expect((await s.rows())[0]?.state).toBe("fetched");
+      await later(s, 2 * HOUR);
+      expect(await listed(s)).toMatchObject([{ appNote: LOST_NOTE }]);
+      expect(receivedInbound).toHaveLength(1);
+      // It was only waiting, as after a retry of an old mail before the upgrade.
+      await recordEnd(s, s.ends[0]);
+      expect((await s.rows())[0]?.state).toBe("handled");
+    });
+
+    test("of an earlier version, whose call ends in time, goes by it", async () => {
+      const s = await setUpLostEnd();
+      await forgetRun(s);
+      await recordEnd(s, s.ends[0]);
+      expect((await s.rows())[0]?.state).toBe("handled");
+    });
+
+    test("waits for no call when there is no onInbound", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const s = await setup();
+      await s.notify(note());
+      const before = await s.rows();
+      expect(before[0]).toMatchObject({
+        state: "unhandled",
+        appNote: "no onInbound handler configured",
+      });
+      await hasEnded(s);
+      await later(s, 25 * HOUR);
+      expect(await s.rows()).toEqual(before);
+
+      // Nor after a retry, when the option was taken out since.
+      const lost = await setUpLostEnd();
+      await inComponent(lost, async (ctx) => {
+        const [config] = await ctx.db.query("config").collect();
+        await ctx.db.patch(config?._id as string, {
+          onInboundHandle: undefined,
+        });
+      });
+      await later(lost);
+      expect(await listed(lost)).toMatchObject([{ appNote: LOST_NOTE }]);
+      await retry(lost);
+      await lost.drain();
+      expect(await listed(lost)).toMatchObject([
+        { appNote: "no onInbound handler configured" },
+      ]);
+      await hasEnded(lost);
+    });
+
+    test("is kept by `cleanup`, and stays purged once it is", async () => {
+      const s = await setUpLostEnd();
+      const clean = async () =>
+        await s.t.mutation(s.email.cleanup.run, {
+          olderThanMs: 0,
+          purge: true,
+        });
+      vi.setSystemTime(Date.now() + HOUR);
+      await clean();
+      await later(s);
+      await clean();
+      const [message] = await s.messages();
+      expect(await s.text(message?.textStorageId)).toBe("hi");
+      expect(await listed(s)).toHaveLength(1);
+
+      await retry(s);
+      await s.drain();
+      vi.setSystemTime(Date.now() + HOUR);
+      await look(s);
+      await vi.advanceTimersByTimeAsync(MINUTE);
+      const [row] = await s.rows();
+      await s.t.mutation(s.email.purge.inbound, { id: row?._id as string });
+      const purged = await s.rows();
+      expect(purged).toMatchObject([{ state: "handled", appNote: "purged" }]);
+      await s.drain();
+      await recordEnd(s, s.ends[1]);
+      expect(await s.rows()).toEqual(purged);
+      expect(await s.messages()).toEqual([]);
+      await hasEnded(s);
+    });
+  });
+
   /** Runs die, are lost or end late, as they come, and the app does its part. */
   test.each([1, 2, 3, 4])(
-    "every mail is taken in or failed in the end, and each failure told once (%i)",
+    "every mail is handled, unhandled or failed in the end, and each failure told once (%i)",
     async (seed) => {
       let state = seed;
       /** From 0 to below 1, and the same for one seed. */
@@ -6661,6 +6950,23 @@ describe("a received mail whose run was lost", () => {
         return result;
       };
 
+      /** What the app's handler said to each call, by message. */
+      const answers = new Map<string, string[]>();
+      script.onInbound = ((m: InboundForApp) => {
+        const answer = isCalm
+          ? "handled"
+          : oneOf(["handled", "handled", "not handled", "throws"]);
+        answers.set(m.messageId, [...(answers.get(m.messageId) ?? []), answer]);
+        if (answer === "throws") throw new Error(answer);
+        return { handled: answer === "handled", note: answer };
+      }) as typeof script.onInbound;
+      const lostEnds: HandlerEnd[] = [];
+      mutations.atHandlerEnd = (end, record) => {
+        if (isCalm || !isOneIn(2)) return record();
+        lostEnds.push(end);
+        return null;
+      };
+
       let nextLook = Date.now() + HOUR;
       const pass = async (ms: number) => {
         const end = Date.now() + ms;
@@ -6678,6 +6984,8 @@ describe("a received mail whose run was lost", () => {
       const ended = new Map<string, number>();
       const count = (id: string) => ended.set(id, (ended.get(id) ?? 0) + 1);
       const purged = new Set<string>();
+      /** How often the app had its handler called again for each row. */
+      const handedOver = new Map<string, number>();
       let replays = 0;
       const steps: (() => Promise<unknown>)[] = [
         async () => {
@@ -6686,6 +6994,23 @@ describe("a received mail whose run was lost", () => {
           const { _id } = oneOf(failed);
           count(_id);
           await s.t.action(s.email.inbound.retry, { id: _id });
+        },
+        async () => {
+          const rows = (await s.rows()).filter((r) => r.state === "unhandled");
+          if (rows.length === 0) return;
+          const { _id } = oneOf(rows);
+          handedOver.set(_id, (handedOver.get(_id) ?? 0) + 1);
+          await s.t.action(s.email.inbound.retry, { id: _id });
+        },
+        async () => {
+          if (lostEnds.length === 0) return;
+          const end = oneOf(lostEnds);
+          const { atHandlerEnd } = mutations;
+          mutations.atHandlerEnd = undefined;
+          await inComponent(s, async (ctx) => {
+            await ctx.runMutation(internal.inbound.handlerDone, end);
+          });
+          mutations.atHandlerEnd = atHandlerEnd;
         },
         async () => {
           if (old.length === 0) return;
@@ -6719,7 +7044,7 @@ describe("a received mail whose run was lost", () => {
           }),
         async () => {
           // As an earlier version left it, whether or not its run is still due.
-          const [row] = (await s.rows()).filter((r) => r.state === "received");
+          const [row] = (await s.rows()).filter((r) => r.run);
           if (!row) return;
           await inComponent(s, (ctx) =>
             ctx.db.patch(row._id, { run: undefined }),
@@ -6746,15 +7071,28 @@ describe("a received mail whose run was lost", () => {
       await s.drain();
 
       const rows = await s.rows();
-      const states = rows.map((r) => r.state);
-      expect(states.filter((x) => x !== "handled" && x !== "failed")).toEqual(
-        [],
-      );
+      expect(
+        rows.filter((r) => r.state === "received" || r.state === "fetched"),
+      ).toEqual([]);
       await hasEnded(s);
-      const arrived = (receivedInbound as InboundForApp[]).map(
-        (m) => m.subject,
-      );
-      expect(new Set(arrived).size).toBe(arrived.length);
+      const calls = receivedInbound as InboundForApp[];
+      const arrived = calls.map((m) => m.subject);
+      // Each mail is stored once, and handed over again only by the app.
+      const stored = new Set(calls.map((m) => m.messageId));
+      expect(new Set(arrived).size).toBe(stored.size);
+      for (const r of rows) {
+        const said = answers.get(r.messageId ?? "");
+        if (!said) continue;
+        expect(said.length).toBeLessThanOrEqual(
+          1 + (handedOver.get(r._id) ?? 0),
+        );
+        if (r.state === "handled") expect(said).toContain("handled");
+        // It is known why, or else that nobody knows.
+        else if (!r.appNote?.startsWith("how the onInbound call ended")) {
+          expect(said).toContain(r.appNote);
+          expect(r.appNote).not.toBe("handled");
+        }
+      }
       for (const id of ids) {
         // Once it was taken in, `cleanup` may have removed its row.
         const isFailed = rows.some(
