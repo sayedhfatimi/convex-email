@@ -1462,6 +1462,37 @@ describe("cleanup.run", () => {
           expect(lookups).toBeLessThan(40);
         });
 
+        test("attachments never linked to a message are read once", async () => {
+          const s = await setup();
+          await seed(s.inComponent, 300, async (ctx) =>
+            ctx.db.insert("attachments", {
+              storageId: await ctx.storage.store(new Blob(["loose"])),
+              filename: "a.txt",
+              contentType: "text/plain",
+              size: 5,
+              disposition: "attachment",
+            }),
+          );
+          vi.advanceTimersByTime(2 * DAY);
+          const { more, lookups } = await counted(s);
+          expect(more).toBe(false);
+          expect(await rows(s.inComponent, "attachments")).toHaveLength(0);
+          // For each, whether another row uses its file. Then one for each list:
+          // looking again in each step would be 18 more.
+          expect(lookups).toBeLessThan(300 + 15);
+        });
+
+        test("a message with more attachments than a call deletes never waits for a call with more room", async () => {
+          const { inComponent, cleanup } = await setup();
+          const giant = await inComponent((ctx) => message(ctx, {}));
+          await seed(inComponent, 700, (ctx) => attach(ctx, giant));
+          // Goes first, so the message is never the first thing in the call.
+          await seedOrphans(inComponent, 1);
+          vi.advanceTimersByTime(2 * DAY);
+          const first = await cleanup(DAY, undefined, DAY);
+          expect(first.removed).toBeGreaterThan(0);
+        });
+
         test("about 2,000 reads, when the transaction allows twice as many", async () => {
           // Here only a delete's write is counted, not its read.
           const s = await setup({ documentsWritten: 4096 });
@@ -1477,6 +1508,45 @@ describe("cleanup.run", () => {
           expect(calls.map((c) => c.more)).toEqual([true, false]);
           expect(await orphans(s.inComponent)).toBe(0);
         });
+      });
+
+      test("looking for work takes none of the room that the first message needs", async () => {
+        // As little as a caller may leave, and a message that is found last:
+        // its attachments would fit, had nothing been read before it.
+        const { inComponent, cleanup } = await setup({ databaseQueries: 302 });
+        await inComponent((ctx) =>
+          message(
+            ctx,
+            { attachments: 6 },
+            { status: "rejected", updatedAt: Date.now() + 9 * DAY },
+          ),
+        );
+        vi.advanceTimersByTime(2 * DAY);
+        await drain(async () => {
+          const call = await cleanup(DAY, true, DAY);
+          expect(call.removed).toBeGreaterThan(0);
+          return call;
+        });
+        expect(await files(inComponent)).toBe(0);
+      });
+
+      test("large messages that both passes of a purge meet stay within the bytes", async () => {
+        const { inComponent, cleanup } = await setup(true);
+        // The last by age is the first by its last change, so the passes come
+        // from both ends. When they meet, little is left, and the one for the
+        // bodies still has the rows that the other deleted to pass over.
+        for (let i = 0; i < 13; i++) {
+          await inComponent((ctx) =>
+            insertMessage(ctx, {
+              status: "sent",
+              updatedAt: 13 - i,
+              subject: "x".repeat(MIB / 2),
+            }),
+          );
+        }
+        vi.advanceTimersByTime(2 * DAY);
+        await drain(() => cleanup(DAY, true));
+        expect(await rows(inComponent, "messages")).toHaveLength(0);
       });
 
       test("a message that goes while its files are taken in parts is no error", async () => {
