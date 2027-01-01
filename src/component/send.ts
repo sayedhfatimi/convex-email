@@ -17,6 +17,7 @@ import {
 import { internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
+import { findCited, Room } from "./byMessageId.js";
 import { isCleaned } from "./cleanup.js";
 import { getConfig, upsertConfig } from "./config.js";
 import { enqueueDelivery } from "./deliver.js";
@@ -70,6 +71,8 @@ const MAX_LINE = 998;
 const MAX_HEADERS = 50;
 const MAX_TAGS = 50;
 const MAX_RECIPIENTS = 100;
+/** Read to find the message an RFC Message-ID names, in the app's transaction. */
+const MAX_PARENT_BYTES = 1024 * 1024;
 
 /**
  * One `@` with a non-empty local part and domain; no control character,
@@ -98,6 +101,7 @@ async function resolveParent(
   ctx: MutationCtx,
   tenant: string | undefined,
   inReplyTo: string,
+  recipients: string[],
 ): Promise<Parent | null> {
   const id = ctx.db.normalizeId("messages", inReplyTo);
   if (id) {
@@ -108,12 +112,8 @@ async function resolveParent(
     }
     return parent;
   }
-  return await ctx.db
-    .query("messages")
-    .withIndex("by_tenant_rfcMessageId", (q) =>
-      q.eq("tenant", tenant).eq("rfcMessageId", inReplyTo),
-    )
-    .first();
+  const room = new Room(MAX_PARENT_BYTES);
+  return await findCited(ctx, tenant, inReplyTo, recipients, room);
 }
 
 export type SendInput = Infer<typeof vSendInput>;
@@ -335,7 +335,7 @@ export async function enqueueMessage(
     if (!isId && !MESSAGE_ID.test(message.inReplyTo)) {
       throw new Error("inReplyTo is not a message id or an RFC Message-ID");
     }
-    const parent = await resolveParent(ctx, tenant, message.inReplyTo);
+    const parent = await resolveParent(ctx, tenant, message.inReplyTo, all);
     if (parent) {
       inReplyTo = parent.rfcMessageId;
       references = buildReferences(parent);

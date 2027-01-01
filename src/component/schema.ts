@@ -146,10 +146,10 @@ export default defineSchema({
      */
     tenantAdopted: v.optional(v.literal(true)),
     /**
-     * Inbound only: an inbound message that isn't the same mail, or is a worse
-     * verified copy of it, already used this Message-ID. The same mail
-     * delivered to another address is a message of its own too, and doesn't
-     * count as one.
+     * Inbound only: an inbound message that isn't the same mail, or may be a
+     * forged copy of it, already used this Message-ID. The same mail that is
+     * delivered to another address, or again with better verdicts, is a message
+     * of its own too, and doesn't count as one.
      */
     messageIdReused: v.optional(v.boolean()),
     /** Set by `cleanup` once the bodies and attachments have been removed. */

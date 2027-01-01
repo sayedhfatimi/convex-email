@@ -20,6 +20,7 @@ import {
 } from "../adapters/registry.js";
 import { resendAdapter } from "../adapters/resend/index.js";
 import { sesAdapter } from "../adapters/ses/index.js";
+import { parseMime } from "../shared/mime.js";
 import type {
   InboundForApp,
   InboundNotification,
@@ -1309,6 +1310,28 @@ describe("hardening", () => {
       state: "handled",
       attempts: 2,
     });
+    expect(receivedInbound).toHaveLength(1);
+  });
+
+  test("a mail that loses to others stored at the same moment is tried again", async () => {
+    const s = await setup({ onInbound: true });
+    // What Convex says when it has retried the mutation in vain.
+    const conflict =
+      'Documents read from or written to the "messages" table changed while this mutation was being run and on every subsequent retry.';
+    let calls = 0;
+    s.setFetch(async () => {
+      calls += 1;
+      if (calls > 2) return mail();
+      return {
+        ...mail(),
+        get subject(): string {
+          throw new Error(conflict);
+        },
+      };
+    });
+    await s.notify(note());
+    expect(calls).toBe(3);
+    expect((await s.rows())[0]?.state).toBe("handled");
     expect(receivedInbound).toHaveLength(1);
   });
 
@@ -2838,8 +2861,8 @@ describe("one mail delivered more than once", () => {
       ["no DMARC result", { spf: "pass", dkim: "pass" }, PASS],
       ["no verdicts", undefined, PASS],
       ["another method passed", { spf: "pass" }, { dkim: "pass" }],
-      ["a scan failed", { ...PASS, spam: "fail" }, { ...PASS, spam: "pass" }],
-      ["not scanned", PASS, { ...PASS, virus: "pass" }],
+      ["a scan failed", { dkim: "pass", spam: "fail" }, { dkim: "pass" }],
+      ["not scanned", { spf: "pass" }, { spf: "pass", virus: "pass" }],
       ["fail for none", { dmarc: "fail" }, { dmarc: "none" }],
       // A sender picks these by its own signature and envelope domain.
       ["a broken signature", { dkim: "permerror" }, { dkim: "none" }],
@@ -2988,6 +3011,246 @@ describe("one mail delivered more than once", () => {
       expect(last().copies).toEqual([got()[0]?.messageId]);
     });
 
+    /** A mail as raw MIME, with these headers, read by the real parser. */
+    const raw = (...headers: string[]) =>
+      new TextEncoder().encode([...headers, "", "hi", ""].join("\r\n"))
+        .buffer as ArrayBuffer;
+    const BOB = ["From: Bob <bob@example.com>", "Message-ID: <m1@example.com>"];
+
+    test("however a server folds and orders the headers, it is one mail", async () => {
+      const s = await judging();
+      const date = "Date: Thu, 31 Dec 2026 10:00:00 +0000";
+      const to = "To: Support <support@example.com>, sales@example.com";
+      const subject = "Subject: A subject long enough to be folded";
+      const folded = [
+        "To: Support\r\n\t<support@example.com>,\r\n  sales@example.com",
+        "Subject: A subject long\r\n\tenough to be folded",
+      ];
+      const ways: [string[], string][] = [
+        [[...BOB, to, subject, date], A],
+        [[...BOB, ...folded, date], A],
+        [[date, ...folded.reverse(), ...[...BOB].reverse()], A],
+        [[date, ...folded, ...BOB], B],
+      ];
+      for (const [i, [headers, at]] of ways.entries()) {
+        s.setFetch(async () => await parseMime(raw(...headers)));
+        await s.judged(`ses${i}`, PASS, at);
+      }
+      expect(deliveredTo()).toEqual([[A], [B]]);
+      expect(last().copies).toEqual([got()[0]?.messageId]);
+    });
+
+    test("the order of two headers of one name still counts", async () => {
+      const s = await judging();
+      const from = (...values: string[]) =>
+        mail({ headers: values.map((value) => ({ name: "From", value })) });
+      s.setMail(from("eve@x.io", "bob@example.com"));
+      await s.judged("ses1", UNPROVED, A);
+      s.setMail(from("bob@example.com", "eve@x.io"));
+      await s.judged("ses2", UNPROVED, A);
+      expect(deliveredTo()).toEqual([[A], [A]]);
+    });
+
+    test("a long To is compared to its end, however it is folded", async () => {
+      const s = await judging();
+      const many = Array.from(
+        { length: 300 },
+        (_, i) => `person-number-${i}@example.com`,
+      );
+      const to = (end: string, fold: string) =>
+        raw(...BOB, `To: ${[...many, end].join(`,${fold}`)}`);
+      const ways = [
+        to("eve@x.io", " "),
+        to("carol@example.com", " "),
+        to("carol@example.com", "\r\n\t"),
+      ];
+      for (const [i, mime] of ways.entries()) {
+        s.setFetch(async () => await parseMime(mime));
+        await s.judged(`ses${i}`, PASS, A);
+        expect(got()).toHaveLength(Math.min(i + 1, 2));
+      }
+      expect(got().map((m) => m.to.at(-1)?.address)).toEqual([
+        "eve@x.io",
+        "carol@example.com",
+      ]);
+      expect(last().truncated).toBe(true);
+    });
+
+    test("a mail that did better is told again, and names one that passed DMARC", async () => {
+      const s = await judging();
+      await s.judged("ses1", { ...PASS, spf: "temperror" }, A);
+      await s.judged("ses2", PASS, A);
+      await s.judged("ses3", PASS, A);
+      expect(deliveredTo()).toEqual([[A], [A]]);
+      expect(last().copies).toEqual([got()[0]?.messageId]);
+      // Not with malformed headers: the pass may be another sender's.
+      s.setMail(mail({ messageId: "<m2@x>", malformedHeaders: true }));
+      await s.judged("ses4", { ...PASS, spf: "temperror" }, A);
+      await s.judged("ses5", PASS, A);
+      expect(got()).toHaveLength(4);
+      expect(last()).not.toHaveProperty("copies");
+    });
+
+    describe("and the mails that answer it", () => {
+      const evil = { references: ["<evil@x>"] };
+      const answer = (over: Partial<ParsedInbound> = {}) =>
+        mail({
+          messageId: `<re${got().length}@example.com>`,
+          inReplyTo: "<m1@example.com>",
+          references: ["<m1@example.com>"],
+          ...over,
+        });
+      const carol = { from: { address: "carol@example.org" } };
+      const eve = { from: { address: "eve@x.io" } };
+
+      test("follow the one that is proved, not the first", async () => {
+        const s = await judging();
+        s.setMail(mail(evil));
+        await s.judged("ses1", { spf: "pass", dkim: "pass", dmarc: "fail" }, A);
+        s.setMail(mail());
+        await s.judged("ses2", PASS, A);
+        for (const over of [{}, carol]) {
+          s.setMail(answer(over));
+          await s.judged(`re${got().length}`, PASS, A);
+          expect(last().threadId).toBe("<m1@example.com>");
+        }
+        // Ours too, when it cites the Message-ID.
+        await s.sendMessage({ inReplyTo: "<m1@example.com>" });
+        expect((await s.messages()).at(-1)).toMatchObject({
+          direction: "outbound",
+          threadId: "<m1@example.com>",
+          references: ["<m1@example.com>"],
+        });
+      });
+
+      test("malformed headers prove nothing", async () => {
+        const s = await judging();
+        s.setMail(mail({ ...evil, malformedHeaders: true }));
+        await s.judged("ses1", PASS, A);
+        s.setMail(mail());
+        await s.judged("ses2", PASS, A);
+        s.setMail(answer());
+        await s.judged("ses3", PASS, A);
+        expect(last().threadId).toBe("<m1@example.com>");
+      });
+
+      test("of several proved ones, the sender's own, then the oldest", async () => {
+        const s = await judging();
+        // Another sender, proved to be just that.
+        s.setMail(mail({ ...evil, ...eve }));
+        await s.judged("ses1", PASS, A);
+        s.setMail(mail({ references: ["<first@x>"] }));
+        await s.judged("ses2", PASS, A);
+        s.setMail(mail({ references: ["<second@x>"] }));
+        await s.judged("ses3", PASS, A);
+        s.setMail(answer());
+        await s.judged("ses4", PASS, A);
+        expect(last().threadId).toBe("<first@x>");
+        // And ours to that sender.
+        await s.sendMessage({ inReplyTo: "<m1@example.com>" });
+        expect((await s.messages()).at(-1)?.threadId).toBe("<first@x>");
+      });
+
+      test("no later mail takes them over, unless its own sender's is proved", async () => {
+        const s = await judging();
+        // The sender's domain has no DMARC, so nobody can prove to be them.
+        await s.judged("ses1", { spf: "softfail", dmarc: "none" }, A);
+        s.setMail(mail({ ...evil, ...eve }));
+        await s.judged("ses2", PASS, A);
+        // Passes that a forger gets for a domain of their own.
+        s.setMail(mail(evil));
+        await s.judged("ses3", UNPROVED, A);
+        // In the name of someone who is about to answer.
+        s.setMail(mail({ ...evil, ...carol }));
+        await s.judged("ses4", UNPROVED, A);
+        for (const over of [{}, carol]) {
+          s.setMail(answer(over));
+          await s.judged(`re${got().length}`, UNPROVED, A);
+          expect(last().threadId).toBe("<m1@example.com>");
+        }
+      });
+
+      test("with no verdicts, follow the oldest", async () => {
+        const s = await judging();
+        for (const root of ["<first@x>", "<second@x>"]) {
+          s.setMail(mail({ references: [root] }));
+          await s.judged(root, undefined, A);
+        }
+        s.setMail(answer());
+        await s.judged("re", undefined, A);
+        expect(last().threadId).toBe("<first@x>");
+      });
+
+      test("follow ours before any received one", async () => {
+        const s = await judging();
+        const id = await s.sendMessage();
+        const [ours] = await s.messages();
+        const messageId = ours?.rfcMessageId as string;
+        s.setMail(mail({ ...evil, messageId }));
+        await s.judged("ses1", PASS, A);
+        s.setMail(answer({ inReplyTo: messageId, references: [] }));
+        await s.judged("ses2", PASS, A);
+        expect(last().threadId).toBe(ours?.threadId);
+        expect(last().parent?.messageId).toBe(id);
+      });
+
+      test("are found behind many forged ones", async () => {
+        const s = await judging({ transactionLimits: true });
+        s.setMail(mail(evil));
+        await s.judged("ses1", { dmarc: "fail" }, A);
+        const [message] = await s.messages();
+        const [row] = await s.rows();
+        if (!message || !row) throw new Error("not stored");
+        await store(s, message, row, 600);
+        s.setMail(mail());
+        await s.judged("ses2", PASS, A);
+        s.setMail(answer());
+        await s.judged("ses3", PASS, A);
+        expect(last().threadId).toBe("<m1@example.com>");
+      });
+    });
+
+    test("whatever is stored under the ids it cites, the genuine one is taken", async () => {
+      const s = await judging({ transactionLimits: true });
+      // As large as a stored message gets: some 230 KB.
+      const fat: Partial<ParsedInbound> = {
+        headers: Array.from({ length: 200 }, (_, i) => ({
+          name: `X-${i}`,
+          value: "x".repeat(320),
+        })),
+        to: Array.from({ length: 330 }, (_, i) => ({
+          address: `${"a".repeat(180)}${i}@example.com`,
+        })),
+        references: Array.from(
+          { length: 50 },
+          (_, i) => `<${"r".repeat(490)}${i}@x.io>`,
+        ),
+      };
+      s.setMail(mail({ ...fat, messageId: "<seed@x>" }));
+      await s.judged("seed", { dmarc: "fail" }, A);
+      const [message] = await s.messages();
+      const [row] = await s.rows();
+      if (!message || !row) throw new Error("not stored");
+      const cited = Array.from({ length: 21 }, (_, i) => `<ref${i}@x>`);
+      for (const rfcMessageId of cited) {
+        await store(
+          s,
+          { ...message, rfcMessageId, threadId: `thread ${rfcMessageId}` },
+          row,
+          rfcMessageId === "<ref20@x>" ? 12 : 1,
+        );
+      }
+      await store(s, { ...message, rfcMessageId: "<m1@example.com>" }, row, 40);
+      s.setMail(mail({ references: cited }));
+      await s.judged("ses1", PASS, A);
+      const taken = (await s.rows()).at(-1);
+      expect([taken?.state, taken?.failure]).toEqual(["handled", undefined]);
+      expect(last().threadId).toBe("thread <ref20@x>");
+      await s.judged("ses2", PASS, A);
+      expect(deliveredTo()).toEqual([[A], [A]]);
+      // It moves a lot of data, which takes a busy machine a while.
+    }, 30_000);
+
     test("a message stored by an earlier version is still known", async () => {
       const s = await judging();
       s.setMail(mail(file({})));
@@ -3041,6 +3304,7 @@ describe("one mail delivered more than once", () => {
     const mime = new TextEncoder().encode(
       [
         "From: Bob <bob@example.com>",
+        "To: support@example.com",
         "Message-ID: <m1@example.com>",
         "Subject: Hello",
         "",
@@ -3067,7 +3331,10 @@ describe("one mail delivered more than once", () => {
       s.setMail(
         mail({
           text: "hi\n",
-          headers: [{ name: "From", value: "Bob <bob@example.com>" }],
+          headers: [
+            { name: "From", value: "Bob <bob@example.com>" },
+            { name: "To", value: "support@example.com" },
+          ],
         }),
       );
       await deliver("ses1");
