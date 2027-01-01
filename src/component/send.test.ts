@@ -306,6 +306,17 @@ describe("send.enqueue", () => {
     expect(c.messageId).not.toBe(a.messageId);
   });
 
+  test("an id that no header may have decides the thread, and is in no header", async () => {
+    const t = setup();
+    for (const inReplyTo of ["<\u00e9@gone.x>", "<a\x01b@gone.x>"]) {
+      const r = await send(t, { inReplyTo });
+      const m = await getMessage(t, r.messageId);
+      expect(m.threadId).toBe(inReplyTo);
+      expect(m.inReplyTo).toBeUndefined();
+      expect(m.references).toEqual([]);
+    }
+  });
+
   test("an idempotent replay with inReplyTo returns the first message, even after the parent is gone", async () => {
     const t = setup();
     const parent = await send(t, {});

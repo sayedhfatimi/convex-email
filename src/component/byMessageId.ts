@@ -28,6 +28,11 @@ export class Room {
     return new Room(Math.min(bytes, this.left), this);
   }
 
+  /** An equal share for the first of so many lookups; what it leaves is theirs. */
+  share(lookups: number): Room {
+    return this.part(this.left / lookups);
+  }
+
   get isUsedUp(): boolean {
     return this.left <= 0;
   }
@@ -123,10 +128,11 @@ export async function findCited(
   let ofNamed = isProved(oldest) ? oldest : undefined;
   if (ofNamed && wanted.has(named)) return oldest;
   let ofWanted: Doc<"messages"> | undefined;
-  for (const id of forms) {
-    // From the latest, so that nobody can fill the room before a mail comes.
+  for (const [i, id] of forms.entries()) {
+    // From the latest, and with room for each form, so that nobody can use it up
+    // before a mail comes.
     const later = sameId(ctx, tenant, id, oldest._creationTime).order("desc");
-    for await (const m of within(room, later)) {
+    for await (const m of within(room.share(forms.length - i), later)) {
       if (m.direction === "outbound") return m;
       if (!isProved(m)) continue;
       const from = normalizeAddress(m.from);
