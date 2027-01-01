@@ -10,6 +10,7 @@ import { normalizeAddress } from "../shared/address.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
 import { mergePages, readPage } from "../shared/creationOrder.js";
 import { htmlToText, showsText } from "../shared/htmlToText.js";
+import { readDate } from "../shared/mailDate.js";
 import {
   idsForApp,
   MAX_HEADER_VALUE,
@@ -955,44 +956,21 @@ const COMPARED_HEADERS = [
 const ADDRESS_HEADERS = new Set(["reply-to", "to", "cc"]);
 const ID_HEADERS = new Set(["in-reply-to", "references"]);
 
-const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
-
-/** Whether a date is as RFC 5322 has it, with no comment, or as `toISOString`. */
-function isStandardDate(date: string): boolean {
-  if (/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(date)) return true;
-  const [, day, month, year] =
-    /^(?:[A-Z][a-z]{2}, ?)?(\d\d?) ([A-Z][a-z]{2}) (\d{4}) (?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)? (?:[+-]\d{4}|[A-Z]{1,3})$/.exec(
-      date,
-    ) ?? [];
-  const at = MONTHS.indexOf(month ?? "-");
-  // `31 Feb` is read as a day in March.
-  return (
-    at % 3 === 0 &&
-    new Date(Date.UTC(Number(year), at / 3, Number(day))).getUTCMonth() ===
-      at / 3
-  );
-}
-
 /**
- * What counts of a header: the text, but of ids only the ids, and of a date
- * the time, which Resend writes in a form of its own. Null for a cut one where
- * what was read from it says more: where it ends depends on its folding. In a
- * mail that `isWhole` nothing is cut, and a date in a loose form is a text:
- * `Date.parse` finds a time in `x 1` too, and leaves comments out.
+ * What counts of a header: the text, but of ids only the ids, and of a date the
+ * moment, as servers and Resend write one date in different ways. Null for a cut
+ * one where what was read from it says more: where it ends depends on its
+ * folding. In a mail that `isWhole` nothing is cut.
  */
 function whatIsWritten(name: string, value: string, isWhole: boolean) {
+  const isCut = !isWhole && mayBeCut(value);
   const hasIds = ID_HEADERS.has(name);
   if (hasIds || ADDRESS_HEADERS.has(name)) {
-    if (!isWhole && mayBeCut(value)) return null;
+    if (isCut) return null;
     return hasIds ? idsInHeader(value).map(withoutSpace) : withoutSpace(value);
   }
-  const text = unfolded(value);
-  const date = text.replace(/^"|"$/g, "");
-  const time =
-    name === "date" && (!isWhole || isStandardDate(date))
-      ? Date.parse(date)
-      : Number.NaN;
-  return Number.isNaN(time) ? text : time;
+  const moment = name === "date" ? readDate(value, { isCut }) : undefined;
+  return moment ?? unfolded(value);
 }
 
 /**

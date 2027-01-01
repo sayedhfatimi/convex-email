@@ -3539,7 +3539,11 @@ describe("one mail delivered more than once", () => {
         1,
       ],
       ["loose dates", "Date: x 1", "Date: y 1", 2],
-      ["a comment behind a date", `${DAY} (one)`, `${DAY} (pay me)`, 2],
+      ["a comment behind a date", DAY, `${DAY} (UTC)`, 1],
+      ["two comments in it", `${DAY} (one)`, `${DAY} (pay me)`, 1],
+      ["a long comment, cut", DAY, `${DAY} (${"c".repeat(9000)})`, 1],
+      ["a zone by name", DAY, DAY.replace("+0000", "GMT"), 1],
+      ["white space in it", DAY, DAY.replace(" 2026 ", "  2026\r\n\t"), 1],
       [
         "a day that isn't",
         "Date: 31 Feb 2026 10:00 +0000",
@@ -3980,6 +3984,16 @@ describe("one mail delivered more than once", () => {
       ["a date", DATE, 'Date: "2026-12-31T10:00:00.000Z"', 1],
       ["a later date", DATE, DATE.replace(":00 +", ":01 +"), 2],
       ["no date", "Date: Monday", "Date: Tuesday", 2],
+      ["a comment in the date", DATE, `${DATE} (UTC)`, 1],
+      [
+        "a cut comment in it",
+        `${DATE} (${"c".repeat(9000)})`,
+        `${DATE.replace("+0000", "GMT")} (${"c".repeat(9000)})`,
+        1,
+      ],
+      ["the date's zone", DATE, DATE.replace("10:00:00 +0000", "05:00 EST"), 1],
+      ["a date that says more", DATE, `${DATE} pay me`, 2],
+      ["dates that can't be read", "Date: x 1", "Date: y 1", 2],
     ])("one mail or two, by %s", async (_, one, other, count) => {
       const s = await judging();
       for (const [i, header] of [one, other].entries()) {
