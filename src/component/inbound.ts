@@ -396,7 +396,7 @@ async function enqueueProcess(
   return await callbacks.enqueueAction(
     ctx,
     internal.inbound.process,
-    { inboundId: row._id, rerun },
+    { inboundId: row._id, tries: row.tries, rerun },
     {
       onComplete: internal.inbound.processed,
       context: { inboundId: row._id, tries: row.tries, rerun },
@@ -601,9 +601,11 @@ function readBodies(parsed: ParsedInbound, withoutHtml: boolean) {
 export const process = internalAction({
   args: {
     inboundId: v.id("inbound"),
+    /** Whose turn it was when this run was queued: `isTurnOf`. */
+    tries: v.optional(v.number()),
     rerun: v.optional(vRerun),
   },
-  handler: async (ctx, { inboundId, rerun }): Promise<null> => {
+  handler: async (ctx, { inboundId, tries, rerun }): Promise<null> => {
     const loaded = await ctx.runQuery(internal.inbound.load, { inboundId });
     if (loaded?.row.state !== "received") return null;
     const { row, config } = loaded;
@@ -732,7 +734,7 @@ export const process = internalAction({
     } catch (e) {
       await files.discard();
       const failure = truncate(cleanError(errorText(e), secrets), MAX_FAILURE);
-      const ended = { inboundId, tries: row.tries, failure, mailId };
+      const ended = { inboundId, tries, failure, mailId };
       // A provider fetch may fail for a moment only, and so may storing the
       // mail or a file of it: try again on a schedule.
       if (fetching || e instanceof NotStored || isForNow(e)) {
