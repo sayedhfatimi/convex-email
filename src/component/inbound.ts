@@ -139,17 +139,18 @@ const LATER_LIMITS = {
 /** Waits before the scheduled fetch re-attempts: 30 s, 2 min, 10 min. */
 const FETCH_RETRY_MS = [30_000, 120_000, 600_000];
 /**
- * From this age on, each mail that is still `received` is looked at every hour
- * (`lookForLost`). All but a few are long taken in by then.
+ * From this age on, each mail that still waits for a run, to be taken in
+ * (`received`) or for the app's handler (`fetched`), is looked at every hour
+ * (`lookForLost`). All but a few are long done by then.
  */
 const LOOK_AFTER_MS = 60 * 60 * 1000;
 /**
  * One whose run isn't known, because an earlier version queued it, may still be
- * waiting for it: it is run again only when it is this old.
+ * waiting for it: it is taken for lost only when it is this old.
  */
 const LOOK_AFTER_MS_UNKNOWN = 24 * LOOK_AFTER_MS;
 /**
- * A run that is over while its mail is still `received` gets a second look this
+ * A run that is over while its mail still waits for it gets a second look this
  * much later: what records how it ended may itself be scheduled, and still due.
  */
 const CONFIRM_AFTER_MS = 5 * 60 * 1000;
@@ -184,6 +185,13 @@ const SAYS_NOTHING =
 /** Of a run that nobody said anything of. `SAYS_NOTHING` takes it for that. */
 const LOST =
   "processing couldn't be completed: how the last run ended was never recorded";
+
+/**
+ * The note of a mail whose call of the app's handler was lost. `handlerDone`
+ * knows such a mail by it.
+ */
+const HANDLER_LOST =
+  "how the onInbound call ended was never recorded: it may have done its work";
 
 type Rerun = Infer<typeof vRerun>;
 
@@ -932,16 +940,20 @@ export const processed = internalMutation({
 type LostRun = { inboundId: Id<"inbound">; workId?: WorkId };
 
 /**
- * The runs that are over though their mail is still `received`, of a part of the
- * mails: those that came after `after`, oldest first. It asks Workpool, and
- * never the clock, so a mail that waits behind a long backlog or between two
- * tries isn't among them, however old it is.
+ * The runs that are over though their mail still waits for them, of a part of
+ * the mails in one state: those that came after `after`, oldest first. It asks
+ * Workpool, and never the clock, so a mail that waits behind a long backlog or
+ * between two tries isn't among them, however old it is.
  */
 export const lostRuns = internalQuery({
-  args: { now: v.number(), after: v.number() },
+  args: {
+    state: v.union(v.literal("received"), v.literal("fetched")),
+    now: v.number(),
+    after: v.number(),
+  },
   handler: async (
     ctx,
-    { now, after },
+    { state, now, after },
   ): Promise<{
     lost: LostRun[];
     /** Where the next part starts, if there is one. */
@@ -955,7 +967,7 @@ export const lostRuns = internalQuery({
     let next: number | undefined;
     for await (const row of ctx.db.query("inbound").withIndex("by_state", (q) =>
       q
-        .eq("state", "received")
+        .eq("state", state)
         .gt("_creationTime", after)
         .lt("_creationTime", now - LOOK_AFTER_MS),
     )) {
@@ -983,42 +995,58 @@ export const lostRuns = internalQuery({
 });
 
 /**
- * The net under `process` and `processed`, every hour (`crons.ts`): a run can be
- * lost with nothing said, as when Workpool gives up on recording how it ended,
- * and its mail would stay `received` for ever. It costs each mail nothing but the
+ * The net under `process` and `processed`, and under `callHandler` and
+ * `handlerDone`, every hour (`crons.ts`): a run can be lost with nothing said, as
+ * when Workpool gives up on recording how it ended, and its mail would stay
+ * `received` or `fetched` for ever. It costs each mail nothing but the
  * note of its run on the row, and reads only those that are still waiting.
  */
 export const lookForLost = internalAction({
   args: {},
   handler: async (ctx): Promise<null> => {
     const now = Date.now();
-    let after: number | undefined = 0;
-    while (after !== undefined) {
-      const part: { lost: LostRun[]; next?: number } = await ctx.runQuery(
-        internal.inbound.lostRuns,
-        { now, after },
-      );
-      for (const run of part.lost) {
-        await ctx.scheduler.runAfter(
-          CONFIRM_AFTER_MS,
-          internal.inbound.endLostRun,
-          run,
+    for (const state of ["received", "fetched"] as const) {
+      let after: number | undefined = 0;
+      while (after !== undefined) {
+        const part: { lost: LostRun[]; next?: number } = await ctx.runQuery(
+          internal.inbound.lostRuns,
+          { state, now, after },
         );
+        for (const run of part.lost) {
+          await ctx.scheduler.runAfter(
+            CONFIRM_AFTER_MS,
+            internal.inbound.endLostRun,
+            run,
+          );
+        }
+        after = part.next;
       }
-      after = part.next;
     }
     return null;
   },
 });
 
-/** Follows up a run that `lostRuns` found, unless its mail has moved on since. */
+/**
+ * Follows up a run that `lostRuns` found, unless its mail has moved on since. The
+ * app's handler isn't called again: it may have done its work, so that is for the
+ * app to say (`retry`).
+ */
 export const endLostRun = internalMutation({
   args: { inboundId: v.id("inbound"), workId: v.optional(vWorkId) },
   handler: async (ctx, { inboundId, workId }): Promise<null> => {
     const row = await ctx.db.get(inboundId);
-    if (row?.state !== "received" || row.run?.workId !== workId) return null;
+    if (row?.state !== "received" && row?.state !== "fetched") return null;
+    if (row.run?.workId !== workId) return null;
     console.error(`[convex-email] inbound mail ${inboundId}: its run was lost`);
-    await followUp(ctx, row, row.run?.rerun, LOST);
+    if (row.state === "received") {
+      await followUp(ctx, row, row.run?.rerun, LOST);
+    } else {
+      await ctx.db.patch(inboundId, {
+        state: "unhandled",
+        appNote: HANDLER_LOST,
+        run: undefined,
+      });
+    }
     return null;
   },
 });
@@ -1633,8 +1661,7 @@ async function route(
     });
     return;
   }
-  await ctx.db.patch(inboundId, { state: "fetched", appNote: note });
-  await callbacks.enqueueMutation(
+  const workId: WorkId = await callbacks.enqueueMutation(
     ctx,
     internal.inbound.callHandler,
     {
@@ -1653,6 +1680,11 @@ async function route(
       context: { inboundId },
     },
   );
+  await ctx.db.patch(inboundId, {
+    state: "fetched",
+    appNote: note,
+    run: { workId },
+  });
 }
 
 /**
@@ -1914,12 +1946,22 @@ export const commit = internalMutation({
   },
 });
 
-/** The app handler's outcome: `{ handled: true }` or the message stays kept. */
+/**
+ * The app handler's outcome: `{ handled: true }` or the message stays kept. One
+ * that comes after the call was taken for lost still counts, as it says what
+ * nobody knew, unless the app has had the handler called again by then.
+ */
 export const handlerDone = internalMutation({
   args: vOnCompleteArgs(v.object({ inboundId: v.id("inbound") })),
-  handler: async (ctx, { context, result }): Promise<null> => {
+  handler: async (ctx, { workId, context, result }): Promise<null> => {
     const row = await ctx.db.get(context.inboundId);
-    if (row?.state !== "fetched") return null;
+    if (!row) return null;
+    const isLate = row.state === "unhandled" && row.appNote === HANDLER_LOST;
+    // An earlier version kept no note of the run.
+    const isAwaited =
+      row.state === "fetched" && (!row.run || row.run.workId === workId);
+    if (!isLate && !isAwaited) return null;
+    const noted = isLate ? undefined : row.appNote;
     if (result.kind === "success") {
       const answer =
         typeof result.returnValue === "object" && result.returnValue !== null
@@ -1928,14 +1970,12 @@ export const handlerDone = internalMutation({
       // The app's `note` is kept, after any note the component already made.
       const appNote =
         typeof answer.note === "string" && answer.note !== ""
-          ? truncate(
-              row.appNote ? `${row.appNote}; ${answer.note}` : answer.note,
-              MAX_NOTE,
-            )
-          : row.appNote;
+          ? truncate(noted ? `${noted}; ${answer.note}` : answer.note, MAX_NOTE)
+          : noted;
       await ctx.db.patch(row._id, {
         state: answer.handled === true ? "handled" : "unhandled",
         appNote,
+        run: undefined,
       });
       return null;
     }
@@ -1948,6 +1988,7 @@ export const handlerDone = internalMutation({
         ),
         MAX_NOTE,
       ),
+      run: undefined,
     });
     return null;
   },
