@@ -5490,6 +5490,38 @@ describe("a file that can't be stored as it comes", () => {
     },
   );
 
+  const BODY = "a body of its own size";
+  const isBody = (file: Blob) => file.size >= BODY.length && NO_ROOM;
+
+  test.each<[string, Partial<ParsedInbound>]>([
+    ["text", { text: BODY }],
+    [
+      "text, which is made from its HTML,",
+      { html: `<b>${BODY}</b>`, text: "" },
+    ],
+  ])("a mail with its %s is no repeat of the one without", async (_, body) => {
+    const s = await setup({ onInbound: true });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // It isn't all there either way.
+    s.setMail(mail({ ...body, truncated: true }));
+    refuseFiles((file) => file.type !== "text/html" && isBody(file));
+    await s.notify(note("in1"));
+    // A repeat of the one without is one.
+    await s.notify(note("in2"));
+    refuseFiles();
+    await s.notify(note("in3"));
+    await s.notify(note("in4"));
+    logged.mockRestore();
+    warned.mockRestore();
+    const stored = await Promise.all(
+      (await s.messages()).map((m) => s.text(m.textStorageId)),
+    );
+    expect(stored).toEqual([undefined, BODY]);
+    const notes = (await s.rows()).map((r) => r.appNote?.split(" ")[0]);
+    expect(notes).toEqual([undefined, "duplicate", "Message-ID", "duplicate"]);
+  });
+
   test("a mail's files are noted on its row before the message is stored", async () => {
     const s = await setup({ onInbound: true });
     const kinds = ["a", "b", "c"].flatMap((c) => Array(8).fill(c));
