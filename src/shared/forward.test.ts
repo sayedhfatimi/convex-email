@@ -172,6 +172,8 @@ describe("a stranger's words in the forwarded block", () => {
     ["an emoji of several", "\u{1f469}\u200d\u{1f4bb}"],
     ["one of several with a mark", "\u2764\ufe0f\u200d\u{1f525}"],
     ["one that ends with a mark", "\u{1f3f3}\ufe0f\u200d\u26a7\ufe0f"],
+    ["an emoji beyond the first characters", "\u{1f3f3}\ufe0f"],
+    ["a name by an address", "\u0645\u06cc\u200c\u062e<a@x.io>"],
     ["the emoji of a key", "1\ufe0f\u20e3"],
   ])("%s stays whole", (_, word) => {
     const words = `${word} a ${word}, ${word}`;
@@ -203,6 +205,27 @@ describe("a stranger's words in the forwarded block", () => {
     ["a joiner in an address", "b\u200dob@x.io", "b ob@x.io"],
     ["a joiner at one", "\u5c71\u200db@x.io", "\u5c71 b@x.io"],
     ["a mark in an address", "bob\ufe0f@x.io", "bob @x.io"],
+    [
+      "a joiner in one that isn't Latin",
+      "бо\u200cсс@фирма.рф",
+      "бо сс@фирма.рф",
+    ],
+    ["a joiner in quotes in one", 'x "б\u200cо"@фирма.рф', 'x "б о"@фирма.рф'],
+    ["a joiner in its domain", "x бос@фир\u200dма.рф", "x бос@фир ма.рф"],
+    ["a mark in one that isn't Latin", "бос\ufe0fс@фирма.рф", "бос с@фирма.рф"],
+    [
+      "a mark after an emoji in one",
+      "❤\ufe0f@фирма.рф\ufe0f x",
+      "❤ @фирма.рф x",
+    ],
+    [
+      "a joiner at another at sign",
+      "бо\u200cсс\uff20фирма",
+      "бо сс\uff20фирма",
+    ],
+    ["a mark after a letter", "бос\ufe0fс", "бос с"],
+    ["a mark after a digit", "1\ufe0f2", "1 2"],
+    ["a mark at a key that is none", "a\ufe0f\u20e3", "a \u20e3"],
   ])("%s hides nothing", (_, words, shown) => {
     expect(forwardSubject(words)).toBe(`Fwd: ${shown}`);
   });

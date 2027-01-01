@@ -53,29 +53,38 @@ const UNSEEN =
 const AS_EMOJI = "\ufe0f";
 /** They join the letters or emoji on both sides, or keep letters apart. */
 const JOINERS = new Set(["\u200c", "\u200d"]);
-/** Put around a character, as in the emoji of a key. */
+/** An emoji, or the `1` of the emoji of a key, which has a sign of its own. */
+const EMOJI_BEFORE = /\p{Extended_Pictographic}$/u;
+const KEY_BEFORE = /[0-9#*]$/;
 const KEYCAP = 0x20e3;
+/** An address is one, with or without the signs around it. */
+const WORD = /[^\s<>]+/g;
+const AT = /[@\uff20\ufe6b]/;
 
 /**
  * A stranger's words, with one space for each run of blanks and of characters
  * that aren't to be seen: many blanks would push what follows out of sight.
  *
  * What a word or an emoji needs stays: one joiner between two characters, and
- * one mark that the one before it is an emoji. Not next to ASCII, where they
- * have no use, and would make two addresses look like one.
+ * one mark after an emoji. Not next to ASCII, where a joiner has no use, and
+ * none in an address, where either would make two addresses look like one.
  */
 const visibleWords = (value: string): string =>
   value
-    .replace(UNSEEN, (run, at: number) => {
-      // Past either end it is NaN, which isn't greater.
-      const before = value.charCodeAt(at - 1) > 0x7f;
-      const next = value.charCodeAt(at + run.length);
+    .replace(WORD, (word) => (AT.test(word) ? word.replace(UNSEEN, " ") : word))
+    .replace(UNSEEN, (run, at: number, all: string) => {
+      const before = all.slice(Math.max(0, at - 2), at);
+      const next = all.charCodeAt(at + run.length);
       const mark =
-        run.startsWith(AS_EMOJI) && (before || (at > 0 && next === KEYCAP))
+        run.startsWith(AS_EMOJI) &&
+        (EMOJI_BEFORE.test(before) ||
+          (KEY_BEFORE.test(before) && next === KEYCAP))
           ? AS_EMOJI
           : "";
       const rest = run.slice(mark.length);
-      const joins = JOINERS.has(rest) && before && next > 0x7f;
+      // Past either end it is NaN, which isn't greater.
+      const joins =
+        JOINERS.has(rest) && all.charCodeAt(at - 1) > 0x7f && next > 0x7f;
       return mark + (joins || rest === "" ? rest : " ");
     })
     .trim();
