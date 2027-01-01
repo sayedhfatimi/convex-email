@@ -3808,6 +3808,16 @@ describe("one mail delivered more than once", () => {
         ).patch(id as string, doc),
       );
 
+    // An app stores it: it may not change from one version to the next.
+    test("is what it was for a mail that has no text", async () => {
+      const s = await setup({ onInbound: true });
+      s.setMail(mail({ text: undefined }));
+      await s.notify(note());
+      expect(keys()).toEqual([
+        "1131eb9761b0d4259adf6282efc8d939115e2f52fb3a2fa3f5fa39c12bc2d356",
+      ]);
+    });
+
     test("is the same for each delivery, whatever is stored by then", async () => {
       const s = await received();
       await s.deliver("ses1", A);
@@ -6093,6 +6103,38 @@ describe("onInboundFailed", () => {
       expect(failures()).toEqual([]);
       expect(receivedInbound).toHaveLength(1);
       expect((await s.rows())[0]?.state).toBe("handled");
+    },
+  );
+
+  test.each(["can't be read", "can't be fetched"])(
+    "nor by a run that was over before it began: %s",
+    async (why) => {
+      const s = await setup({ onInbound: true, onInboundFailed: true });
+      const isRaw = why === "can't be read";
+      // Its second run is queued, and the first begins only now.
+      s.setFetch(async () => {
+        throw new Error(why);
+      });
+      await s.inComponent(async (ctx) => {
+        const { db, scheduler } = ctx as unknown as {
+          db: { insert: (table: string, doc: object) => Promise<string> };
+          scheduler: {
+            runAfter: (ms: number, f: unknown, args: object) => Promise<void>;
+          };
+        };
+        const inboundId = await db.insert("inbound", {
+          provider: isRaw ? "raw" : "resend",
+          state: "received",
+          tries: 2,
+          ...(isRaw ? {} : { notification: note() }),
+        });
+        await scheduler.runAfter(0, internal.inbound.process, { inboundId });
+      });
+      await s.drain();
+      expect(failures()).toEqual([]);
+      const [row] = await s.rows();
+      expect(row).toMatchObject({ state: "received", tries: 2 });
+      expect(row?.attempts).toBeUndefined();
     },
   );
 
