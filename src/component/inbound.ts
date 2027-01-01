@@ -113,11 +113,14 @@ const truncate = (s: string, max: number) =>
 const unfolded = (s: string) => s.replace(/[ \t\r\n]+/g, " ").trim();
 
 /**
- * Whether a mutation gave up because others kept changing what it had read.
- * Mails with one Message-ID do that to each other when many arrive at once.
+ * Whether Convex refused a mutation for now only: others kept changing what it
+ * had read, as mails with one Message-ID do when many arrive at once, or the
+ * deployment writes too much at the moment.
  */
-const isConflict = (e: unknown) =>
-  errorText(e).includes("changed while this mutation was being run");
+const isForNow = (e: unknown) =>
+  /changed while this mutation was being run|Too many writes per second/.test(
+    errorText(e),
+  );
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -644,10 +647,10 @@ export const process = internalAction({
     } catch (e) {
       await discard();
       const failure = truncate(cleanError(errorText(e), secrets), MAX_FAILURE);
-      // A provider fetch may fail for a moment only, and so may storing a mail
-      // that many others arrive with: try again on a schedule.
+      // A provider fetch may fail for a moment only, and so may storing the
+      // mail: try again on a schedule.
       await ctx.runMutation(
-        fetching || isConflict(e)
+        fetching || isForNow(e)
           ? internal.inbound.fetchFailed
           : internal.inbound.fail,
         { inboundId, failure },

@@ -1313,27 +1313,31 @@ describe("hardening", () => {
     expect(receivedInbound).toHaveLength(1);
   });
 
-  test("a mail that loses to others stored at the same moment is tried again", async () => {
-    const s = await setup({ onInbound: true });
-    // What Convex says when it has retried the mutation in vain.
-    const conflict =
-      'Documents read from or written to the "messages" table changed while this mutation was being run and on every subsequent retry.';
-    let calls = 0;
-    s.setFetch(async () => {
-      calls += 1;
-      if (calls > 2) return mail();
-      return {
-        ...mail(),
-        get subject(): string {
-          throw new Error(conflict);
-        },
-      };
-    });
-    await s.notify(note());
-    expect(calls).toBe(3);
-    expect((await s.rows())[0]?.state).toBe("handled");
-    expect(receivedInbound).toHaveLength(1);
-  });
+  // What Convex says when it has retried the mutation in vain.
+  test.each([
+    'Documents read from or written to the "messages" table changed while this mutation was being run and on every subsequent retry.',
+    "Too many writes per second. Your deployment is limited to 40 document and index rows written per second.",
+  ])(
+    "a mail that can't be stored at the moment is tried again: %s",
+    async (refusal) => {
+      const s = await setup({ onInbound: true });
+      let calls = 0;
+      s.setFetch(async () => {
+        calls += 1;
+        if (calls > 2) return mail();
+        return {
+          ...mail(),
+          get subject(): string {
+            throw new Error(refusal);
+          },
+        };
+      });
+      await s.notify(note());
+      expect(calls).toBe(3);
+      expect((await s.rows())[0]?.state).toBe("handled");
+      expect(receivedInbound).toHaveLength(1);
+    },
+  );
 
   test("retry on a row it cannot act on says so", async () => {
     const s = await setup({ onInbound: true });
