@@ -13,15 +13,19 @@ const CID_SRC = /^cid:[^\s:]+$/;
 /**
  * Clean attacker-controlled inbound HTML. Runs in Convex's default runtime
  * (proven in Task 1). Allow-list modelled on vemail's inbound sanitiser, but
- * images are limited to http(s) sources. Takes time in proportion to the HTML.
+ * images are limited to http(s) sources. Takes time in proportion to the HTML,
+ * however its tags are nested, and broken: see `limitNesting`. `cut`: it was so
+ * deep that tags were left out, such as a link, or the text of a broken element.
  */
 export function sanitizeInboundHtml(html: string): {
   html: string;
   hasRemoteImages: boolean;
+  cut: boolean;
 } {
   let hasRemoteImages = false;
+  const nesting = limitNesting();
   const clean = sanitizeHtml(html, {
-    ...limitNesting(),
+    parser: nesting.parser,
     nonTextTags: DROPPED,
     allowedTags: sanitizeHtml.defaults.allowedTags.concat(["img", "h1", "h2"]),
     allowedAttributes: {
@@ -72,5 +76,5 @@ export function sanitizeInboundHtml(html: string): {
       },
     },
   });
-  return { html: clean, hasRemoteImages };
+  return { html: clean, hasRemoteImages, cut: nesting.cut() };
 }

@@ -19,7 +19,7 @@ const words = (s: string) => s.split(" ");
 const FORM = words("input option optgroup select button datalist textarea");
 const HEADING = words("h1 h2 h3 h4 h5 h6 p");
 /** Opening one of these closes each of those, as long as one is the innermost. */
-const CLOSES = new Map<string, Set<string>>(
+export const CLOSES = new Map<string, Set<string>>(
   (
     [
       ["tr", "tr th td"],

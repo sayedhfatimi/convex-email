@@ -273,8 +273,9 @@ export type InboundForApp = {
   verdicts: Verdicts;
   threadId: string;
   /**
-   * True when sender-controlled content was cut to fit storage limits, or the
-   * HTML was left out because it couldn't be cleaned.
+   * True when sender-controlled content was cut to fit storage limits, or
+   * HTML was left out: all of it, as it couldn't be cleaned, or tags too deep
+   * in one another.
    */
   truncated?: boolean;
   /**

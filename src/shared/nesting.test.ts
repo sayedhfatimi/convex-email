@@ -127,7 +127,7 @@ const allowed = {
 const limited = (html: string, max?: number) =>
   sanitizeHtml(html, {
     ...allowed,
-    ...limitNesting(max),
+    parser: limitNesting(max).parser,
     nonTextTags: DROPPED,
   });
 
@@ -153,6 +153,52 @@ describe("limitNesting", () => {
       if (wrong.length > 0) found.push([html, wrong]);
     }
     expect(found).toEqual([]);
+  });
+
+  it("holds after frames with HTML that is broken, and with tags of all kinds", () => {
+    const next = numbers(5);
+    const deeper: string[] = [];
+    for (const html of documents(1500, 17)) {
+      const max = 1 + next(4);
+      const frames = `<iframe>${["<b ", "</b", "<b><i", "x"][next(4)]}</iframe>`;
+      const all = frames.repeat(next(5)) + html + "<b><x-y></i>".repeat(9);
+      // An image, or a paragraph that only ends, takes one more.
+      if (look(limited(all, max)).deepest > max + 1) deeper.push(all);
+    }
+    expect(deeper).toEqual([]);
+  });
+
+  it("says when a tag was left out, and only then", () => {
+    const deep = "<div>".repeat(MAX_DEPTH);
+    const cut = (html: string) => sanitizeInboundHtml(html).cut;
+    expect(cut(deep)).toBe(false);
+    expect(cut(`${deep}a<br><img src="cid:x"></i></div><b>b</b>`)).toBe(false);
+    // One takes the place of the one before.
+    expect(cut(`${deep}</div>${"<li>x".repeat(3)}`)).toBe(false);
+    expect(cut(`${deep}<a href="https://x.example">x</a>`)).toBe(true);
+    expect(cut(`${deep}<x-y>`)).toBe(true);
+    expect(cut(`${deep}</div><iframe><p><b>x</b></iframe>`)).toBe(true);
+  });
+
+  it("shows what follows an element that isn't shown and has no end tag", () => {
+    const bad = [];
+    for (const html of [
+      "<select><option>a<option>b</select>after",
+      "<select><optgroup><option>a<optgroup><option>b</select>after",
+      "<b><select><option>a<i>c</i></select></b>after",
+      "<div><select><option>a<b>c</div>after",
+      "<option>a<select>after",
+      "<option>a<option><b>b</b><option>c</option>after",
+    ]) {
+      for (const over of [-3, -2, -1, 0, 1, 5]) {
+        const out = sanitizeInboundHtml(
+          "<div>".repeat(MAX_DEPTH + over) + html,
+        );
+        if (shown(out.html) !== "after")
+          bad.push([html, over, shown(out.html)]);
+      }
+    }
+    expect(bad).toEqual([]);
   });
 
   it("shows the same words of balanced HTML, each where it was", () => {
@@ -201,11 +247,15 @@ describe("limitNesting", () => {
     ["tables in tables", "<table><tr><td>", ""],
     ["an option with tags in it", "<option><b>", ""],
     ["foreign elements", "<svg><desc>", ""],
+    ["options in selects", "<select><option>", ""],
+    ["tags after broken frames", "<b><x-y></i>", "<iframe><b </iframe>"],
     ["scripts that aren't read as such", "<script>", "<svg>"],
     ["frames that aren't read as such", "<iframe>", "<svg>"],
   ])("takes little time and memory for %s", (_what, part, before) => {
     const size = 1024 * 1024;
-    const html = before + part.repeat(size / part.length);
+    const html =
+      before.repeat(before.length > 9 ? MAX_DEPTH * 9 : 1) +
+      part.repeat(size / part.length);
     const out = sanitizeInboundHtml(html).html;
     expect(look(out).deepest).toBeLessThanOrEqual(MAX_DEPTH);
   });
