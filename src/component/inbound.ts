@@ -67,6 +67,7 @@ import { getConfig } from "./config.js";
 import { cleanError, fetchCredentials, secretStrings } from "./credentials.js";
 import { dropHeld, NotStored, RunFiles } from "./held.js";
 import { fetchRate, reserve } from "./rateLimit.js";
+import { errorText, isForNow, runOrSchedule } from "./runOrSchedule.js";
 import { vInboundProvider, vInboundState } from "./schema.js";
 
 /** Its own lane: a slow or failing app handler never delays a send. */
@@ -152,16 +153,6 @@ const truncate = (s: string, max: number) =>
 const unfolded = (s: string) => s.replace(/[ \t\r\n]+/g, " ").trim();
 
 /**
- * Whether Convex refused a mutation for now only: others kept changing what it
- * had read, as mails with one Message-ID do when many arrive at once, or the
- * deployment writes too much at the moment.
- */
-const isForNow = (e: unknown) =>
-  /changed while this mutation was being run|Too many writes per second/.test(
-    errorText(e),
-  );
-
-/**
  * What Convex says of a run that it ended because it took more memory or time
  * than a function has.
  */
@@ -174,8 +165,6 @@ const SAYS_NOTHING =
 /** A run of `process` after one that ended with nothing recorded. */
 const vRerun = v.union(v.literal("whole"), v.literal("withoutHtml"));
 type Rerun = Infer<typeof vRerun>;
-
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
  * Cut to at most `max` UTF-8 bytes (Convex limits documents in bytes, and a
@@ -358,6 +347,17 @@ async function contentHash(p: ParsedInbound): Promise<string> {
  */
 const triesOf = (row: Doc<"inbound">): number =>
   row.tries ?? (row.attempts ?? 0) + 1;
+
+/**
+ * Whether a run may still end its row, or have it run again. `tries` is what the
+ * row had when the run began. Convex can say that a mutation failed when it went
+ * through, or that a run is over when it goes on: by then the mail may be stored,
+ * or be another run's to take in. What the first of them to end stores, counts.
+ */
+const isTurnOf = (
+  row: Doc<"inbound"> | null,
+  tries: number | undefined,
+): row is Doc<"inbound"> => row?.state === "received" && row.tries === tries;
 
 /**
  * Queue `process` for a row. A provider fetch first takes a slot from that
@@ -720,21 +720,16 @@ export const process = internalAction({
     } catch (e) {
       await files.discard();
       const failure = truncate(cleanError(errorText(e), secrets), MAX_FAILURE);
+      const ended = { inboundId, tries: row.tries, failure, mailId };
       // A provider fetch may fail for a moment only, and so may storing the
       // mail or a file of it: try again on a schedule.
       if (fetching || e instanceof NotStored || isForNow(e)) {
-        await ctx.runMutation(internal.inbound.fetchFailed, {
-          inboundId,
-          failure,
-          mailId,
+        await runOrSchedule(ctx, internal.inbound.fetchFailed, {
+          ...ended,
           rerun,
         });
       } else {
-        await ctx.runMutation(internal.inbound.fail, {
-          inboundId,
-          failure,
-          mailId,
-        });
+        await runOrSchedule(ctx, internal.inbound.fail, ended);
       }
     }
     return null;
@@ -803,23 +798,23 @@ async function endFailed(
 export const fetchFailed = internalMutation({
   args: {
     inboundId: v.id("inbound"),
+    tries: v.optional(v.number()),
     failure: v.string(),
     mailId: v.optional(v.string()),
     rerun: v.optional(vRerun),
   },
   handler: async (
     ctx,
-    { inboundId, failure, mailId, rerun },
+    { inboundId, tries, failure, mailId, rerun },
   ): Promise<null> => {
     const row = await ctx.db.get(inboundId);
-    if (row?.state !== "received") return null;
+    if (!isTurnOf(row, tries)) return null;
     const attempts = row.attempts ?? 0;
     const wait = FETCH_RETRY_MS[attempts];
     if (wait === undefined) {
       await endFailed(ctx, row, failure, mailId);
       return null;
     }
-    await dropHeld(ctx, row);
     await ctx.db.patch(inboundId, {
       attempts: attempts + 1,
       tries: triesOf(row) + 1,
@@ -833,15 +828,16 @@ export const fetchFailed = internalMutation({
 export const fail = internalMutation({
   args: {
     inboundId: v.id("inbound"),
+    tries: v.optional(v.number()),
     failure: v.string(),
     mailId: v.optional(v.string()),
   },
-  handler: async (ctx, { inboundId, failure, mailId }): Promise<null> => {
+  handler: async (
+    ctx,
+    { inboundId, tries, failure, mailId },
+  ): Promise<null> => {
     const row = await ctx.db.get(inboundId);
-    if (!row || (row.state !== "received" && row.state !== "fetched")) {
-      return null;
-    }
-    await endFailed(ctx, row, failure, mailId);
+    if (isTurnOf(row, tries)) await endFailed(ctx, row, failure, mailId);
     return null;
   },
 });

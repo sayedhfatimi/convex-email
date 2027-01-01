@@ -8,6 +8,7 @@ import {
   internalMutation,
   type MutationCtx,
 } from "./_generated/server.js";
+import { errorText, runOrSchedule } from "./runOrSchedule.js";
 
 /** A run that dies leaves no more files than this, and one call notes as many. */
 const GROUP = 10;
@@ -15,28 +16,11 @@ const GROUP = 10;
 /** Nothing is wrong with the mail: a later try may store the file. */
 export class NotStored extends Error {}
 
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
 /**
- * Stores a file with its type, where Convex takes that. All files of received
- * mail go through here: a sender can write anything as the type of one.
- */
-async function put(ctx: ActionCtx, file: Blob): Promise<Id<"_storage">> {
-  const type = storableType(file.type);
-  if (type !== "") {
-    try {
-      return await ctx.storage.store(file);
-    } catch (e) {
-      console.warn(
-        `[convex-email] a file of type ${type} is stored without it: ${errorText(e)}`,
-      );
-    }
-  }
-  return await ctx.storage.store(new Blob([file]));
-}
-
-/**
- * The files that one run of `process` stores, and how they are removed again.
+ * The files that one run of `process` stores, and how they are removed again. A
+ * sender can write anything as the type of one, and Convex doesn't take all that:
+ * then it is stored without, and the message alone has what the mail said.
+ *
  * One that can't be stored ends the run, which is tried again later. In the last
  * try it is left out, so that it never keeps the rest of its mail from the app.
  */
@@ -86,7 +70,7 @@ export class RunFiles {
   async discard(): Promise<void> {
     if (this.stored.length === 0) return;
     try {
-      await this.ctx.runMutation(internal.held.discard, {
+      await runOrSchedule(this.ctx, internal.held.discard, {
         inboundId: this.inboundId,
         files: this.stored,
       });
@@ -100,7 +84,7 @@ export class RunFiles {
 
   private async put(file: Blob): Promise<Id<"_storage"> | null> {
     try {
-      const id = await put(this.ctx, file);
+      const id = await this.putWithType(file);
       this.stored.push(id);
       return id;
     } catch (e) {
@@ -111,6 +95,23 @@ export class RunFiles {
       );
       return null;
     }
+  }
+
+  private async putWithType(file: Blob): Promise<Id<"_storage">> {
+    const { storage } = this.ctx;
+    const type = storableType(file.type);
+    if (type !== "") {
+      try {
+        return await storage.store(file);
+      } catch (e) {
+        // What is wrong with the file, or only for now, isn't the type's fault.
+        if (!this.isLastTry && !/mime|type/i.test(errorText(e))) throw e;
+        console.warn(
+          `[convex-email] a file of type ${type} is stored without it: ${errorText(e)}`,
+        );
+      }
+    }
+    return await storage.store(new Blob([file]));
   }
 
   /** Whether storage takes files at all now. Else the whole mail has to wait. */
