@@ -17,7 +17,7 @@ import type { Addr, InboundForApp, ParsedInbound } from "./types.js";
 export const MAX_ID = 512;
 /** A stored header value is cut to this many UTF-8 bytes. */
 export const MAX_HEADER_VALUE = 8 * 1024;
-export const MAX_REFERENCES = 50;
+const MAX_REFERENCES = 50;
 /** Kept of `In-Reply-To`, which has one as a rule. */
 const MAX_ANSWERED = 10;
 

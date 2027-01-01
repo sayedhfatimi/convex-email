@@ -2814,7 +2814,7 @@ describe("what a mail answers", () => {
     expect(last().citedIdsCut).toBeUndefined();
   });
 
-  test("the first of very many is one of yours, but not what the mail is filed by", async () => {
+  test("the first of very many says what the mail is filed by", async () => {
     const s = await setup({ onInbound: true });
     await s.sendMessage();
     const [ours] = await s.messages();
@@ -2824,7 +2824,7 @@ describe("what a mail answers", () => {
     await s.notify(note("in1"));
     const first = last();
     expect(first.citedSent?.map((m) => m.messageId)).toEqual([ours?._id]);
-    expect(first.threadId).toBe("<r30@x>");
+    expect(first.threadId).toBe(first.citedSent?.[0]?.threadId);
     // Another delivery of it is the same mail.
     await s.notify(note("in2", { recipients: ["other@example.com"] }));
     expect(receivedInbound).toHaveLength(2);
