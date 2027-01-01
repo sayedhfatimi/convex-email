@@ -272,7 +272,10 @@ export type InboundForApp = {
   }[];
   verdicts: Verdicts;
   threadId: string;
-  /** True when sender-controlled content was cut to fit storage limits. */
+  /**
+   * True when sender-controlled content was cut to fit storage limits, or the
+   * HTML was left out because it couldn't be cleaned.
+   */
   truncated?: boolean;
   /**
    * Set when the message's own header block isn't written as the standard

@@ -22,6 +22,7 @@ import { resendAdapter } from "../adapters/resend/index.js";
 import { sesAdapter } from "../adapters/ses/index.js";
 import { readMessageIds } from "../shared/mailIds.js";
 import { parseMime } from "../shared/mime.js";
+import { sanitizeInboundHtml } from "../shared/sanitize.js";
 import type {
   InboundForApp,
   InboundNotification,
@@ -33,6 +34,9 @@ import type {
 } from "../shared/types.js";
 import { register } from "../test.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
+
+// As it is, unless a test has it fail.
+vi.mock("../shared/sanitize.js", { spy: true });
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
 
@@ -959,8 +963,12 @@ describe("inbound pipeline", () => {
 });
 
 describe("hardening", () => {
-  test("a crashed inbound run stores one line with no signed url", async () => {
-    const s = await setup();
+  /** A row whose run ended without a word, as one that took too much does. */
+  const died = async (
+    s: Awaited<ReturnType<typeof setup>>,
+    context: { withoutHtml?: true } = {},
+  ) => {
+    await s.notify(); // The component has the app's config from a first call.
     const id = await s.inComponent(async (ctx) =>
       (
         ctx.db as unknown as {
@@ -969,6 +977,7 @@ describe("hardening", () => {
       ).insert("inbound", {
         provider: "resend",
         providerId: "crash",
+        notification: note("crash"),
         state: "received",
       }),
     );
@@ -978,7 +987,7 @@ describe("hardening", () => {
           .processed,
         {
           workId: "w",
-          context: { inboundId: id },
+          context: { inboundId: id, ...context },
           result: {
             kind: "failed",
             error: "GET https://cdn.example/a?sig=abc\n    at x",
@@ -986,8 +995,60 @@ describe("hardening", () => {
         } as never,
       );
     });
-    const row = (await s.rows()).find((r) => r._id === id);
+    await s.drain();
+    return (await s.rows()).find((r) => r._id === id);
+  };
+
+  test("a crashed inbound run stores one line with no signed url", async () => {
+    const s = await setup();
+    const row = await died(s, { withoutHtml: true });
     expect(row).toMatchObject({ state: "failed", failure: "GET [url]" });
+  });
+
+  test("a mail whose run took too much arrives without its HTML, and says so", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ html: "<p>hi</p>" }));
+    expect(await died(s)).toMatchObject({ state: "handled" });
+    expect(receivedInbound).toHaveLength(1);
+    expect(last()).toMatchObject({ text: "hi", truncated: true });
+    expect(last()).not.toHaveProperty("html");
+  });
+
+  test("so does one without a text part, with the text of the first of its HTML", async () => {
+    const s = await setup({ onInbound: true });
+    const html = `<p>hi</p>${" ".repeat(256 * 1024)}more`;
+    s.setMail(mail({ text: undefined, html }));
+    expect(await died(s)).toMatchObject({ state: "handled" });
+    expect(last()).toMatchObject({
+      text: "hi",
+      textFromHtml: true,
+      truncated: true,
+    });
+  });
+
+  test("a mail without HTML whose run was cut short arrives whole", async () => {
+    const s = await setup({ onInbound: true });
+    expect(await died(s)).toMatchObject({ state: "handled" });
+    expect(last()).toMatchObject({ text: "hi" });
+    expect(last()).not.toHaveProperty("truncated");
+  });
+
+  test("a mail whose HTML can't be cleaned arrives without it, and says so", async () => {
+    const s = await setup({ onInbound: true });
+    vi.mocked(sanitizeInboundHtml).mockImplementationOnce(() => {
+      throw new RangeError("Invalid string length");
+    });
+    s.setMail(mail({ text: undefined, html: "<p>hi</p><script>x</script>" }));
+    await s.notify(note());
+    expect(s.fetches).toHaveLength(1);
+    expect(last()).toMatchObject({
+      text: "hi",
+      textFromHtml: true,
+      truncated: true,
+    });
+    expect(last()).not.toHaveProperty("html");
+    const [message] = await s.messages();
+    expect(message?.htmlStorageId).toBeUndefined();
   });
 
   test("hostile sender-controlled fields are bounded, stored and delivered", async () => {
