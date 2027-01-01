@@ -308,8 +308,14 @@ const sha256 = async (x: unknown) =>
  *    answer was itself not whole.
  *
  * They are apart because messages stored before 0.3.0 have only the first.
+ *
+ * `isWithoutText`: the text couldn't be stored. That counts in the first, so the
+ * mail is another than the one that has it, which the app is still to get.
  */
-async function contentHash(p: ParsedInbound): Promise<string> {
+async function contentHash(
+  p: ParsedInbound,
+  isWithoutText: boolean,
+): Promise<string> {
   const parts = await Promise.all(
     p.attachments.map(
       async (a) =>
@@ -326,6 +332,7 @@ async function contentHash(p: ParsedInbound): Promise<string> {
     p.text ?? null,
     p.html ?? null,
     parts,
+    ...(isWithoutText ? ["without text"] : []),
   ]);
   const shown =
     p.attachments.length === 0
@@ -684,11 +691,14 @@ export const process = internalAction({
           disposition: a.disposition,
         });
       }
-      const hash = await contentHash({
-        ...parsed,
-        attachments: parsed.attachments.filter((_, i) => fileIds[i] !== null),
-        truncated: parsed.truncated || isLeftOut,
-      });
+      const hash = await contentHash(
+        {
+          ...parsed,
+          attachments: parsed.attachments.filter((_, i) => fileIds[i] !== null),
+          truncated: parsed.truncated || isLeftOut,
+        },
+        textStorageId === null,
+      );
 
       const bodyByReference = bytes(text) + bytes(html) > BODY_INLINE_LIMIT;
       const took: boolean = await ctx.runMutation(internal.inbound.commit, {
