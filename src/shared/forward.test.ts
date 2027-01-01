@@ -165,6 +165,48 @@ describe("a stranger's words in the forwarded block", () => {
     expect(forwardHeaderBlock(o)).toContain("\nFrom: Boss <eve@x.io>\n");
   });
 
+  it.each([
+    ["a Persian word", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"],
+    ["a Hindi word", "\u0930\u094d\u200d\u092f"],
+    ["an emoji with its mark", "\u2764\ufe0f"],
+    ["an emoji of several", "\u{1f469}\u200d\u{1f4bb}"],
+    ["one of several with a mark", "\u2764\ufe0f\u200d\u{1f525}"],
+    ["one that ends with a mark", "\u{1f3f3}\ufe0f\u200d\u26a7\ufe0f"],
+    ["the emoji of a key", "1\ufe0f\u20e3"],
+  ])("%s stays whole", (_, word) => {
+    const words = `${word} a ${word}, ${word}`;
+    expect(forwardSubject(words)).toBe(`Fwd: ${words}`);
+    const from = `${words} <z@x.io>`;
+    const block = forwardHeaderBlock({ from, date: "", subject: "", to: "" });
+    expect(block).toContain(`\nFrom: ${from}\n`);
+  });
+
+  it.each([
+    ["two joiners", "\u5c71\u200d\u200d\u7530", "\u5c71 \u7530"],
+    [
+      "many of both",
+      `\u5c71${"\u200c\u200d".repeat(50)}\u7530`,
+      "\u5c71 \u7530",
+    ],
+    ["two marks", "\u2764\ufe0f\ufe0fa", "\u2764\ufe0f a"],
+    ["a joiner before a mark", "\u2764\u200d\ufe0f\u2764", "\u2764 \u2764"],
+    ["a joiner at a blank", "\u5c71\u200c \u7530", "\u5c71 \u7530"],
+    ["a joiner at the end", "\u5c71\u200d", "\u5c71"],
+    ["a joiner at the start", "\u200d\u5c71", "\u5c71"],
+    ["a mark at the start", "\ufe0f\u5c71", "\u5c71"],
+    [
+      "a mark of direction by a joiner",
+      "\u5c71\u200d\u202e\u7530",
+      "\u5c71 \u7530",
+    ],
+    ["another selector", "\u5c71\ufe00\u{e0100}\u7530", "\u5c71 \u7530"],
+    ["a joiner in an address", "b\u200dob@x.io", "b ob@x.io"],
+    ["a joiner at one", "\u5c71\u200db@x.io", "\u5c71 b@x.io"],
+    ["a mark in an address", "bob\ufe0f@x.io", "bob @x.io"],
+  ])("%s hides nothing", (_, words, shown) => {
+    expect(forwardSubject(words)).toBe(`Fwd: ${shown}`);
+  });
+
   it("other alphabets and emoji stay", () => {
     const from = "Zoë 山田 שלום 👍🏽 <z@x.io>";
     const block = forwardHeaderBlock({ from, date: "", subject: "", to: "" });
