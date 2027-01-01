@@ -1,13 +1,14 @@
-import { normalizeAddress } from "./address";
-import { addressesFromHeaders } from "./mime";
+import { normalizeAddress } from "./address.js";
+import { addressesFromHeaders } from "./mime.js";
 import {
   bracketed,
+  citedIn,
   decodedHeader,
-  idsInHeader,
   messageIds,
+  onlyId,
   ownMessageId,
-} from "./threading";
-import type { Addr, InboundForApp, ParsedInbound } from "./types";
+} from "./threading.js";
+import type { Addr, InboundForApp, ParsedInbound } from "./types.js";
 
 /** The most UTF-8 bytes of an id that are kept: a longer one is left out. */
 export const MAX_ID = 512;
@@ -106,17 +107,13 @@ export const withoutSpace = (s: string): string => s.replace(/\s+/g, "");
  * The one form of an id, for an app to compare: two ids that the lookups take
  * for one have the same. It has no white space, and no comment beside the id,
  * which can stand inside the brackets too: a Message-ID without any gets them
- * around all that it came with. Quotes before an `@` are a part of the id.
+ * around all that it came with.
  */
 export function plainId(id: string): string {
-  // A `>` at the start is one that a mail program put on the wrong side.
-  const inner = withoutSpace(id).slice(1, -1).replace(/^>+/, "");
-  const [only, ...others] = messageIds(inner);
-  if (only && others.length === 0) {
-    const before = inner.slice(0, inner.indexOf(only.slice(1, -1)));
-    if (!before.includes('"')) return only;
-  }
-  return `<${inner}>`;
+  const whole = withoutSpace(id);
+  const found = onlyId(whole.slice(1, -1)) ?? onlyId(whole);
+  // Again for what is found, which is shorter: brackets can stand in a comment.
+  return found && found !== whole ? plainId(found) : whole;
 }
 
 /** What an app is told of a mail's ids. */
@@ -124,12 +121,9 @@ export function idsForApp(
   ids: StoredIds,
 ): Pick<InboundForApp, "mailId" | "citedIds" | "citedIdsCut"> {
   const own = ids.rfcMessageId;
-  const [id, ...others] = messageIds(own ?? "");
   const cited = nearestFirst(ids.inReplyTo, ids.references).map(plainId);
   return {
-    ...(own === undefined
-      ? {}
-      : { mailId: plainId(id && others.length === 0 ? id : own) }),
+    ...(own === undefined ? {} : { mailId: plainId(own) }),
     ...(cited.length > 0 ? { citedIds: [...new Set(cited)] } : {}),
     ...(ids.citedIdsCut ? { citedIdsCut: true as const } : {}),
   };
@@ -153,23 +147,22 @@ export function readMessageIds(headers: { name: string; value: string }[]): {
   citedIds?: string[];
   citedIdsCut?: true;
 } {
-  const first = (name: string) =>
-    headers.find((h) => h.name.toLowerCase() === name)?.value ?? "";
-  const answer = first("in-reply-to");
-  const references = first("references");
+  const all = (name: string) =>
+    headers.filter((h) => h.name.toLowerCase() === name).map((h) => h.value);
+  const answers = all("in-reply-to");
+  const references = all("references");
+  const read = (value: string) =>
+    mayBeCut(value) ? whole(value) : decodedHeader(value);
   const { citedIdsCut, ...ids } = readIds({
-    messageId: decodedHeader(first("message-id")),
-    inReplyTo: mayBeCut(answer) ? whole(answer) : decodedHeader(answer),
-    references: mayBeCut(references)
-      ? messageIds(whole(references))
-      : idsInHeader(references),
+    messageId: decodedHeader(all("message-id")[0] ?? ""),
+    ...citedIn(answers.map(read), references.map(read)),
     people: ["from", "to", "cc", "reply-to"].flatMap(
       (name) => addressesFromHeaders(headers, name) ?? [],
     ),
   });
   return idsForApp({
     ...ids,
-    ...(citedIdsCut || mayBeCut(answer) || mayBeCut(references)
+    ...(citedIdsCut || [...answers, ...references].some(mayBeCut)
       ? { citedIdsCut: true as const }
       : {}),
   });

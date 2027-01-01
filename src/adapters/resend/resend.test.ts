@@ -776,6 +776,19 @@ describe("fetchInbound", () => {
     );
   });
 
+  test("every In-Reply-To and References counts, when there are several", async () => {
+    noAttachments({
+      headers: {
+        ...receivingEmail.headers,
+        "in-reply-to": ["<a@x>", "<b@x> (on Monday)"],
+        references: ["<c@x>", "=?utf-8?Q?=3Cd=40x=3E?="],
+      },
+    });
+    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    expect(parsed.inReplyTo).toBe("<a@x> <b@x>");
+    expect(parsed.references).toEqual(["<c@x>", "<d@x>"]);
+  });
+
   test("an unparseable header date falls back to created_at", async () => {
     noAttachments({
       headers: { ...receivingEmail.headers, date: "not a date" },

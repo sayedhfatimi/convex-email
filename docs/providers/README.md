@@ -23,5 +23,7 @@ A `send` that is over the size limit of the provider in `sendVia` throws at the 
 
 A [forward](../reference/sending.md#forward) leaves off a file whose type the provider in `sendVia` refuses and lists it in the body, so the forward is still sent; `send` does not check types.
 
+Resend gives the headers of received mail as JSON, with one value for each name as far as we have seen: no real answer of its API with several `References` or `In-Reply-To` headers has been captured. When it gives a list of values for one, each is read.
+
 [resend-types]: https://resend.com/docs/knowledge-base/what-attachment-types-are-not-supported
 [ses-types]: https://docs.aws.amazon.com/ses/latest/dg/attachments.html#mime-types

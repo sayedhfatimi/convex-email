@@ -1,8 +1,8 @@
 import PostalMime, { addressParser } from "postal-mime";
-import { parseAddressList } from "./address";
-import { hasMalformedHeaders } from "./headerBlock";
-import { idsInHeader } from "./threading";
-import type { Addr, ParsedInbound } from "./types";
+import { parseAddressList } from "./address.js";
+import { hasMalformedHeaders } from "./headerBlock.js";
+import { citedIn, decodedHeader } from "./threading.js";
+import type { Addr, ParsedInbound } from "./types.js";
 
 type PmAddress = {
   address?: string;
@@ -58,8 +58,10 @@ export function addressesFromHeaders(
 export async function parseMime(bytes: ArrayBuffer): Promise<ParsedInbound> {
   const email = await PostalMime.parse(bytes);
 
-  const refsRaw = headerValue(email.headers, "references") ?? email.references;
-  const references = idsInHeader(refsRaw ?? "");
+  const all = (name: string) =>
+    email.headers
+      .filter((h) => h.key === name)
+      .map((h) => decodedHeader(h.value));
 
   const replyTo = email.replyTo
     ? toAddrs(email.replyTo)
@@ -69,8 +71,7 @@ export async function parseMime(bytes: ArrayBuffer): Promise<ParsedInbound> {
 
   return {
     messageId: email.messageId,
-    inReplyTo: email.inReplyTo,
-    references,
+    ...citedIn(all("in-reply-to"), all("references")),
     from: toAddr(email.from),
     to: toAddrs(email.to),
     cc: toAddrs(email.cc),

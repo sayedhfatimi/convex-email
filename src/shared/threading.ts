@@ -52,7 +52,8 @@ function endOfAside(raw: string, start: number): number {
  * brackets, and comments in parentheses, which can name an address. Mail
  * programs also write words around an id, or ids without brackets. Words count
  * as ids only when nothing else is there but ids: each has an `@`, or it is
- * the only one.
+ * the only one. A quoted string right before an `@` is a part of the id. No id
+ * has an angle bracket in it, so what comes out is read the same again.
  *
  * An id with white space in it keeps it, as some programs put it there. But a
  * server may also have folded a long one, so look for it without as well.
@@ -65,9 +66,7 @@ export function messageIds(raw: string): string[] {
   const asides = new Set(["(", '"']);
   let word = "";
   const endWord = () => {
-    let end = word.length;
-    while (end > 0 && word[end - 1] === ">") end--;
-    if (end > 0) found.push({ id: word.slice(0, end), bare: true });
+    if (word) found.push({ id: word, bare: true });
     word = "";
   };
   let at = 0;
@@ -77,6 +76,8 @@ export function messageIds(raw: string): string[] {
       const end = endOfAside(raw, at);
       if (end !== -1) {
         endWord();
+        const aside = raw.slice(at, end);
+        if (ch === '"' && raw[end] === "@" && !/[<>]/.test(aside)) word = aside;
         at = end;
         continue;
       }
@@ -96,7 +97,7 @@ export function messageIds(raw: string): string[] {
       if (id) found.push({ id, bare: false });
       at = end + 1;
     } else if (/[\s,;]/.test(ch)) endWord();
-    else word += ch;
+    else if (ch !== ">") word += ch;
   }
   endWord();
   const onlyIds =
@@ -115,14 +116,31 @@ export const idsInHeader = (raw: string): string[] =>
   messageIds(decodedHeader(raw));
 
 /**
- * A `Message-ID` header without what some servers write behind the id, such as
- * `(added by …)`: nobody who cites the mail repeats it. As it is when it
- * doesn't have exactly one id in angle brackets.
+ * What a mail answers, from the decoded values of its `In-Reply-To` and
+ * `References` headers. It should have one of each, but all count.
  */
-export function ownMessageId(raw: string): string {
-  const [id, ...others] = messageIds(raw);
-  return id && others.length === 0 && raw.includes(id) ? id : raw;
+export function citedIn(answers: string[], references: string[]) {
+  const inReplyTo = (
+    answers.length > 1 ? answers.flatMap(messageIds).join(" ") : answers[0]
+  )?.trim();
+  return {
+    ...(inReplyTo ? { inReplyTo } : {}),
+    references: references.flatMap(messageIds),
+  };
 }
+
+/** The id in a text that has one, also when it is there twice. */
+export function onlyId(raw: string): string | undefined {
+  const [id, ...others] = new Set(messageIds(raw));
+  return others.length === 0 ? id : undefined;
+}
+
+/**
+ * The id in a decoded `Message-ID` header, read as where another mail cites it,
+ * so without what some servers write behind it, such as `(added by …)`. The
+ * header as it is when it doesn't have exactly one.
+ */
+export const ownMessageId = (raw: string): string => onlyId(raw) ?? raw;
 
 /**
  * An id in `<…>` form, however many brackets it came with; undefined when

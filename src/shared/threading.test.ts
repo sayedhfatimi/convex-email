@@ -76,7 +76,10 @@ describe("ownMessageId", () => {
     ["a comment behind it", "<a@x> (added by b@x.io)", "<a@x>"],
     ["an id with a space", "<a b@x> (c)", "<a b@x>"],
     ["two ids", "<a@x> <b@x>", "<a@x> <b@x>"],
-    ["no angle brackets", '"a b"@x', '"a b"@x'],
+    ["one id twice", "<a@x> <a@x>", "<a@x>"],
+    ["no angle brackets", '"a b"@x', '<"a b"@x>'],
+    ["no angle brackets, and a comment", "a@x (c)", "<a@x>"],
+    ["no id", "on Monday", "on Monday"],
     ["nothing", "", ""],
   ])("%s", (_, raw, id) => {
     expect(ownMessageId(raw)).toBe(id);

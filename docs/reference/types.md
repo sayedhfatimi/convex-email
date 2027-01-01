@@ -334,9 +334,10 @@ export type InboundForApp = {
   citedIdsCut?: true;
   /**
    * Your own sent messages among `citedIds`, in this message's tenant, nearest
-   * first. `parent` is one of them when there is one; the others can be in other
-   * threads, so look at `threadId`. As in `parent`, don't trust `tags` unless
-   * `senderWasRecipient` is true. Absent when there are none.
+   * first. `parent` is one of them when there is one, unless `citedSentCut` is
+   * set; the others can be in other threads, so look at `threadId`. As in
+   * `parent`, don't trust `tags` unless `senderWasRecipient` is true. Absent when
+   * there are none.
    */
   citedSent?: {
     messageId: string;

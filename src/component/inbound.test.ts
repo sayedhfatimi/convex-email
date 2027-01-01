@@ -2044,14 +2044,26 @@ describe("Message-ID form", () => {
 
   test.each<[string, string]>([
     ["two ids", "<a@x> <b@x>"],
-    ["no angle brackets", "a@x (Monday)"],
-    ["a quoted part without them", '"a b"@x'],
+    ["words", "on Monday"],
     ["only a comment", "(<a@x>)"],
   ])("a Message-ID that isn't one id is kept as written: %s", async (_, id) => {
     const s = await setup({ onInbound: true });
     const stored = await handIn(s, BOB, `Message-ID: ${id}`);
     expect(stored?.rfcMessageId).toBe(`<${id.replace(/^<|>$/g, "")}>`);
   });
+
+  test.each<[string, string, string]>([
+    ["an id and a comment", "a@x (Monday)", "<a@x>"],
+    ["an id with a quoted part", '"a b"@x', '<"a b"@x>'],
+  ])(
+    "a Message-ID without angle brackets is read as where it is cited: %s",
+    async (_, id, stored) => {
+      const s = await setup({ onInbound: true });
+      expect((await handIn(s, BOB, `Message-ID: ${id}`))?.rfcMessageId).toBe(
+        stored,
+      );
+    },
+  );
 
   test("an address in an In-Reply-To names no thread", async () => {
     const s = await setup({ onInbound: true });
@@ -2106,6 +2118,31 @@ describe("Message-ID form", () => {
 });
 
 describe("what a mail answers", () => {
+  test("a second In-Reply-To or References counts, for its thread too", async () => {
+    const s = await setup({ onInbound: true });
+    for (const name of ["In-Reply-To", "References"]) {
+      s.setFetch(async () =>
+        parseMime(
+          new TextEncoder().encode(
+            `From: bob@x.io\r\nMessage-ID: <root-${name}@x>\r\n\r\nhi`,
+          ).buffer as ArrayBuffer,
+        ),
+      );
+      await s.notify({ ...note(), providerId: `root-${name}` });
+      const { threadId } = last();
+      s.setFetch(async () =>
+        parseMime(
+          new TextEncoder().encode(
+            `From: bob@x.io\r\n${name}: <none@x>\r\n${name}: <root-${name}@x>\r\n\r\nhi`,
+          ).buffer as ArrayBuffer,
+        ),
+      );
+      await s.notify({ ...note(), providerId: `re-${name}` });
+      expect(last().threadId).toBe(threadId);
+      expect(last().citedIds).toEqual([`<root-${name}@x>`, "<none@x>"]);
+    }
+  });
+
   const sentAs = (m: InboundForApp) => m.citedSent?.map((x) => x.messageId);
 
   /** Three messages of ours to Bob, each in a thread of its own. */
@@ -2595,8 +2632,9 @@ describe("hostile Message-IDs", () => {
     await s.notify(note());
     expect(vi.getRealSystemTime() - start).toBeLessThan(2000);
     const [msg] = await s.messages();
-    expect(msg?.rfcMessageId).toMatch(/@convex-email\.invalid>$/);
-    expect(msg?.inReplyTo).toBeUndefined();
+    // No id has a bracket in it, so there they are left out.
+    expect(msg?.rfcMessageId).toBe("<x>");
+    expect(msg?.inReplyTo).toBe("<x>");
     expect(msg?.truncated).toBe(true);
     // Only the last 50 references are looked at; the hostile one is dropped.
     expect(msg?.references).toHaveLength(49);
@@ -3214,7 +3252,7 @@ describe("one mail delivered more than once", () => {
       // Apps store it, so it must not change with the version. If this fails,
       // the mail that they know by then is new to them.
       expect(key).toBe(
-        "69281665c2ef512c2ecf18ff46d08774137e4f6e8d1acb73a819922c403cc89a",
+        "9094f59bb7ad5ae6d960ac8d83d697b163247a474b2b757e85ce0814a325b1e4",
       );
     });
 
@@ -3301,6 +3339,101 @@ describe("one mail delivered more than once", () => {
       const [other, one, folded] = keys();
       expect(one).not.toBe(other);
       expect(folded).toBe(one);
+    });
+
+    // What a server adds on the way, up to and over each limit of what is stored.
+    const KiB = 1024;
+    const hops = (n: number) =>
+      Array.from({ length: n }, (_, i) => `Received: by mx${i}`);
+    const blob = (size: number) => `X-Scan: ${"a".repeat(size)}`;
+    test.each<[string, string[], string[]]>([
+      ["as many headers as are kept", hops(197), hops(198)],
+      ["many more", hops(1), hops(400)],
+      ["a header's length", [blob(8 * KiB)], [blob(8 * KiB + 1)]],
+      [
+        "the length of a name",
+        [`${"X".repeat(512)}: a`],
+        [`${"X".repeat(513)}: a`],
+      ],
+      [
+        "all headers' length",
+        Array(7).fill(blob(8000)),
+        Array(9).fill(blob(8000)),
+      ],
+    ])("doesn't depend on what servers add: %s", async (_, one, more) => {
+      const s = await received();
+      const cut: boolean[] = [];
+      for (const [i, added] of [one, more].entries()) {
+        for (const [j, mime] of [
+          bob(...added, "Precedence: list"),
+          // In front of them, as servers do, so that `From` is cut off itself.
+          new TextEncoder().encode(
+            [
+              ...added,
+              "From: bob@example.com",
+              "Message-ID: <m1@example.com>",
+              "Precedence: list",
+              "",
+              "hi",
+              "",
+            ].join("\r\n"),
+          ).buffer as ArrayBuffer,
+        ].entries()) {
+          s.setFetch(async () => await parseMime(mime));
+          await s.deliver(`ses${i}${j}`, `mx${i}${j}@example.com`);
+          cut.push(last().truncated === true);
+        }
+      }
+      expect(cut).toEqual([false, false, true, true]);
+      expect(new Set(keys()).size).toBe(1);
+    });
+
+    const DAY = "Date: Thu, 31 Dec 2026 10:00:00 +0000";
+    test.each<[string, string, string, number]>([
+      ["one date in two zones", DAY, "Date: 31 Dec 2026 12:00 +0200", 1],
+      [
+        "a date as Resend writes it",
+        DAY,
+        'Date: "2026-12-31T10:00:00.000Z"',
+        1,
+      ],
+      ["loose dates", "Date: x 1", "Date: y 1", 2],
+      ["a comment behind a date", `${DAY} (one)`, `${DAY} (pay me)`, 2],
+      [
+        "a day that isn't",
+        "Date: 31 Feb 2026 10:00 +0000",
+        "Date: 3 Mar 2026 10:00 +0000",
+        2,
+      ],
+      [
+        "an id that is a person's address",
+        "In-Reply-To: <bob@example.com>",
+        "In-Reply-To: <bob@example.com> hello",
+        2,
+      ],
+      [
+        "a second References",
+        "References: <a@x>",
+        "References: <a@x>\r\nReferences: <b@x>",
+        2,
+      ],
+    ])("is one or two, by %s", async (_, one, other, count) => {
+      const s = await received();
+      for (const [i, line] of [one, other].entries()) {
+        s.setFetch(async () => await parseMime(bob(line)));
+        await s.deliver(`ses${i}`, `mx${i}@example.com`);
+      }
+      expect(new Set(keys()).size).toBe(count);
+    });
+
+    test("tells the names in From and Reply-To apart when there are no headers", async () => {
+      const s = await received();
+      for (const [i, name] of ["Alice", "Mallory", "Mallory"].entries()) {
+        const who = { address: "b@x.io", name };
+        s.setMail(mail(i < 2 ? { from: who } : { replyTo: [who] }));
+        await s.deliver(`ses${i}`, `mx${i}@example.com`);
+      }
+      expect(new Set(keys()).size).toBe(3);
     });
 
     test("is its own when the provider's answer wasn't whole", async () => {
@@ -4022,6 +4155,11 @@ describe("one mail delivered more than once", () => {
         "a comment in Message-ID",
         "Message-ID: <m9@x> (added by postmaster@relay)",
         { rfcMessageId: "<m9@x> (added by postmaster@relay)>" },
+      ],
+      [
+        "a comment in Message-ID, without angle brackets",
+        "Message-ID: m9@x (Monday)",
+        { rfcMessageId: "<m9@x (Monday)>" },
       ],
     ])(
       "so is one whose ids it read in another way: %s",

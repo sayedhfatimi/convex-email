@@ -157,6 +157,9 @@ function cutBytes(s: string, max: number): string {
   return s.slice(0, end);
 }
 
+const idsOf = (p: ParsedInbound) =>
+  readIds({ ...p, people: [p.from, ...p.to, ...p.cc, ...p.replyTo] });
+
 /** Sender-controlled input cut to what a message row can always hold. */
 function bound(parsed: ParsedInbound) {
   let truncated = false;
@@ -219,8 +222,7 @@ function bound(parsed: ParsedInbound) {
   const cc = list(parsed.cc);
   const replyTo = list(parsed.replyTo);
   const subject = cut(parsed.subject, MAX_SUBJECT);
-  const people = [parsed.from, ...parsed.to, ...parsed.cc, ...parsed.replyTo];
-  const { cut: idsCut, ...ids } = readIds({ ...parsed, people });
+  const { cut: idsCut, ...ids } = idsOf(parsed);
   if (idsCut) truncated = true;
   // `truncated` is read last: every cut above has been counted by now.
   return {
@@ -275,16 +277,13 @@ const sha256 = async (x: unknown) =>
  * 1. over the subject (unfolded, as servers fold it each in their own way), the
  *    bodies and each attachment's name, size and bytes;
  * 2. over the attachments' types and how they are shown, if there are any;
- * 3. over all else that `comparison` goes by, for `mailKey`. It is taken before
- *    anything is cut to be stored, and left out when the provider's answer was
- *    itself not whole.
+ * 3. over all else that tells the mail from another, for `mailKey`. It is taken
+ *    before anything is cut to be stored, and left out when the provider's
+ *    answer was itself not whole.
  *
  * They are apart because messages stored before 0.3.0 have only the first.
  */
-async function contentHash(
-  p: ParsedInbound,
-  stored: Pick<Doc<"messages">, "truncated" | "malformedHeaders">,
-): Promise<string> {
+async function contentHash(p: ParsedInbound): Promise<string> {
   const parts = await Promise.all(
     p.attachments.map(
       async (a) =>
@@ -311,14 +310,7 @@ async function contentHash(
             a.disposition,
           ]),
         );
-  const counted = p.truncated
-    ? ""
-    : await sha256(
-        whatCounts(
-          { ...p, ...stored, replyTo: p.replyTo.map((a) => a.address) },
-          () => false,
-        ),
-      );
+  const counted = p.truncated ? "" : await sha256(allThatCounts(p));
   return [said, shown, counted].join(".");
 }
 
@@ -569,6 +561,7 @@ export const process = internalAction({
         verdicts = { ...verdicts, ...scans };
         verdictsSource ??= "provider";
       }
+      const hash = await contentHash(parsed);
       const b = bound(parsed);
 
       let html: string | undefined;
@@ -598,12 +591,6 @@ export const process = internalAction({
           textFromHtml = true;
         }
       }
-
-      const truncated = b.truncated || derivedCut;
-      const hash = await contentHash(parsed, {
-        truncated,
-        malformedHeaders: b.malformedHeaders ? true : undefined,
-      });
 
       const store = async (data: BlobPart, type: string) => {
         const id = await ctx.storage.store(new Blob([data], { type }));
@@ -640,7 +627,7 @@ export const process = internalAction({
         subject: b.subject,
         headers: b.headers,
         contentHash: hash,
-        truncated,
+        truncated: b.truncated || derivedCut,
         ...(b.malformedHeaders ? { malformedHeaders: true as const } : {}),
         ...(textFromHtml ? { textFromHtml: true as const } : {}),
         textStorageId,
@@ -902,20 +889,43 @@ const COMPARED_HEADERS = [
 const ADDRESS_HEADERS = new Set(["reply-to", "to", "cc"]);
 const ID_HEADERS = new Set(["in-reply-to", "references"]);
 
+const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+/** Whether a date is as RFC 5322 has it, with no comment, or as `toISOString`. */
+function isStandardDate(date: string): boolean {
+  if (/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(date)) return true;
+  const [, day, month, year] =
+    /^(?:[A-Z][a-z]{2}, ?)?(\d\d?) ([A-Z][a-z]{2}) (\d{4}) (?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)? (?:[+-]\d{4}|[A-Z]{1,3})$/.exec(
+      date,
+    ) ?? [];
+  const at = MONTHS.indexOf(month ?? "-");
+  // `31 Feb` is read as a day in March.
+  return (
+    at % 3 === 0 &&
+    new Date(Date.UTC(Number(year), at / 3, Number(day))).getUTCMonth() ===
+      at / 3
+  );
+}
+
 /**
  * What counts of a header: the text, but of ids only the ids, and of a date
  * the time, which Resend writes in a form of its own. Null for a cut one where
- * what was read from it says more: where it ends depends on its folding.
+ * what was read from it says more: where it ends depends on its folding. In a
+ * mail that `isWhole` nothing is cut, and a date in a loose form is a text:
+ * `Date.parse` finds a time in `x 1` too, and leaves comments out.
  */
-function whatIsWritten(name: string, value: string, isCut: boolean) {
+function whatIsWritten(name: string, value: string, isWhole: boolean) {
   const hasIds = ID_HEADERS.has(name);
   if (hasIds || ADDRESS_HEADERS.has(name)) {
-    if (isCut) return null;
+    if (!isWhole && mayBeCut(value)) return null;
     return hasIds ? idsInHeader(value).map(withoutSpace) : withoutSpace(value);
   }
   const text = unfolded(value);
+  const date = text.replace(/^"|"$/g, "");
   const time =
-    name === "date" ? Date.parse(text.replace(/^"|"$/g, "")) : Number.NaN;
+    name === "date" && (!isWhole || isStandardDate(date))
+      ? Date.parse(date)
+      : Number.NaN;
   return Number.isNaN(time) ? text : time;
 }
 
@@ -924,17 +934,17 @@ function whatIsWritten(name: string, value: string, isCut: boolean) {
  * compared headers, name by name, and what was read from them, because a long
  * header is cut in `headers`. Servers fold headers, and put them in order, each
  * in their own way, so neither counts; the order of two headers of one name
- * does. `isCut` tells whether a header may have been cut.
+ * does. `isWhole`: no header is cut yet.
  */
 function whatCounts(
   mail: Omit<Mail, "tenant" | "rfcMessageId" | "contentHash" | "verdicts">,
-  isCut = mayBeCut,
+  isWhole = false,
 ): string {
   const written = new Map<string, ReturnType<typeof whatIsWritten>[]>();
   for (const { name, value } of mail.headers) {
     const key = name.toLowerCase();
     const values = written.get(key) ?? [];
-    values.push(whatIsWritten(key, value, isCut(value)));
+    values.push(whatIsWritten(key, value, isWhole));
     written.set(key, values);
   }
   const people = (xs: Addr[]) =>
@@ -953,6 +963,32 @@ function whatCounts(
     mail.truncated === true,
     mail.malformedHeaders === true,
   ]);
+}
+
+/**
+ * The same for a mail as it came, before anything is cut, with what an app gets
+ * of it besides: the ids that were taken from the headers, and names that are in
+ * no header. What the limits cut doesn't count: it depends on what each server
+ * on the way added to the headers.
+ */
+function allThatCounts(mail: ParsedInbound): unknown {
+  const has = (name: string) =>
+    mail.headers.some((h) => h.name.toLowerCase() === name);
+  const names = (header: string, people: Addr[]) =>
+    has(header) ? [] : people.map((a) => unfolded(a.name ?? ""));
+  return [
+    whatCounts(
+      {
+        ...mail,
+        truncated: undefined,
+        replyTo: mail.replyTo.map((a) => a.address),
+      },
+      true,
+    ),
+    idsForApp(idsOf(mail)).citedIds ?? [],
+    names("from", [mail.from]),
+    names("reply-to", mail.replyTo),
+  ];
 }
 
 /** Whether two `contentHash`es agree, as far as both go. */

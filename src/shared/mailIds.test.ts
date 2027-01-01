@@ -53,6 +53,69 @@ describe("readMessageIds", () => {
     expect(cited(written)).toEqual([id]);
   });
 
+  it.each([
+    ["a quoted part without brackets", '"a"@x.io'],
+    ["a quoted part with a space", '"a b"@x.io'],
+    ["a quoted part after words", '"Bob" "a"@x.io'],
+    ["a bracket in quotes", '"<a@x>"@y'],
+    ["a bracket in the middle", "a>b@c.io"],
+    ["a bracket in the middle, in quotes", '"a>b"@c.io'],
+    ["itself behind it", "<a@x.io> <a@x.io>"],
+    ["a bare one behind it", "a@x.io <a@x.io>"],
+  ])("gives one string for an id with %s", (_, written) => {
+    const id = own(written);
+    expect(id).toBeDefined();
+    expect(cited(written)).toEqual([id]);
+    expect(cited(written, "In-Reply-To")).toEqual([id]);
+  });
+
+  it("gives one string for an id however it is written and wherever it is", () => {
+    const pieces = [
+      "<",
+      ">",
+      '"',
+      "(",
+      ")",
+      "@",
+      ".",
+      ",",
+      " ",
+      "a",
+      "b",
+      "\\",
+    ];
+    let x = 11;
+    const next = (below: number) => {
+      x = (x * 48271) % 2147483647;
+      return x % below;
+    };
+    let same = 0;
+    for (let i = 0; i < 100_000; i++) {
+      let value = "";
+      for (let n = next(9); n >= 0; n--) value += pieces[next(pieces.length)];
+      const refs = cited(value) ?? [];
+      // In-Reply-To is stored as one string, and read again.
+      expect(cited(value, "In-Reply-To") ?? [], value).toEqual(refs);
+      if (refs.length === 1) {
+        expect(own(value), value).toBe(refs[0]);
+        same++;
+      }
+    }
+    expect(same).toBeGreaterThan(10_000);
+  });
+
+  it("reads every In-Reply-To and References, when there are several", () => {
+    expect(
+      readMessageIds([
+        header("References", "<a@x>"),
+        header("In-Reply-To", "<b@x>"),
+        header("references", '<c@x> "'),
+        header("References", '" <d@x>'),
+        header("in-reply-to", "=?utf-8?Q?=3Ce=40x=3E?= (on Monday)"),
+      ]),
+    ).toEqual({ citedIds: ["<e@x>", "<b@x>", "<d@x>", "<c@x>", "<a@x>"] });
+  });
+
   it("names the nearest first, each once", () => {
     expect(
       readMessageIds([
