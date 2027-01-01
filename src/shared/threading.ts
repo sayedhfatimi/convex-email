@@ -12,7 +12,10 @@ export function buildReferences(parent: {
   references: string[];
 }): string[] {
   // De-duplicate keeping the LAST occurrence, so the parent id is always last.
-  const all = [...parent.references, parent.rfcMessageId];
+  // White space in a folded id can be a tab, which SES takes in no header.
+  const all = [...parent.references, parent.rfcMessageId].map((id) =>
+    id.replace(/\s+/g, " "),
+  );
   const seen = new Set<string>();
   const ordered: string[] = [];
   for (let i = all.length - 1; i >= 0; i--) {
@@ -48,6 +51,9 @@ function endOfAside(raw: string, start: number): number {
  * as ids only when nothing else is there but ids: each has an `@`, or it is
  * the only one.
  *
+ * An id with white space in it keeps it, as some programs put it there. But a
+ * server may also have folded a long one, so look for it without as well.
+ *
  * Takes linear time for any input: only one comment and one quoted string can
  * be read to the end in vain.
  */
@@ -80,8 +86,10 @@ export function messageIds(raw: string): string[] {
       let end = at;
       while (end < raw.length && raw[end] !== "<" && raw[end] !== ">") end++;
       if (raw[end] !== ">") continue;
-      // No id has a space in it, but some servers fold a long one.
-      const id = raw.slice(at, end).replace(/\s+/g, "");
+      const id = raw
+        .slice(at, end)
+        .replace(/[\r\n]+/g, "")
+        .trim();
       if (id) found.push({ id, bare: false });
       at = end + 1;
     } else if (/[\s,;]/.test(ch)) endWord();
@@ -91,4 +99,29 @@ export function messageIds(raw: string): string[] {
   const onlyIds =
     found.length === 1 || found.every((f) => !f.bare || f.id.includes("@"));
   return found.flatMap((f) => (f.bare && !onlyIds ? [] : [`<${f.id}>`]));
+}
+
+/**
+ * A `Message-ID` header without what some servers write behind the id, such as
+ * `(added by …)`: nobody who cites the mail repeats it. As it is when it
+ * doesn't have exactly one id in angle brackets.
+ */
+export function ownMessageId(raw: string): string {
+  const [id, ...others] = messageIds(raw);
+  return id && others.length === 0 && raw.includes(id) ? id : raw;
+}
+
+/**
+ * An id in `<…>` form, however many brackets it came with; undefined when
+ * there is none. They go by index scans: no regex ever runs over an id that a
+ * sender made up.
+ */
+export function bracketed(raw: string): string | undefined {
+  const t = raw.trim();
+  let start = 0;
+  let end = t.length;
+  while (start < end && t[start] === "<") start++;
+  while (end > start && t[end - 1] === ">") end--;
+  const inner = t.slice(start, end).trim();
+  return inner ? `<${inner}>` : undefined;
 }

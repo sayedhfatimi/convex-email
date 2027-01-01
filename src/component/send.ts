@@ -337,8 +337,8 @@ export async function enqueueMessage(
     }
     const parent = await resolveParent(ctx, tenant, message.inReplyTo, all);
     if (parent) {
-      inReplyTo = parent.rfcMessageId;
       references = buildReferences(parent);
+      inReplyTo = references.at(-1);
       threadId = parent.threadId;
     } else {
       inReplyTo = message.inReplyTo;
