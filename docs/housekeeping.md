@@ -26,12 +26,16 @@ export const cleanupAll = internalAction({
 /** Export this as the default from `convex/crons.ts`. */
 export const exampleCrons = () => {
   const crons = cronJobs();
-  crons.interval("clean email", { hours: 24 }, internal.email.cleanup);
+  crons.interval(
+    "clean email",
+    { hours: 24 },
+    internal.readmeExamples.cleanupAll,
+  );
   return crons;
 };
 ```
 
-where `internal.email.cleanup` is the `internalMutation` in the example app that calls `mail.cleanup(ctx, { olderThanMs: 90 * 24 * 60 * 60 * 1000 })`. That cron job makes one call a day. If more than 200 of your messages can fall due in a day, give it `cleanupAll` instead, so that what is left never piles up.
+where `internal.email.cleanup` is the `internalMutation` in the example app that calls `mail.cleanup(ctx, { olderThanMs: 90 * 24 * 60 * 60 * 1000 })`. The cron job runs `cleanupAll`, as one call removes at most 200 messages: with more than that due in a day, a job that makes a single call falls further behind each day. A run that is cut short goes on at the next one.
 
 ## Delete unmatched events sooner
 

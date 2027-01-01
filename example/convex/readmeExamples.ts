@@ -710,7 +710,11 @@ export const cleanupAll = internalAction({
 /** Export this as the default from `convex/crons.ts`. */
 export const exampleCrons = () => {
   const crons = cronJobs();
-  crons.interval("clean email", { hours: 24 }, internal.email.cleanup);
+  crons.interval(
+    "clean email",
+    { hours: 24 },
+    internal.readmeExamples.cleanupAll,
+  );
   return crons;
 };
 
