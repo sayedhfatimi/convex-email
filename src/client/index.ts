@@ -705,8 +705,8 @@ export class Email {
    * unsubscribes. With `orphanedEventsOlderThanMs`, orphan events (delivery
    * events that match no message) older than that go too, whatever the other
    * two say; use a day or more, because an event that arrives before its send
-   * is recorded waits as an orphan. Global. Each call does what fits in its
-   * transaction, a little of each kind in turn: call it again while `more`.
+   * is recorded waits as an orphan. Global. Each call removes at most 200
+   * messages, a little of each kind in turn: call it again while `more`.
    */
   async cleanup(
     ctx: RunMutationCtx,
