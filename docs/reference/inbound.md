@@ -218,7 +218,7 @@ Hand in a raw RFC 822 message your app already holds. It runs the same pipeline 
 
 - The bytes are stored first, because processing reads them back. They are deleted afterwards unless [`keepRawMime`](email-client.md#keeprawmime) is `true`.
 - It is never rate limited; see [`inboundFetchRate`](email-client.md#inboundfetchrate).
-- Every call stores a new row. A raw row has no provider id, so a repeat call is not a no-op the way a repeated provider notification is; during processing a message with the same `Message-ID`, sender and content as one already stored is marked `handled` with the note `duplicate of a stored message with the same Message-ID`, and is not stored again. That holds whoever the stored one was delivered to, because a raw message doesn't say.
+- Every call stores a new row. A raw row has no provider id, so a repeat call is not a no-op the way a repeated provider notification is; during processing, a message that is [the same mail](../inbound.md) as one already stored is marked `handled` with the note `duplicate of a stored message with the same Message-ID`, and is not stored again. That holds whoever the stored one was delivered to, because a raw message doesn't say. The same `Message-ID`, sender and content aren't enough: the headers your app goes by have to be the same too, and the stored message verified as well. So a message handed in with a DMARC pass is stored and handed to `onInbound` although the same one was handed in before without verdicts.
 - `deliveredTo` is absent on messages handed in this way.
 - Call it only from your own authenticated route or function, the one that actually receives the raw message.
 
