@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildReferences, generateMessageId } from "./threading.js";
+import { buildReferences, generateMessageId, messageIds } from "./threading.js";
 
 describe("generateMessageId", () => {
   it("has the expected shape and is unique", () => {
@@ -42,5 +42,55 @@ describe("buildReferences", () => {
         references: ["<a@x>", "<b@x>"],
       }),
     ).toEqual(["<a@x>", "<b@x>"]);
+  });
+});
+
+describe("messageIds", () => {
+  it.each<[string, string, string[]]>([
+    ["one id", "<a@x>", ["<a@x>"]],
+    ["several", "<a@x> <b@x>\r\n\t<c@x>", ["<a@x>", "<b@x>", "<c@x>"]],
+    ["nothing between them", "<a@x><b@x>,<c@x>", ["<a@x>", "<b@x>", "<c@x>"]],
+    ["a comment", "<a@x> (sent on Monday)", ["<a@x>"]],
+    ["ids in comments", "(was <b@x> (or <c@x>)) <a@x>", ["<a@x>"]],
+    ["an escaped bracket in one", "(a \\) <b@x>) <a@x>", ["<a@x>"]],
+    ["words before", "Your message of Monday <a@x>", ["<a@x>"]],
+    ["an address in words", "From bob@x.io on Monday <a@x>", ["<a@x>"]],
+    ["a quoted name", `"Bob <bob@x.io>" wrote <a@x>`, ["<a@x>"]],
+    ["an unclosed comment", "Re :( <a@x> (b) <b@x>", ["<a@x>", "<b@x>"]],
+    ["an unclosed quote", `5" nails <a@x>`, ["<a@x>"]],
+    ["brackets in an id", `<"a(b"@x>`, [`<"a(b"@x>`]],
+    ["an id folded in two", "<abc\r\n def@x>", ["<abcdef@x>"]],
+    ["one that never ends", "<a@x> <b@x", ["<a@x>", "<b@x>"]],
+    ["brackets twice", "<<a@x>>", ["<a@x>"]],
+    ["a bare id", "a@x", ["<a@x>"]],
+    ["a bare id with a comment", "a@x (Monday)", ["<a@x>"]],
+    ["a bare id with no @", "abc123", ["<abc123>"]],
+    ["bare ids", "a@x b@x", ["<a@x>", "<b@x>"]],
+    ["bare and not", "a@x <b@x>", ["<a@x>", "<b@x>"]],
+    ["only words", "Your message of Monday", []],
+    ["an address in only words", "Message from bob@x.io of Monday", []],
+    ["nothing", " <> ", []],
+    ["empty", "", []],
+  ])("%s", (_, raw, ids) => {
+    expect(messageIds(raw)).toEqual(ids);
+  });
+
+  it("takes linear time, whatever it is given", () => {
+    const start = performance.now();
+    for (const piece of [
+      "(",
+      ")",
+      '"',
+      "<",
+      ">",
+      "\\",
+      '("',
+      '"(',
+      "<(",
+      "a ",
+    ]) {
+      messageIds(piece.repeat(500_000));
+    }
+    expect(performance.now() - start).toBeLessThan(5000);
   });
 });

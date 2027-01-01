@@ -2,6 +2,7 @@ import { parseAddressList } from "../../shared/address.js";
 import { toVerdict } from "../../shared/authResults.js";
 import { addressesFromHeaders } from "../../shared/mime.js";
 import { discardBody, readCapped } from "../../shared/readCapped.js";
+import { messageIds } from "../../shared/threading.js";
 import type {
   Addr,
   InboundNotification,
@@ -227,9 +228,7 @@ export async function fetchResendInbound(
     ""
   ).trim();
   const inReplyTo = (headerValue(headers, "In-Reply-To") ?? "").trim();
-  const references = (headerValue(headers, "References") ?? "")
-    .split(/\s+/)
-    .filter(Boolean);
+  const references = messageIds(headerValue(headers, "References") ?? "");
   const bare =
     addrs(full.from)[0] ?? (n.from ? { address: n.from } : undefined);
   const name = bare && displayName(headerValue(headers, "From"), bare);
