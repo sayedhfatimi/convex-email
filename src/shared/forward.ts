@@ -42,19 +42,43 @@ export function oneLine(value: string): string {
 }
 
 /**
- * What may end a line somewhere, hides, or turns the direction of the text
- * behind it: control, format and other invisible characters (a blank Braille
- * pattern is one), and the separators of lines and paragraphs.
+ * A run of blanks and of what may end a line somewhere, hides, or turns the
+ * direction of the text behind it: control, format and other invisible
+ * characters (a blank Braille pattern is one), and the separators of lines and
+ * paragraphs.
  */
 const UNSEEN =
-  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+  /[\s\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]+/gu;
+/** Says that the character before it is drawn as an emoji. */
+const AS_EMOJI = "\ufe0f";
+/** They join the letters or emoji on both sides, or keep letters apart. */
+const JOINERS = new Set(["\u200c", "\u200d"]);
+/** Put around a character, as in the emoji of a key. */
+const KEYCAP = 0x20e3;
 
 /**
  * A stranger's words, with one space for each run of blanks and of characters
  * that aren't to be seen: many blanks would push what follows out of sight.
+ *
+ * What a word or an emoji needs stays: one joiner between two characters, and
+ * one mark that the one before it is an emoji. Not next to ASCII, where they
+ * have no use, and would make two addresses look like one.
  */
 const visibleWords = (value: string): string =>
-  value.replace(UNSEEN, " ").replace(/\s+/g, " ").trim();
+  value
+    .replace(UNSEEN, (run, at: number) => {
+      // Past either end it is NaN, which isn't greater.
+      const before = value.charCodeAt(at - 1) > 0x7f;
+      const next = value.charCodeAt(at + run.length);
+      const mark =
+        run.startsWith(AS_EMOJI) && (before || (at > 0 && next === KEYCAP))
+          ? AS_EMOJI
+          : "";
+      const rest = run.slice(mark.length);
+      const joins = JOINERS.has(rest) && before && next > 0x7f;
+      return mark + (joins || rest === "" ? rest : " ");
+    })
+    .trim();
 
 /**
  * The plain-text forwarded block: the separator, then From, Date, Subject, To
