@@ -66,8 +66,9 @@ const MAX_ATTACHMENTS = 100;
 const MAX_FILENAME = 255;
 /**
  * How much is read when looking for earlier copies of a mail: one is stored for
- * each address a server delivers to by itself. Past either limit a duplicate is
- * stored once more, never lost.
+ * each address a server delivers to by itself. The latest are read, so that
+ * nobody can use the limits up before a mail comes. Past either limit a
+ * duplicate is stored once more, never lost.
  */
 const MAX_COPIES = 500;
 const MAX_COPIES_BYTES = 8 * 1024 * 1024;
@@ -257,7 +258,14 @@ const hex = (buf: ArrayBuffer) =>
     "",
   );
 
-/** SHA-256 over subject, bodies and each attachment's name, size and bytes. */
+const sha256 = async (x: unknown) =>
+  hex(await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify(x))));
+
+/**
+ * SHA-256 over subject, bodies and each attachment's name, size and bytes. With
+ * attachments, a dot and a second one follow, over their types and how they are
+ * shown: apart, because messages stored before 0.3.0 have only the first.
+ */
 async function contentHash(p: ParsedInbound): Promise<string> {
   const parts = await Promise.all(
     p.attachments.map(
@@ -269,10 +277,16 @@ async function contentHash(p: ParsedInbound): Promise<string> {
         ] as const,
     ),
   );
-  const data = encoder.encode(
-    JSON.stringify([p.subject, p.text ?? null, p.html ?? null, parts]),
+  const said = await sha256([p.subject, p.text ?? null, p.html ?? null, parts]);
+  if (p.attachments.length === 0) return said;
+  const shown = await sha256(
+    p.attachments.map((a) => [
+      a.contentType,
+      a.contentId ?? null,
+      a.disposition,
+    ]),
   );
-  return hex(await crypto.subtle.digest("SHA-256", data));
+  return `${said}.${shown}`;
 }
 
 /**
@@ -781,36 +795,106 @@ const deliveredTo = (row: Doc<"inbound"> | null): string[] | undefined =>
   ].slice(0, MAX_ADDRS);
 
 /** What tells one received mail from another, however often it is delivered. */
-type Mail = {
-  tenant: string | undefined;
-  rfcMessageId: string;
-  from: string;
-  contentHash: string;
-};
+type Mail = Pick<
+  Doc<"messages">,
+  | "tenant"
+  | "rfcMessageId"
+  | "from"
+  | "contentHash"
+  | "replyTo"
+  | "inReplyTo"
+  | "references"
+  | "headers"
+  | "truncated"
+  | "malformedHeaders"
+  | "verdicts"
+>;
 
-/** Whether a received message with `mail`'s Message-ID is that same mail. */
+/**
+ * The headers that an app, or this component, goes by as they are written: who
+ * sent the mail and to whom, when, where an answer goes, what it answers, and
+ * whether a machine sent it. No others: each server on the way adds its own, so
+ * those differ between two deliveries of one mail.
+ */
+const COMPARED_HEADERS: ReadonlySet<string> = new Set([
+  "from",
+  "reply-to",
+  "to",
+  "cc",
+  "date",
+  "in-reply-to",
+  "references",
+  "auto-submitted",
+  "precedence",
+  "x-autoreply",
+  "x-autorespond",
+]);
+
+const comparedHeaders = (mail: Mail): string =>
+  JSON.stringify(
+    mail.headers
+      .map(({ name, value }) => [name.toLowerCase(), value])
+      .filter(([name = ""]) => COMPARED_HEADERS.has(name)),
+  );
+
+/** Whether two `contentHash`es agree, as far as both go. */
+function isSameContent(a = "", b = ""): boolean {
+  const [saidA, shownA] = a.split(".");
+  const [saidB, shownB] = b.split(".");
+  return saidA === saidB && (!shownA || !shownB || shownA === shownB);
+}
+
+/**
+ * Whether mail with the verdicts `stored` is verified as well as mail with
+ * `verdicts`: each result is a pass, or the same. Two others are never ranked,
+ * an absent one among them: what an app makes of a `none` or a `permerror` is
+ * its own affair, and a sender can bring about most of them.
+ */
+const isVerifiedAsWell = (
+  stored: Verdicts = {},
+  verdicts: Verdicts = {},
+): boolean =>
+  (["spf", "dkim", "dmarc", "spam", "virus"] as const).every(
+    (k) => stored[k] === "pass" || stored[k] === verdicts[k],
+  );
+
+/**
+ * Whether a received message with `mail`'s Message-ID is that same mail, so
+ * that an app that has the message misses nothing without `mail`. Anyone can
+ * send a copy of a mail, with other headers or from a server of their own, so
+ * all that an app goes by has to be the same, and the message verified as well
+ * as `mail`. So it isn't the same both ways round: a worse verified copy is the
+ * mail that is stored, but the better one that comes after it is another.
+ */
 const isSameMail = (message: Doc<"messages">, mail: Mail): boolean =>
-  message.contentHash === mail.contentHash &&
-  normalizeAddress(message.from) === normalizeAddress(mail.from);
+  isSameContent(message.contentHash, mail.contentHash) &&
+  normalizeAddress(message.from) === normalizeAddress(mail.from) &&
+  message.inReplyTo === mail.inReplyTo &&
+  !message.truncated === !mail.truncated &&
+  !message.malformedHeaders === !mail.malformedHeaders &&
+  isVerifiedAsWell(message.verdicts, mail.verdicts) &&
+  JSON.stringify([message.replyTo, message.references]) ===
+    JSON.stringify([mail.replyTo, mail.references]) &&
+  comparedHeaders(message) === comparedHeaders(mail);
 
 /** What `findCopies` learned about the mail stored under one Message-ID. */
 type Copies = {
   /** The stored message this one repeats: it brings nobody the mail is new to. */
   duplicateOf?: Doc<"messages">;
-  /** The first stored message that is the same mail, for other addresses. */
+  /** The latest stored message that is the same mail, for other addresses. */
   copyOf?: Doc<"messages">;
   /** The addresses none of them was for; undefined when nobody said. */
   fresh?: string[];
-  /** Another mail, with a different sender or content, has the Message-ID. */
+  /** Another mail has the Message-ID, or a worse verified copy of this one. */
   reused: boolean;
 };
 
 /**
  * Compares a mail with those stored under its Message-ID. A server may deliver
- * one mail to each address by itself (Bcc, aliases, lists), so the same sender
- * and content make a duplicate only when every address had it already, or when
- * it isn't known who had it. Only INBOUND mail counts: our own outbound copy
- * looping back is not a duplicate.
+ * one mail to each address by itself (Bcc, aliases, lists), so the same mail is
+ * a duplicate only when every address had it already, or when it isn't known who
+ * had it. Only INBOUND mail counts: our own outbound copy looping back is not a
+ * duplicate.
  */
 async function findCopies(
   ctx: Pick<MutationCtx, "db">,
@@ -822,7 +906,8 @@ async function findCopies(
   let reused = false;
   let count = 0;
   let size = 0;
-  for await (const m of sameId(ctx, mail.tenant, mail.rfcMessageId)) {
+  const stored = sameId(ctx, mail.tenant, mail.rfcMessageId).order("desc");
+  for await (const m of stored) {
     count += 1;
     size += getConvexSize(m);
     if (m.direction !== "inbound") {
@@ -842,7 +927,10 @@ async function findCopies(
   return { copyOf, fresh, reused };
 }
 
-/** The other stored messages that are `mail`, for `InboundForApp.copies`. */
+/**
+ * The other stored messages that are `mail`, for `InboundForApp.copies`: of
+ * those within the limits the oldest, as an app that acts once did so then.
+ */
 async function otherCopies(
   ctx: Pick<MutationCtx, "db">,
   mail: Mail,
@@ -851,7 +939,8 @@ async function otherCopies(
   const ids: string[] = [];
   let count = 0;
   let size = 0;
-  for await (const m of sameId(ctx, mail.tenant, mail.rfcMessageId)) {
+  const stored = sameId(ctx, mail.tenant, mail.rfcMessageId).order("desc");
+  for await (const m of stored) {
     count += 1;
     size += getConvexSize(m);
     if (
@@ -861,15 +950,9 @@ async function otherCopies(
     ) {
       ids.push(m._id);
     }
-    if (
-      ids.length >= MAX_NAMED_COPIES ||
-      count >= MAX_COPIES ||
-      size >= MAX_NAMED_COPIES_BYTES
-    ) {
-      break;
-    }
+    if (count >= MAX_COPIES || size >= MAX_NAMED_COPIES_BYTES) break;
   }
-  return ids;
+  return ids.reverse().slice(0, MAX_NAMED_COPIES);
 }
 
 const vStored = v.object({
@@ -977,6 +1060,9 @@ async function route(
       rfcMessageId: message.rfcMessageId,
       // Always set on received mail.
       contentHash: message.contentHash ?? "",
+      replyTo: message.replyTo,
+      inReplyTo: message.inReplyTo,
+      references: message.references,
     },
     {
       onComplete: internal.inbound.handlerDone,
@@ -988,8 +1074,8 @@ async function route(
 /**
  * Calls the app's handler, in one transaction with the look for `copies`: of
  * two deliveries handled at the same moment, whichever commits last has seen
- * the other, and what the app did with it. The mail's identity comes as
- * arguments, because the message may have been purged since.
+ * the other, and what the app did with it. What tells the mail from another
+ * comes as arguments, because the message may have been purged since.
  *
  * Convex would put one more `Uncaught Error: ` before the message of most
  * errors that pass through here, its own refusals (a timeout, arguments the
@@ -1002,20 +1088,15 @@ export const callHandler = internalMutation({
     forApp: vInboundForApp,
     rfcMessageId: v.string(),
     contentHash: v.string(),
+    replyTo: v.array(v.string()),
+    inReplyTo: v.optional(v.string()),
+    references: v.array(v.string()),
   },
   returns: v.any(),
-  handler: async (
-    ctx,
-    { handler, forApp, rfcMessageId, contentHash },
-  ): Promise<unknown> => {
+  handler: async (ctx, { handler, forApp, ...rest }): Promise<unknown> => {
     const copies = await otherCopies(
       ctx,
-      {
-        tenant: forApp.tenant,
-        rfcMessageId,
-        from: forApp.from.address,
-        contentHash,
-      },
+      { ...forApp, from: forApp.from.address, ...rest },
       forApp.messageId,
     );
     try {
@@ -1098,14 +1179,10 @@ export const commit = internalMutation({
     const rawPatch = rawKept ? {} : { rawStorageId: undefined };
 
     const all = deliveredTo(row);
+    const replyTo = args.replyTo.map((a) => a.address);
     const { duplicateOf, copyOf, fresh, reused } = await findCopies(
       ctx,
-      {
-        tenant,
-        rfcMessageId,
-        from: args.from.address,
-        contentHash: args.contentHash,
-      },
+      { ...args, tenant, rfcMessageId, from: args.from.address, replyTo },
       all,
     );
     if (duplicateOf) {
@@ -1158,7 +1235,7 @@ export const commit = internalMutation({
       to: args.to.map((a) => a.address),
       cc: args.cc.map((a) => a.address),
       bcc: [],
-      replyTo: args.replyTo.map((a) => a.address),
+      replyTo,
       addrs: { from: args.from, to: args.to, cc: args.cc },
       contentHash: args.contentHash,
       ...(args.truncated ? { truncated: true } : {}),

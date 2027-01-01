@@ -126,7 +126,10 @@ export default defineSchema({
     addrs: v.optional(
       v.object({ from: vAddr, to: v.array(vAddr), cc: v.array(vAddr) }),
     ),
-    /** Inbound only: SHA-256 over subject, bodies and attachment names/sizes. */
+    /**
+     * Inbound only: SHA-256 over subject, bodies and attachments; from 0.3.0
+     * on, with attachments, a dot and one over their types.
+     */
     contentHash: v.optional(v.string()),
     /** Inbound only: the stored text was derived from the HTML (set only when true). */
     textFromHtml: v.optional(v.literal(true)),
@@ -143,9 +146,10 @@ export default defineSchema({
      */
     tenantAdopted: v.optional(v.literal(true)),
     /**
-     * Inbound only: an inbound message with another sender or other content
-     * already used this Message-ID. The same mail delivered to another address
-     * is a message of its own too, and doesn't count as one.
+     * Inbound only: an inbound message that isn't the same mail, or is a worse
+     * verified copy of it, already used this Message-ID. The same mail
+     * delivered to another address is a message of its own too, and doesn't
+     * count as one.
      */
     messageIdReused: v.optional(v.boolean()),
     /** Set by `cleanup` once the bodies and attachments have been removed. */

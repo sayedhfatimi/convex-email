@@ -27,6 +27,7 @@ import type {
   ResendCredentials,
   RuntimeConfig,
   SesCredentials,
+  Verdicts,
 } from "../shared/types.js";
 import { register } from "../test.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
@@ -711,6 +712,8 @@ describe("inbound pipeline", () => {
         forApp: last(),
         rfcMessageId: "<m1@example.com>",
         contentHash: "hash",
+        replyTo: [],
+        references: [],
       });
     const refusal = "Function execution timed out (maximum duration: 1s)";
     script.onInbound = () => {
@@ -2735,7 +2738,7 @@ describe("one mail delivered more than once", () => {
       expect(last().copies).toEqual((await ids(s)).slice(0, 50));
     });
 
-    test("those past the first 500 messages of the Message-ID are not", async () => {
+    test("those before the latest 500 messages of the Message-ID are not", async () => {
       const s = await received({ transactionLimits: true });
       await s.deliver("ses1", A);
       const [message] = await s.messages();
@@ -2745,10 +2748,10 @@ describe("one mail delivered more than once", () => {
       await store(s, message, row, 3);
       await s.deliver("ses2", B);
       const all = await ids(s);
-      expect(last().copies).toEqual([all[0], all[499]]);
+      expect(last().copies).toEqual(all.slice(499, 502));
     });
 
-    test("nor those past the first 4 MiB of them", async () => {
+    test("nor those before the latest 4 MiB of them", async () => {
       const s = await received({ transactionLimits: true });
       await s.deliver("ses1", A);
       const [message] = await s.messages();
@@ -2758,11 +2761,235 @@ describe("one mail delivered more than once", () => {
       await store(s, { ...message, headers }, row, 8);
       await s.deliver("ses2", B);
       // The sixth of the large ones passes the limit.
-      expect(last().copies).toEqual((await ids(s)).slice(0, 7));
+      expect(last().copies).toEqual((await ids(s)).slice(3, 9));
     });
   });
 
-  test("without deliveredTo on either side it stays a duplicate", async () => {
+  describe("a forged copy that comes first", () => {
+    const PASS: Verdicts = { spf: "pass", dkim: "pass", dmarc: "pass" };
+    /** Nothing that a forger couldn't get too: the domain has no DMARC. */
+    const UNPROVED: Verdicts = { spf: "pass", dkim: "pass", dmarc: "none" };
+    const DUPLICATE = "duplicate of a stored message with the same Message-ID";
+
+    const judging = async (opts: Parameters<typeof setup>[0] = {}) => {
+      const s = await received(opts);
+      /** One delivery, with the verdicts SES gave this one. */
+      const judged = async (
+        id: string,
+        verdicts: Verdicts | undefined,
+        ...recipients: string[]
+      ) => {
+        await s.ingest("ses", { ...delivery(id, ...recipients), verdicts });
+        await s.drain();
+      };
+      return { ...s, judged };
+    };
+
+    test.each<[string, Verdicts | undefined, Verdicts]>([
+      ["DMARC failed", { ...PASS, dmarc: "fail" }, PASS],
+      ["no DMARC result", { spf: "pass", dkim: "pass" }, PASS],
+      ["no verdicts", undefined, PASS],
+      ["another method passed", { spf: "pass" }, { dkim: "pass" }],
+      ["a scan failed", { ...PASS, spam: "fail" }, { ...PASS, spam: "pass" }],
+      ["not scanned", PASS, { ...PASS, virus: "pass" }],
+      ["fail for none", { dmarc: "fail" }, { dmarc: "none" }],
+      // A sender picks these by its own signature and envelope domain.
+      ["a broken signature", { dkim: "permerror" }, { dkim: "none" }],
+    ])("worse verified, it hides nothing: %s", async (_, forged, genuine) => {
+      const s = await judging();
+      await s.judged("ses1", forged, A);
+      await s.judged("ses2", genuine, A);
+      expect(deliveredTo()).toEqual([[A], [A]]);
+      expect(last().verdicts).toEqual(genuine);
+      // What the app did with the forged one is no reason to skip this one.
+      expect(last()).not.toHaveProperty("copies");
+      expect((await s.rows())[1]?.appNote).toBe(
+        "Message-ID reused by a different message",
+      );
+      // From here on the genuine one is known.
+      await s.judged("ses3", genuine, A);
+      await s.judged("ses4", forged, A);
+      expect(receivedInbound).toHaveLength(2);
+      const [, kept] = await s.messages();
+      const rows = (await s.rows()).slice(2);
+      expect(rows.map((r) => r.appNote)).toEqual([DUPLICATE, DUPLICATE]);
+      expect(rows[0]?.messageId).toBe(kept?._id);
+    });
+
+    const header = (name: string, value: string) => ({
+      headers: [{ name, value }],
+    });
+    const file = (over: Partial<ParsedInbound["attachments"][number]>) => ({
+      attachments: [
+        {
+          filename: "a.pdf",
+          contentType: "application/pdf",
+          size: 1,
+          disposition: "attachment" as const,
+          content: new Uint8Array([1]).buffer as ArrayBuffer,
+          ...over,
+        },
+      ],
+    });
+    test.each<[string, Partial<ParsedInbound>, Partial<ParsedInbound>?]>([
+      ["Reply-To", { replyTo: [{ address: "eve@x.io" }] }],
+      ["In-Reply-To", { inReplyTo: "<other@x>" }],
+      ["References", { references: ["<other@x>"] }],
+      ["malformed headers", { malformedHeaders: true }],
+      ["cut", { truncated: true }],
+      // As written: the parsed fields don't say that there are two.
+      [
+        "a second From",
+        {
+          headers: [
+            { name: "From", value: "eve@x.io" },
+            { name: "From", value: "bob@example.com" },
+          ],
+        },
+        header("From", "bob@example.com"),
+      ],
+      ["Reply-To as written", header("Reply-To", "nobody")],
+      ["To", header("To", "other@example.com")],
+      ["Cc", header("Cc", "eve@x.io")],
+      ["Date", header("Date", "Thu, 1 Jan 2009 00:00:00 +0000")],
+      ["an automatic reply", header("Auto-Submitted", "auto-replied")],
+      ["bulk mail", header("PRECEDENCE", "bulk")],
+      [
+        "an attachment's type",
+        file({ contentType: "text/html" }),
+        file({ contentType: "application/pdf" }),
+      ],
+      ["an attachment shown inline", file({ disposition: "inline" }), file({})],
+    ])(
+      "as well verified, but different, it hides nothing: %s",
+      async (_, forged, genuine = {}) => {
+        const s = await judging();
+        s.setMail(mail(forged));
+        await s.judged("ses1", UNPROVED, A);
+        s.setMail(mail(genuine));
+        await s.judged("ses2", UNPROVED, A);
+        await s.judged("ses3", UNPROVED, B);
+        await s.judged("ses4", UNPROVED, A, B);
+        expect(deliveredTo()).toEqual([[A], [A], [B]]);
+        expect(got().map((m) => m.copies)).toEqual([
+          undefined,
+          undefined,
+          [got()[1]?.messageId],
+        ]);
+      },
+    );
+
+    test("its addresses are still to get the genuine one", async () => {
+      const s = await judging();
+      await s.judged("ses1", PASS, A);
+      await s.judged("ses2", { dmarc: "fail" }, B);
+      await s.judged("ses3", PASS, A, B);
+      const [first] = got();
+      expect(deliveredTo()).toEqual([[A], [B], [B]]);
+      // The worse one doesn't count as one for the better, only the reverse.
+      expect(got().map((m) => m.copies)).toEqual([
+        undefined,
+        [first?.messageId],
+        [first?.messageId],
+      ]);
+    });
+
+    test("it doesn't choose the genuine one's thread", async () => {
+      const s = await judging();
+      const reply = mail({ messageId: "<b@x>", inReplyTo: "<a@x>" });
+      s.setMail(reply);
+      await s.judged("ses1", { dmarc: "fail" }, A);
+      s.setMail(mail({ messageId: "<a@x>", references: ["<root@x>"] }));
+      await s.judged("ses2", PASS, A);
+      s.setMail(reply);
+      await s.judged("ses3", PASS, A);
+      expect(got()).toHaveLength(3);
+      expect(last().threadId).toBe("<root@x>");
+    });
+
+    test("a genuine mail judged again is told once, unless it did better", async () => {
+      const s = await judging();
+      await s.judged("ses1", PASS, A);
+      await s.judged("ses2", { ...PASS, dmarc: "temperror" }, A);
+      await s.judged("ses3", { spf: "softfail", dkim: "pass" }, A);
+      await s.judged("ses4", undefined, A);
+      expect(receivedInbound).toHaveLength(1);
+      // At another address too, it is known for the same mail.
+      await s.judged("ses5", { ...PASS, dmarc: "temperror" }, B);
+      expect(last().copies).toEqual([got()[0]?.messageId]);
+      await s.judged("ses6", PASS, B);
+      await s.judged("ses7", PASS, B);
+      expect(deliveredTo()).toEqual([[A], [B], [B]]);
+    });
+
+    test("what each server writes for itself tells no mails apart", async () => {
+      const s = await judging();
+      for (const [i, to] of [A, B, A].entries()) {
+        s.setMail(
+          mail({
+            headers: [
+              { name: "Received", value: `by mx${i}.example.com` },
+              { name: "Authentication-Results", value: `mx${i}; spf=pass` },
+              { name: "From", value: "Bob <bob@example.com>" },
+            ],
+          }),
+        );
+        await s.judged(`ses${i}`, UNPROVED, to);
+      }
+      expect(deliveredTo()).toEqual([[A], [B]]);
+      expect(last().copies).toEqual([got()[0]?.messageId]);
+    });
+
+    test("a message stored by an earlier version is still known", async () => {
+      const s = await judging();
+      s.setMail(mail(file({})));
+      await s.judged("ses1", PASS, A);
+      // Its hash said nothing of the attachments' types.
+      const [old] = await s.messages();
+      const before = old?.contentHash?.split(".")[0];
+      expect(before).toMatch(/^[0-9a-f]{64}$/);
+      expect(before).not.toBe(old?.contentHash);
+      await s.inComponent((ctx) =>
+        (
+          ctx.db as unknown as {
+            patch: (id: string, doc: object) => Promise<void>;
+          }
+        ).patch(old?._id as string, { contentHash: before }),
+      );
+      await s.judged("ses2", PASS, A);
+      expect(receivedInbound).toHaveLength(1);
+      await s.judged("ses3", PASS, B);
+      expect(last().copies).toEqual([old?._id]);
+      // It had no scan results either: with them, the mail is told once more.
+      const scanned: Verdicts = { ...PASS, spam: "pass", virus: "pass" };
+      await s.judged("ses4", scanned, A);
+      await s.judged("ses5", scanned, A);
+      expect(deliveredTo()).toEqual([[A], [B], [A]]);
+    });
+
+    test("as many as are read don't hide the genuine one", async () => {
+      const s = await judging({ transactionLimits: true });
+      await s.judged("ses1", { dmarc: "fail" }, A);
+      const [message] = await s.messages();
+      const [row] = await s.rows();
+      if (!message || !row) throw new Error("not stored");
+      await store(s, message, row, 499);
+      await s.judged("ses2", PASS, A);
+      expect(deliveredTo()).toEqual([[A], [A]]);
+      // The latest are read, so those in front of it don't hide it either.
+      await s.judged("ses3", PASS, A);
+      await s.judged("ses4", PASS, B);
+      expect(deliveredTo()).toEqual([[A], [A], [B]]);
+      expect(last().copies).toEqual([got()[1]?.messageId]);
+      // Behind as many, a repeat is told again, not lost.
+      await store(s, message, row, 500);
+      await s.judged("ses5", PASS, A);
+      expect(deliveredTo()).toEqual([[A], [A], [B], [A]]);
+      expect(last()).not.toHaveProperty("copies");
+    });
+  });
+
+  test("handed in raw and delivered, it is told again only when verified better", async () => {
     const mime = new TextEncoder().encode(
       [
         "From: Bob <bob@example.com>",
@@ -2782,14 +3009,29 @@ describe("one mail delivered more than once", () => {
         });
         await s.drain();
       };
+      const deliver = async (id: string) => {
+        const verdicts = { spf: "pass", dkim: "pass", dmarc: "pass" } as const;
+        await s.ingest("ses", { ...delivery(id, A), verdicts });
+        await s.drain();
+      };
       if (rawFirst) await raw();
       // The parser ends the text with a line break.
-      s.setMail(mail({ text: "hi\n" }));
-      await s.deliver("ses1", A);
+      s.setMail(
+        mail({
+          text: "hi\n",
+          headers: [{ name: "From", value: "Bob <bob@example.com>" }],
+        }),
+      );
+      await deliver("ses1");
       if (!rawFirst) await raw();
-      expect(receivedInbound).toHaveLength(1);
-      expect(await s.messages()).toHaveLength(1);
-      expect((await s.rows())[1]?.appNote).toBe(
+      // Nobody vouched for the raw one: it may be anybody's.
+      expect(receivedInbound).toHaveLength(rawFirst ? 2 : 1);
+      expect(await s.messages()).toHaveLength(rawFirst ? 2 : 1);
+      // Either way it is known by now.
+      await raw();
+      await deliver("ses2");
+      expect(receivedInbound).toHaveLength(rawFirst ? 2 : 1);
+      expect((await s.rows()).at(-1)?.appNote).toBe(
         "duplicate of a stored message with the same Message-ID",
       );
       resetAdaptersForTesting();
