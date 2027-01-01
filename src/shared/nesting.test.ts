@@ -201,6 +201,61 @@ describe("limitNesting", () => {
     expect(bad).toEqual([]);
   });
 
+  it("gives an end tag to the element it belongs to, left out or not", () => {
+    const bad = [];
+    const divs = (n: number) => ["<div>".repeat(n), "</div>".repeat(n)];
+    for (const [over, html, cleaned] of [
+      // The first `</b>` belongs to a tag in the option, the next around it.
+      [
+        -2,
+        "<b><p><option><b>secret</b>more</option>after</b>",
+        "<b><p>after</p></b>",
+      ],
+      // What was left out ends with what it stood in, and takes no end tag
+      // from what comes later.
+      [-2, "<p><i><b>x</i></p><b>q</b>r", "<p><i>x</i></p><b>q</b>r"],
+      [
+        -2,
+        "<p><i><option><b>x</option></i></p><b>q</b>r",
+        "<p><i></i></p><b>q</b>r",
+      ],
+      [-1, "<p><b>x<hr><b>q</b>r", "<p>x</p><hr /><b>q</b>r"],
+    ] as const) {
+      const [before, after] = divs(MAX_DEPTH + over);
+      const out = sanitizeInboundHtml(before + html).html;
+      if (out !== before + cleaned + after) {
+        bad.push([html, out.replace(/(<\/?div>)+/g, "|")]);
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+
+  it("closes nothing for a new tag while one that was left out stands in it", () => {
+    const [before, after] = [
+      `<b>${"<div>".repeat(MAX_DEPTH - 2)}`,
+      `${"</div>".repeat(MAX_DEPTH - 2)}</b>`,
+    ];
+    // The `</b>` belongs to the one in the list, not to the outermost.
+    const list = sanitizeInboundHtml(`${before}<li><b>x<li>y</b>z`).html;
+    expect(list).toBe(`${before}<li>xyz</li>${after}`);
+    const option = sanitizeInboundHtml(
+      `${before}<p><option><b>x<option>y</b>z</p>after`,
+    ).html;
+    expect(option).toBe(`${before}<p></p>after${after}`);
+  });
+
+  it("forgets what was left out of an option that ends with what is around it", () => {
+    const [before, after] = [
+      `<i>${"<div>".repeat(MAX_DEPTH - 2)}`,
+      `${"</div>".repeat(MAX_DEPTH - 2)}</i>`,
+    ];
+    // The `</b>` ends the option and the tag in it, so `</i>` is the outermost's.
+    const { html } = sanitizeInboundHtml(
+      `${before}<p><b><option><i>x</b>y</i>z`,
+    );
+    expect(html).toBe(`${before}<p>y</p>${after}z`);
+  });
+
   it("shows the same words of balanced HTML, each where it was", () => {
     const quotes = (n: number) =>
       `${"<blockquote><b>in".repeat(n)}${"</b>out</blockquote>".repeat(n)}end`;
