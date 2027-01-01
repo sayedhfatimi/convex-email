@@ -44,6 +44,25 @@ describe("Email", () => {
     ).toThrow(/sendVia "ses"/);
   });
 
+  test("receiveRaw refuses mail that Convex doesn't pass on, and calls nothing", async () => {
+    const t = convexTest(appSchema, appModules);
+    const email = new Email(register(t), {
+      providers: ["resend"],
+      sendVia: "resend",
+      credentials,
+    });
+    const runAction = vi.fn();
+    await expect(
+      email.receiveRaw({ runAction } as never, {
+        mime: new ArrayBuffer(16 * 1024 * 1024),
+        source: "test",
+      }),
+    ).rejects.toThrow(
+      "receiveRaw takes mail of less than 16 MiB; this one is 16777216 bytes",
+    );
+    expect(runAction).not.toHaveBeenCalled();
+  });
+
   test("constructor rejects Resend inbound without ownDomains", () => {
     const t = convexTest(appSchema, appModules);
     const component = register(t);

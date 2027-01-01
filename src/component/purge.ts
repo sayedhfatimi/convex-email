@@ -3,6 +3,7 @@ import type { Doc } from "./_generated/dataModel.js";
 import { type MutationCtx, mutation } from "./_generated/server.js";
 import { deleteFiles, PURGEABLE } from "./cleanup.js";
 import { getConfig } from "./config.js";
+import { dropHeld } from "./held.js";
 
 const PURGED = "purged";
 
@@ -31,6 +32,8 @@ async function tombstone(
   ) {
     await ctx.storage.delete(row.rawStorageId);
   }
+  // Of a run that goes on now, and will find that the row is gone.
+  await dropHeld(ctx, row);
   await ctx.db.replace(row._id, {
     provider: row.provider,
     ...(row.providerId === undefined ? {} : { providerId: row.providerId }),

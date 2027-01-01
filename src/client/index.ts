@@ -50,6 +50,9 @@ export {
   vUnsubscribeForApp,
 } from "../shared/validators.js";
 
+/** Convex passes 16 MiB to a function, the other arguments included. */
+const MAX_RAW_BYTES = 16 * 1024 * 1024 - 1024;
+
 export type MessageId = string;
 export type AttachmentId = string;
 export type InboundId = string;
@@ -420,7 +423,10 @@ export class Email {
     });
   }
 
-  /** Hand in a raw RFC 822 message the app already holds. */
+  /**
+   * Hand in a raw RFC 822 message the app already holds, of less than 16 MiB:
+   * Convex passes no more to a function.
+   */
   async receiveRaw(
     ctx: RunActionCtx,
     a: {
@@ -430,6 +436,11 @@ export class Email {
       verdicts?: Verdicts;
     },
   ): Promise<InboundId> {
+    if (a.mime.byteLength > MAX_RAW_BYTES) {
+      throw new Error(
+        `receiveRaw takes mail of less than 16 MiB; this one is ${a.mime.byteLength} bytes`,
+      );
+    }
     return await ctx.runAction(this.component.inbound.receiveRaw, {
       config: await this.config(),
       ...a,

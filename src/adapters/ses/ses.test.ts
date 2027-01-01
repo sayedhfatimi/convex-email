@@ -11,11 +11,14 @@ import ecCert from "../../../test/fixtures/ses/TEST-ONLY-ec-cert.pem?raw";
 import testCert from "../../../test/fixtures/ses/TEST-ONLY-sns-signing-cert.pem?raw";
 import testKey from "../../../test/fixtures/ses/TEST-ONLY-sns-signing-key.pem?raw";
 import type { OutboundPayload, SesCredentials } from "../../shared/types.js";
+import { createFakeKeep } from "../fake.js";
 import { getAdapter } from "../index.js";
 import { sesAdapter } from "./index.js";
 import { sendViaSes } from "./send.js";
 import { awsClient } from "./sigv4.js";
 import { resetSnsCertCacheForTesting } from "./sns.js";
+
+const keep = createFakeKeep();
 
 const creds: SesCredentials = {
   provider: "ses",
@@ -1069,7 +1072,7 @@ const notif = (key = "mail/abc", bucket = "my-inbound-bucket") => ({
 describe("fetchInbound", () => {
   test("GETs the object path-style, signed, and parses the MIME", async () => {
     fetchMock.mockResolvedValue(new Response(eml));
-    const parsed = await sesAdapter.fetchInbound(creds, notif());
+    const parsed = await sesAdapter.fetchInbound(creds, notif(), keep);
     expect(parsed.subject).toBe("Question");
     expect(parsed.text).toContain("Hello there");
     expect(parsed.messageId).toBe("<q1@example.net>");
@@ -1084,7 +1087,7 @@ describe("fetchInbound", () => {
 
   test("the object key is encoded per path segment", async () => {
     fetchMock.mockResolvedValue(new Response(eml));
-    await sesAdapter.fetchInbound(creds, notif("in box/a b+c?#%.eml"));
+    await sesAdapter.fetchInbound(creds, notif("in box/a b+c?#%.eml"), keep);
     expect((await lastRequest()).url).toBe(
       "https://s3.eu-west-1.amazonaws.com/my-inbound-bucket/in%20box/a%20b%2Bc%3F%23%25.eml",
     );
@@ -1093,9 +1096,9 @@ describe("fetchInbound", () => {
   test.each(["../other-bucket/x", "a/../b", "./x", "a//..", ""])(
     "key %j is refused",
     async (key) => {
-      await expect(sesAdapter.fetchInbound(creds, notif(key))).rejects.toThrow(
-        "invalid S3 object key",
-      );
+      await expect(
+        sesAdapter.fetchInbound(creds, notif(key), keep),
+      ).rejects.toThrow("invalid S3 object key");
       expect(fetchMock).not.toHaveBeenCalled();
     },
   );
@@ -1104,7 +1107,7 @@ describe("fetchInbound", () => {
     "bucket %j is refused",
     async (bucket) => {
       await expect(
-        sesAdapter.fetchInbound(creds, notif("k", bucket)),
+        sesAdapter.fetchInbound(creds, notif("k", bucket), keep),
       ).rejects.toThrow("invalid S3 bucket name");
       expect(fetchMock).not.toHaveBeenCalled();
     },
@@ -1117,7 +1120,7 @@ describe("fetchInbound", () => {
   ])("a bucket is refused with %s, with no fetch", async (_n, list) => {
     const { inboundBuckets: _drop, ...rest } = creds;
     const c = list === undefined ? rest : { ...rest, inboundBuckets: list };
-    await expect(sesAdapter.fetchInbound(c, notif())).rejects.toThrow(
+    await expect(sesAdapter.fetchInbound(c, notif(), keep)).rejects.toThrow(
       "S3 bucket is not an allowed inbound bucket",
     );
     expect(fetchMock).not.toHaveBeenCalled();
@@ -1125,7 +1128,7 @@ describe("fetchInbound", () => {
 
   test("an invalid region is refused", async () => {
     await expect(
-      sesAdapter.fetchInbound({ ...creds, region: "x/../y" }, notif()),
+      sesAdapter.fetchInbound({ ...creds, region: "x/../y" }, notif(), keep),
     ).rejects.toThrow("invalid SES region");
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -1133,10 +1136,10 @@ describe("fetchInbound", () => {
   test("a declared Content-Length over the cap fails without reading", async () => {
     fetchMock.mockResolvedValue(
       new Response("tiny", {
-        headers: { "content-length": String(11 * 1024 * 1024) },
+        headers: { "content-length": String(43 * 1024 * 1024) },
       }),
     );
-    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+    await expect(sesAdapter.fetchInbound(creds, notif(), keep)).rejects.toThrow(
       "SES inbound message exceeds the size limit",
     );
   });
@@ -1151,7 +1154,7 @@ describe("fetchInbound", () => {
     fetchMock.mockResolvedValue(
       new Response(body, { status: 302, headers: { location: "https://x" } }),
     );
-    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+    await expect(sesAdapter.fetchInbound(creds, notif(), keep)).rejects.toThrow(
       "SES inbound fetch was redirected",
     );
     expect(cancelled).toBe(true);
@@ -1165,7 +1168,7 @@ describe("fetchInbound", () => {
       },
     });
     fetchMock.mockResolvedValue(new Response(body));
-    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+    await expect(sesAdapter.fetchInbound(creds, notif(), keep)).rejects.toThrow(
       /^SES inbound fetch failed$/,
     );
   });
@@ -1184,18 +1187,61 @@ describe("fetchInbound", () => {
       },
     });
     fetchMock.mockResolvedValue(new Response(body));
-    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+    await expect(sesAdapter.fetchInbound(creds, notif(), keep)).rejects.toThrow(
       "SES inbound message exceeds the size limit",
     );
     expect(cancelled).toBe(true);
-    expect(pulls).toBeLessThan(40);
+    expect(pulls).toBeLessThan(50);
+  });
+
+  test("a mail over the limit for a whole one is read as it comes in", async () => {
+    const mail = [
+      "Subject: Large",
+      'Content-Type: multipart/mixed; boundary="b"',
+      "",
+      "--b",
+      "",
+      "Hello",
+      "--b",
+      "Content-Type: image/png",
+      "Content-Disposition: attachment; filename=a.png",
+      "Content-Transfer-Encoding: base64",
+      "",
+      "QUJD",
+      "--b--",
+      "",
+    ].join("\r\n");
+    const answer = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const ch of mail) {
+              controller.enqueue(new TextEncoder().encode(ch));
+            }
+            controller.close();
+          },
+        }),
+      );
+    fetchMock.mockImplementation(async () => answer());
+    const own = createFakeKeep({ maxWhole: mail.length - 1 });
+    const parsed = await sesAdapter.fetchInbound(creds, notif(), own);
+    expect(parsed).toMatchObject({ subject: "Large", text: "Hello" });
+    expect(parsed.attachments).toMatchObject([
+      { filename: "a.png", size: 3, stored: { storageId: "0", size: 3 } },
+    ]);
+    expect(own.files).toHaveLength(1);
+
+    const whole = createFakeKeep({ maxWhole: mail.length });
+    const same = await sesAdapter.fetchInbound(creds, notif(), whole);
+    expect(whole.files).toEqual([]);
+    expect(new TextDecoder().decode(same.attachments[0]?.content)).toBe("ABC");
   });
 
   test("a redirect is refused", async () => {
     fetchMock.mockResolvedValue(
       new Response(null, { status: 307, headers: { location: "https://x" } }),
     );
-    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+    await expect(sesAdapter.fetchInbound(creds, notif(), keep)).rejects.toThrow(
       "SES inbound fetch was redirected",
     );
   });
@@ -1204,7 +1250,7 @@ describe("fetchInbound", () => {
     fetchMock.mockResolvedValue(
       new Response(`<Error>${creds.secretAccessKey}</Error>`, { status: 403 }),
     );
-    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+    await expect(sesAdapter.fetchInbound(creds, notif(), keep)).rejects.toThrow(
       "SES inbound fetch failed (403)",
     );
   });
@@ -1217,7 +1263,7 @@ describe("fetchInbound", () => {
       },
     });
     fetchMock.mockResolvedValue(new Response(body, { status: 403 }));
-    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+    await expect(sesAdapter.fetchInbound(creds, notif(), keep)).rejects.toThrow(
       "SES inbound fetch failed (403)",
     );
     expect(cancelled).toBe(true);
@@ -1225,18 +1271,22 @@ describe("fetchInbound", () => {
 
   test("a network error is a fixed message", async () => {
     fetchMock.mockRejectedValue(new Error(creds.secretAccessKey));
-    await expect(sesAdapter.fetchInbound(creds, notif())).rejects.toThrow(
+    await expect(sesAdapter.fetchInbound(creds, notif(), keep)).rejects.toThrow(
       /^SES inbound fetch failed$/,
     );
   });
 
   test("a non-S3 notification is refused", async () => {
     await expect(
-      sesAdapter.fetchInbound(creds, {
-        providerId: "x",
-        recipients: [],
-        location: { kind: "resend", emailId: "e" },
-      }),
+      sesAdapter.fetchInbound(
+        creds,
+        {
+          providerId: "x",
+          recipients: [],
+          location: { kind: "resend", emailId: "e" },
+        },
+        keep,
+      ),
     ).rejects.toThrow("not an SES inbound notification");
   });
 });
@@ -1353,14 +1403,50 @@ describe("timeouts", () => {
   });
 
   test("S3 GetObject: 60 s, mapped to the fixed message", async () => {
-    const { controller, spy } = controllableTimeout();
-    hangingFetch();
-    const pending = sesAdapter.fetchInbound(creds, notif());
-    pending.catch(() => {});
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
-    controller.abort();
-    await expect(pending).rejects.toThrow(/^SES inbound fetch failed$/);
-    expect(spy).toHaveBeenCalledWith(60_000);
+    vi.useFakeTimers();
+    try {
+      hangingFetch();
+      const pending = sesAdapter.fetchInbound(creds, notif(), keep);
+      const failed = vi.fn();
+      pending.catch(failed);
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(failed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(pending).rejects.toThrow(/^SES inbound fetch failed$/);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("S3 GetObject of a large mail: 5 minutes more", async () => {
+    vi.useFakeTimers();
+    try {
+      let send: ReadableStreamDefaultController<Uint8Array> | undefined;
+      fetchMock.mockImplementation(async (request: Request) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            send = controller;
+            request.signal.addEventListener("abort", () =>
+              controller.error(new DOMException("aborted", "AbortError")),
+            );
+          },
+        });
+        return new Response(body);
+      });
+      const own = createFakeKeep({ maxWhole: 10 });
+      const pending = sesAdapter.fetchInbound(creds, notif(), own);
+      pending.catch(() => {});
+      await vi.waitFor(() => expect(send).toBeDefined());
+      send?.enqueue(new TextEncoder().encode(eml));
+      await vi.advanceTimersByTimeAsync(299_000);
+      send?.enqueue(new TextEncoder().encode("more\r\n"));
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(pending).rejects.toThrow(/^SES inbound fetch failed$/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("certificate fetch: 10 s, then throws (SNS retries)", async () => {

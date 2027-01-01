@@ -1013,8 +1013,12 @@ describe("delivery composes a forward's body", () => {
       ],
       ignored: 0,
     });
-    s.fake.fetchInbound = (creds, n) =>
-      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n);
+    s.fake.fetchInbound = (creds, n, keep) =>
+      resendAdapter.fetchInbound(
+        creds as unknown as ResendCredentials,
+        n,
+        keep,
+      );
     await s.t.action(makeFunctionReference<"action">("webhook:hit"), {
       config: s.config,
       provider: "resend",

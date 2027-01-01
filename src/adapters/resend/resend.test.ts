@@ -11,9 +11,12 @@ import receivingEmail from "../../../test/fixtures/resend/receiving-email.json";
 import receivingEmailBcc from "../../../test/fixtures/resend/receiving-email-bcc.json";
 import receivingEmailBccNoTo from "../../../test/fixtures/resend/receiving-email-bcc-no-to.json";
 import type { OutboundPayload } from "../../shared/types.js";
+import { createFakeKeep } from "../fake.js";
 import { getAdapter } from "../index.js";
 import { sesAdapter } from "../ses/index.js";
 import { resendAdapter } from "./index.js";
+
+const keep = createFakeKeep();
 
 const creds = {
   provider: "resend" as const,
@@ -667,7 +670,7 @@ describe("fetchInbound", () => {
       [cdnUrl("key")]: () => new Response("KEY"),
       [cdnUrl("sig")]: () => new Response("SIG!"),
     });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed).toMatchObject({
       messageId: "<abc123example@example.org>",
       inReplyTo:
@@ -724,7 +727,7 @@ describe("fetchInbound", () => {
         jsonResponse({ ...receivingAttachment, download_url: cdnUrl("png") }),
       [cdnUrl("png")]: () => new Response("x"),
     });
-    const [a] = (await resendAdapter.fetchInbound(creds, notification))
+    const [a] = (await resendAdapter.fetchInbound(creds, notification, keep))
       .attachments;
     expect(a).toMatchObject({
       contentId: "logo@example.org",
@@ -740,7 +743,7 @@ describe("fetchInbound", () => {
 
   test("the authentication block becomes provider verdicts", async () => {
     noAttachments();
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.verdicts).toEqual({
       spf: "pass",
       dkim: "pass",
@@ -757,23 +760,23 @@ describe("fetchInbound", () => {
       },
     });
     expect(
-      (await resendAdapter.fetchInbound(creds, notification)).verdicts,
+      (await resendAdapter.fetchInbound(creds, notification, keep)).verdicts,
     ).toEqual({ spf: "fail", dkim: "softfail" });
     noAttachments({ authentication: { spf: "banana" } });
     expect(
-      (await resendAdapter.fetchInbound(creds, notification)).verdicts,
+      (await resendAdapter.fetchInbound(creds, notification, keep)).verdicts,
     ).toBeUndefined();
     noAttachments({ authentication: undefined });
     expect(
-      (await resendAdapter.fetchInbound(creds, notification)).verdicts,
+      (await resendAdapter.fetchInbound(creds, notification, keep)).verdicts,
     ).toBeUndefined();
   });
 
   test("a JSON-quoted header date is unquoted and parsed", async () => {
     noAttachments();
-    expect((await resendAdapter.fetchInbound(creds, notification)).date).toBe(
-      Date.parse("2026-12-03T13:41:52.000Z"),
-    );
+    expect(
+      (await resendAdapter.fetchInbound(creds, notification, keep)).date,
+    ).toBe(Date.parse("2026-12-03T13:41:52.000Z"));
   });
 
   test("every In-Reply-To and References counts, when there are several", async () => {
@@ -784,7 +787,7 @@ describe("fetchInbound", () => {
         references: ["<c@x>", "=?utf-8?Q?=3Cd=40x=3E?="],
       },
     });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.inReplyTo).toBe("<a@x> <b@x>");
     expect(parsed.references).toEqual(["<c@x>", "<d@x>"]);
   });
@@ -793,15 +796,15 @@ describe("fetchInbound", () => {
     noAttachments({
       headers: { ...receivingEmail.headers, date: "not a date" },
     });
-    expect((await resendAdapter.fetchInbound(creds, notification)).date).toBe(
-      Date.parse(receivingEmail.created_at),
-    );
+    expect(
+      (await resendAdapter.fetchInbound(creds, notification, keep)).date,
+    ).toBe(Date.parse(receivingEmail.created_at));
   });
 
   test("the display name comes from the From header when it names the same address", async () => {
     noAttachments();
     expect(
-      (await resendAdapter.fetchInbound(creds, notification)).from,
+      (await resendAdapter.fetchInbound(creds, notification, keep)).from,
     ).toEqual({ address: "sender@example.org", name: "Example Sender" });
     noAttachments({
       headers: {
@@ -810,7 +813,7 @@ describe("fetchInbound", () => {
       },
     });
     expect(
-      (await resendAdapter.fetchInbound(creds, notification)).from,
+      (await resendAdapter.fetchInbound(creds, notification, keep)).from,
     ).toEqual({ address: "sender@example.org" });
     noAttachments({
       headers: {
@@ -819,13 +822,13 @@ describe("fetchInbound", () => {
       },
     });
     expect(
-      (await resendAdapter.fetchInbound(creds, notification)).from.name,
+      (await resendAdapter.fetchInbound(creds, notification, keep)).from.name,
     ).toBe("Example Sender");
   });
 
   test("Bcc'd mail keeps the visible To and Cc from the headers, not the delivery recipient", async () => {
     route({ [EMAIL_URL]: () => jsonResponse(receivingEmailBcc) });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.to).toEqual([
       { address: "recipient@example.org", name: "Visible Recipient" },
     ]);
@@ -840,9 +843,9 @@ describe("fetchInbound", () => {
       to: ["bcc-probe@resend-test.convex-email.dev"],
       headers: { ...receivingEmail.headers, to: "undisclosed-recipients:;" },
     });
-    expect((await resendAdapter.fetchInbound(creds, notification)).to).toEqual(
-      [],
-    );
+    expect(
+      (await resendAdapter.fetchInbound(creds, notification, keep)).to,
+    ).toEqual([]);
   });
 
   test("Bcc'd mail with no To or Cc header stores them empty, not the delivery recipient", async () => {
@@ -853,7 +856,7 @@ describe("fetchInbound", () => {
           cc: ["bcc-probe@resend-test.convex-email.dev"],
         }),
     });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.to).toEqual([]);
     expect(parsed.cc).toEqual([]);
   });
@@ -864,14 +867,14 @@ describe("fetchInbound", () => {
       headers: withoutTo,
       cc: ["fallback-cc@example.org"],
     });
-    let parsed = await resendAdapter.fetchInbound(creds, notification);
+    let parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.to).toEqual([]);
     expect(parsed.cc).toEqual([]);
     noAttachments({
       headers: { ...receivingEmail.headers, to: "not an address", cc: "" },
       cc: ["fallback-cc@example.org"],
     });
-    parsed = await resendAdapter.fetchInbound(creds, notification);
+    parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.to).toEqual([]);
     expect(parsed.cc).toEqual([]);
   });
@@ -879,7 +882,11 @@ describe("fetchInbound", () => {
   test("To and Cc fall back to the payload only when Resend returns no headers", async () => {
     for (const headers of [undefined, {}, []]) {
       noAttachments({ headers, cc: ["fallback-cc@example.org"] });
-      const parsed = await resendAdapter.fetchInbound(creds, notification);
+      const parsed = await resendAdapter.fetchInbound(
+        creds,
+        notification,
+        keep,
+      );
       expect(parsed.to).toEqual([
         { address: "probe@resend-test.convex-email.dev" },
       ]);
@@ -900,7 +907,9 @@ describe("fetchInbound", () => {
           ],
         }),
     });
-    expect((await resendAdapter.fetchInbound(creds, notification)).to).toEqual([
+    expect(
+      (await resendAdapter.fetchInbound(creds, notification, keep)).to,
+    ).toEqual([
       { address: "j@example.org", name: "J\u00fcrgen" },
       { address: "a@example.org" },
       { address: "b@example.org", name: "B" },
@@ -918,7 +927,7 @@ describe("fetchInbound", () => {
             headers: [{ name: "Message-ID", value: "<arr@example.org>" }],
           }),
     });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.messageId).toBe("<arr@example.org>");
   });
 
@@ -937,7 +946,7 @@ describe("fetchInbound", () => {
         }),
     });
     await expect(
-      resendAdapter.fetchInbound(creds, notification),
+      resendAdapter.fetchInbound(creds, notification, keep),
     ).rejects.toThrow("Resend attachment download url is not https");
   });
 
@@ -969,7 +978,7 @@ describe("fetchInbound", () => {
         }),
     });
     await expect(
-      resendAdapter.fetchInbound(creds, notification),
+      resendAdapter.fetchInbound(creds, notification, keep),
     ).rejects.toThrow("Resend attachment download was redirected");
     const init = fetchMock.mock.calls.find(
       ([u]) => u === cdn("a1"),
@@ -999,17 +1008,17 @@ describe("fetchInbound", () => {
     };
     route({ ...base, [cdn("a1")]: redirect.res });
     await expect(
-      resendAdapter.fetchInbound(creds, notification),
+      resendAdapter.fetchInbound(creds, notification, keep),
     ).rejects.toThrow("Resend attachment download was redirected");
     expect(redirect.state.cancelled).toBe(true);
     route({ ...base, [cdn("a1")]: failed.res });
     await expect(
-      resendAdapter.fetchInbound(creds, notification),
+      resendAdapter.fetchInbound(creds, notification, keep),
     ).rejects.toThrow("Resend attachment download failed (500)");
     expect(failed.state.cancelled).toBe(true);
     route({ [EMAIL_URL]: receiving.res });
     await expect(
-      resendAdapter.fetchInbound(creds, notification),
+      resendAdapter.fetchInbound(creds, notification, keep),
     ).rejects.toThrow("Resend receiving fetch failed (500)");
     expect(receiving.state.cancelled).toBe(true);
   });
@@ -1028,14 +1037,14 @@ describe("fetchInbound", () => {
       [cdn("a1")]: () => new Response(body),
     });
     await expect(
-      resendAdapter.fetchInbound(creds, notification),
+      resendAdapter.fetchInbound(creds, notification, keep),
     ).rejects.toThrow(/^Resend attachment download failed$/);
   });
 
   test("a receiving body that is not JSON throws a fixed message", async () => {
     route({ [EMAIL_URL]: () => new Response("<html>", { status: 200 }) });
     await expect(
-      resendAdapter.fetchInbound(creds, notification),
+      resendAdapter.fetchInbound(creds, notification, keep),
     ).rejects.toThrow(/^Resend receiving fetch failed$/);
   });
 
@@ -1065,7 +1074,11 @@ describe("fetchInbound", () => {
           }),
         [cdn("a1")]: () => new Response("x"),
       });
-      const parsed = await resendAdapter.fetchInbound(creds, notification);
+      const parsed = await resendAdapter.fetchInbound(
+        creds,
+        notification,
+        keep,
+      );
       expect(parsed.attachments).toHaveLength(1);
       expect(parsed.truncated).toBeUndefined();
     },
@@ -1082,7 +1095,7 @@ describe("fetchInbound", () => {
       handlers[cdn(id)] = () => new Response("x");
     }
     route(handlers);
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.attachments).toHaveLength(100);
     expect(parsed.truncated).toBe(true);
   });
@@ -1093,14 +1106,14 @@ describe("fetchInbound", () => {
         () =>
           jsonResponse(
             emailWith([
-              { id: "big", size: 31 * MiB },
+              { id: "big", size: 43 * MiB },
               { id: "ok", size: 1 },
             ]),
           ),
       [attUrl("ok")]: meta("ok"),
       [cdn("ok")]: () => new Response("x"),
     });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.attachments.map((a) => a.filename)).toEqual(["ok.bin"]);
     expect(parsed.truncated).toBe(true);
     expect(fetchMock.mock.calls.some(([u]) => u === cdn("big"))).toBe(false);
@@ -1111,10 +1124,10 @@ describe("fetchInbound", () => {
       [EMAIL_URL]: () =>
         jsonResponse({
           ...receivingEmail,
-          attachments: [{ ...receivingEmail.attachments[0], size: "32505856" }],
+          attachments: [{ ...receivingEmail.attachments[0], size: "45088768" }],
         }),
     });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.attachments).toEqual([]);
     expect(parsed.truncated).toBe(true);
     expect(fetchMock.mock.calls.map(([u]) => u)).toEqual([EMAIL_URL]);
@@ -1130,11 +1143,11 @@ describe("fetchInbound", () => {
       [`${EMAIL_URL}/attachments/${receivingEmail.attachments[0]?.id}`]: () =>
         jsonResponse({
           ...receivingAttachment,
-          size: "32505856",
+          size: "45088768",
           download_url: cdnUrl("big"),
         }),
     });
-    const again = await resendAdapter.fetchInbound(creds, notification);
+    const again = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(again.attachments).toEqual([]);
     expect(again.truncated).toBe(true);
     expect(fetchMock.mock.calls.some(([u]) => u === cdnUrl("big"))).toBe(false);
@@ -1146,9 +1159,9 @@ describe("fetchInbound", () => {
         () => jsonResponse(emailWith([{ id: "cl" }])),
       [attUrl("cl")]: meta("cl"),
       [cdn("cl")]: () =>
-        new Response("x", { headers: { "content-length": String(31 * MiB) } }),
+        new Response("x", { headers: { "content-length": String(43 * MiB) } }),
     });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.attachments).toEqual([]);
     expect(parsed.truncated).toBe(true);
   });
@@ -1168,10 +1181,10 @@ describe("fetchInbound", () => {
       [attUrl("s")]: meta("s"),
       [cdn("s")]: () => new Response(stream),
     });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.attachments).toEqual([]);
     expect(parsed.truncated).toBe(true);
-    expect(pulled).toBeLessThan(40);
+    expect(pulled).toBeLessThan(50);
   });
 
   test("skips attachments once the message total would pass the cap", async () => {
@@ -1179,16 +1192,48 @@ describe("fetchInbound", () => {
       "https://api.resend.com/emails/receiving/7f80fedd-dca4-4a01-a8c2-565f10d6cfc4":
         () =>
           jsonResponse(
-            emailWith(["a", "b", "c"].map((id) => ({ id, size: 6 * MiB }))),
+            emailWith([
+              { id: "a", size: 6 * MiB },
+              { id: "b", size: 37 * MiB },
+            ]),
           ),
+      [attUrl("a")]: meta("a"),
+      [cdn("a")]: () => new Response(new Uint8Array(6 * MiB)),
+    });
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
+    expect(parsed.attachments.map((a) => a.filename)).toEqual(["a.bin"]);
+    expect(parsed.truncated).toBe(true);
+  });
+
+  test("stores attachments by themselves once 10 MiB are in memory", async () => {
+    route({
+      [EMAIL_URL]: () =>
+        jsonResponse(
+          emailWith(["a", "b", "c"].map((id) => ({ id, size: 6 * MiB }))),
+        ),
       [attUrl("a")]: meta("a"),
       [cdn("a")]: () => new Response(new Uint8Array(6 * MiB)),
       [attUrl("b")]: meta("b"),
       [cdn("b")]: () => new Response(new Uint8Array(6 * MiB)),
+      [attUrl("c")]: meta("c"),
+      [cdn("c")]: () => new Response("small"),
     });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
-    expect(parsed.attachments.map((a) => a.filename)).toEqual(["a.bin"]);
-    expect(parsed.truncated).toBe(true);
+    const own = createFakeKeep();
+    const parsed = await resendAdapter.fetchInbound(creds, notification, own);
+    expect(
+      parsed.attachments.map((a) => [
+        a.filename,
+        a.size,
+        a.content.byteLength,
+        a.stored?.size,
+      ]),
+    ).toEqual([
+      ["a.bin", 6 * MiB, 6 * MiB, undefined],
+      ["b.bin", 6 * MiB, 0, 6 * MiB],
+      ["c.bin", 5, 5, undefined],
+    ]);
+    expect(own.files.map((f) => f.type)).toEqual(["application/octet-stream"]);
+    expect(parsed.truncated).toBeUndefined();
   });
 
   /**
@@ -1225,7 +1270,7 @@ describe("fetchInbound", () => {
 
   // The error message, or "resolved": a huge parsed result is never printed.
   const outcome = () =>
-    resendAdapter.fetchInbound(creds, notification).then(
+    resendAdapter.fetchInbound(creds, notification, keep).then(
       () => "resolved",
       (e: Error) => e.message,
     );
@@ -1252,7 +1297,7 @@ describe("fetchInbound", () => {
   test("a receiving body just under 10 MiB is read in full", async () => {
     const ok = streamedEmail(9);
     route({ [EMAIL_URL]: () => ok.response });
-    const parsed = await resendAdapter.fetchInbound(creds, notification);
+    const parsed = await resendAdapter.fetchInbound(creds, notification, keep);
     expect(parsed.html?.length).toBe(9 * MiB);
     expect(parsed.subject).toBe(receivingEmail.subject);
   });
@@ -1263,7 +1308,7 @@ describe("fetchInbound", () => {
         () => jsonResponse({ ...receivingEmail, attachments: [] }),
     });
     expect(
-      (await resendAdapter.fetchInbound(creds, notification)).truncated,
+      (await resendAdapter.fetchInbound(creds, notification, keep)).truncated,
     ).toBeUndefined();
   });
 
@@ -1273,7 +1318,7 @@ describe("fetchInbound", () => {
         () => jsonResponse({ message: "nope" }, 404),
     });
     const err = await resendAdapter
-      .fetchInbound(creds, notification)
+      .fetchInbound(creds, notification, keep)
       .catch((e: Error) => e);
     expect((err as Error).message).toBe("Resend receiving fetch failed (404)");
   });
@@ -1316,14 +1361,18 @@ describe("timeouts", () => {
   test("receiving API fetch: 30 s, fixed message", async () => {
     const { controller, spy } = hang();
     const pending = resendAdapter
-      .fetchInbound(creds, {
-        providerId: "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
-        recipients: [],
-        location: {
-          kind: "resend",
-          emailId: "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
+      .fetchInbound(
+        creds,
+        {
+          providerId: "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
+          recipients: [],
+          location: {
+            kind: "resend",
+            emailId: "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
+          },
         },
-      })
+        keep,
+      )
       .catch((e: Error) => e);
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
     controller.abort();
@@ -1353,14 +1402,18 @@ describe("timeouts", () => {
             }),
     );
     const pending = resendAdapter
-      .fetchInbound(creds, {
-        providerId: "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
-        recipients: [],
-        location: {
-          kind: "resend",
-          emailId: "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
+      .fetchInbound(
+        creds,
+        {
+          providerId: "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
+          recipients: [],
+          location: {
+            kind: "resend",
+            emailId: "7f80fedd-dca4-4a01-a8c2-565f10d6cfc4",
+          },
         },
-      })
+        keep,
+      )
       .catch((e: Error) => e);
     await vi.waitFor(() =>
       expect(
