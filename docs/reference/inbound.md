@@ -238,6 +238,32 @@ export const receiveFromRouter = internalAction({
 
 **See also:** [`onInbound`](hooks.md#oninbound), [`InboundForApp`](types.md#inboundforapp), [`listUnhandled`](#listunhandled).
 
+## `readMessageIds`
+
+```ts
+readMessageIds(headers: { name: string; value: string }[]): { mailId?: string; citedIds?: string[]; citedIdsCut?: true };
+```
+
+Read a mail's own Message-ID and the ids it cites from its headers, as the component does for the `mailId`, `citedIds` and `citedIdsCut` of [`InboundForApp`](types.md#inboundforapp). Use it for mail that your app stored before it got those fields. It is a plain function that the package exports, not a method of `Email`: it takes no `ctx`, and runs in a query or a mutation too.
+
+**Parameters:**
+
+- `headers` (`{ name: string; value: string }[]`), required. The mail's headers, such as the `headers` of an `onInbound` message. It reads `Message-ID`, `In-Reply-To` and `References`, and the people in `From`, `To`, `Cc` and `Reply-To`, whose addresses are no ids in an `In-Reply-To` that says more. If all you kept is one id, pass it as a header: `readMessageIds([{ name: "Message-ID", value: id }]).mailId` is the form to compare it in. That works for the `rfcMessageId` of [`get`](sending.md#get) as well.
+
+**Returns:** an object with what there is to say:
+
+- `mailId` (`string`), optional: absent when there is no `Message-ID`, or one over 512 bytes. In the hook, such a mail has the id that it is stored under.
+- `citedIds` (`string[]`), optional: each id once, nearest first. Absent when there are none.
+- `citedIdsCut` (`true`), optional: ids were left out by the limits, or a header has 8 KiB or more, so that it may have been cut when it was stored.
+
+**Behaviour:**
+
+- The `headers` of an `onInbound` message are cut to fit its limits, and `truncated` is set then. The hook's own fields are read before that, so prefer them where you have them.
+
+**Since:** 0.3.0.
+
+**See also:** [What a mail answers](../inbound.md), [`InboundForApp`](types.md#inboundforapp).
+
 ## Attachment downloads
 
 [`attachmentUrl`](sending.md#attachmenturl) has one entry, on the Sending page. It takes the id of an inbound or an outbound attachment, from the `attachments` of a [`MessageView`](types.md#messageview) or of an `onInbound` message.

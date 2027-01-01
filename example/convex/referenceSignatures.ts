@@ -5,6 +5,7 @@ import type {
   PaginationOptions,
   PublicHttpAction,
 } from "convex/server";
+import type * as client from "../../src/client/index.js";
 import type {
   AttachmentId,
   CredentialPurpose,
@@ -105,6 +106,12 @@ interface InboundFetchRateOption {
   inboundFetchRate?: { resend?: FetchRate | false; ses?: FetchRate | false };
 }
 
+// biome-ignore format: documented signatures are copied verbatim into docs/reference
+interface Functions {
+  readMessageIds(headers: { name: string; value: string }[]): { mailId?: string; citedIds?: string[]; citedIdsCut?: true };
+  isRefusedFile(filename: string, provider: ProviderName): boolean;
+}
+
 type Rest<F> = F extends (ctx: never, ...rest: infer R) => unknown ? R : never;
 type Ret<F> = F extends (...args: never[]) => infer R ? R : never;
 type HasCtx<F> = Parameters<
@@ -175,6 +182,14 @@ export type _inboundFetchRate = Expect<
     InboundFetchRateOption["inboundFetchRate"],
     EmailOptions["inboundFetchRate"]
   >
+>;
+export type _functions = Expect<
+  AllTrue<{
+    [K in keyof Functions]: Equals<
+      [Parameters<Functions[K]>, ReturnType<Functions[K]>],
+      [Parameters<(typeof client)[K]>, ReturnType<(typeof client)[K]>]
+    >;
+  }>
 >;
 /**
  * The client spreads its args into the component call, so a stale generated

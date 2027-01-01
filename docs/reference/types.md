@@ -302,6 +302,53 @@ export type InboundForApp = {
     tags: Record<string, string>;
     senderWasRecipient: boolean;
   };
+  /**
+   * The mail's own Message-ID, in the one form in which `citedIds` has ids too:
+   * `<…>`, without white space, comments or encoding, however a mail program
+   * wrote it. So to tell whether a mail cites another, compare the strings, or
+   * hashes of them. A mail without one, or with one over 512 bytes, has the id it
+   * is stored under, which your own answers to it cite. Absent only in a call
+   * that an earlier version queued.
+   */
+  mailId?: string;
+  /**
+   * One string for each mail, the same for every delivery of it in a tenant: a
+   * hash of all that is compared to tell whether two messages are the same mail,
+   * without the verdicts. So a forged copy word for word has the same key: look
+   * at `verdicts` too. Where the component can't tell, the key is this message's
+   * own. Absent only in a call that an earlier version queued.
+   */
+  mailKey?: string;
+  /**
+   * Every id in the mail's In-Reply-To and References, in the form of `mailId`,
+   * each once, nearest first: In-Reply-To before References, each from its end.
+   * Anyone can cite any id, so this says nothing about who wrote the mail.
+   * Absent when there are none.
+   */
+  citedIds?: string[];
+  /**
+   * Set when ids were left out of `citedIds`: only the last 10 of In-Reply-To
+   * and the last 50 of References are kept, and none over 512 bytes. Never set
+   * for mail stored before 0.3.0.
+   */
+  citedIdsCut?: true;
+  /**
+   * Your own sent messages among `citedIds`, in this message's tenant, nearest
+   * first. `parent` is one of them when there is one; the others can be in other
+   * threads, so look at `threadId`. As in `parent`, don't trust `tags` unless
+   * `senderWasRecipient` is true. Absent when there are none.
+   */
+  citedSent?: {
+    messageId: string;
+    threadId: string;
+    tags: Record<string, string>;
+    senderWasRecipient: boolean;
+  }[];
+  /**
+   * Set when `citedSent` may not be complete, because the limit on what is read
+   * or handed over for one mail was reached.
+   */
+  citedSentCut?: true;
   headers: { name: string; value: string }[];
 };
 ```
@@ -310,9 +357,9 @@ export type InboundForApp = {
 
 What your `onInbound` handler receives for each stored inbound message. Declare the handler's `args` as [`vInboundForApp`](#vinboundforapp).
 
-**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies` and `malformedHeaders` since 0.3.0.
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies`, `malformedHeaders`, `mailId`, `mailKey`, `citedIds`, `citedIdsCut`, `citedSent` and `citedSentCut` since 0.3.0.
 
-**See also:** [`onInbound`](hooks.md#oninbound), [`vInboundForApp`](#vinboundforapp), [`Verdicts`](#verdicts).
+**See also:** [`onInbound`](hooks.md#oninbound), [`vInboundForApp`](#vinboundforapp), [`Verdicts`](#verdicts), [`readMessageIds`](inbound.md#readmessageids).
 
 ## `EventForApp`
 
@@ -525,7 +572,7 @@ The id of an inbound row, as a string. Returned by [`receiveRaw`](inbound.md#rec
 
 A Convex validator (`v.object`) with exactly the fields of [`InboundForApp`](#inboundforapp). Use it as the `args` of your `onInbound` mutation.
 
-**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies` and `malformedHeaders` since 0.3.0.
+**Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies`, `malformedHeaders`, `mailId`, `mailKey`, `citedIds`, `citedIdsCut`, `citedSent` and `citedSentCut` since 0.3.0.
 
 **See also:** [`InboundForApp`](#inboundforapp), [`onInbound`](hooks.md#oninbound).
 
