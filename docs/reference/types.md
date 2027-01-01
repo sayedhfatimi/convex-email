@@ -245,9 +245,10 @@ export type InboundForApp = {
   deliveredTo?: string[];
   /**
    * The `messageId`s of the other stored messages that are this same mail,
-   * delivered to other addresses in deliveries of their own (same tenant,
-   * Message-ID, sender and content), oldest first, at most 50. Absent when
-   * there are none. Read in the transaction of the `onInbound` call.
+   * delivered in deliveries of their own, oldest first, at most 50. One that
+   * is verified worse than this message, or differs in anything an app goes
+   * by (its Reply-To, say), isn't listed. Absent when there are none. Read in
+   * the transaction of the `onInbound` call.
    */
   copies?: string[];
   subject: string;
