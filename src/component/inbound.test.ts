@@ -2799,7 +2799,8 @@ describe("what a mail answers", () => {
     s.setMail(mail({ references: ids }));
     await s.notify(note());
     const m = last();
-    expect(m.citedIds).toEqual(ids.slice(1).reverse());
+    // The first names the mail that the thread began with.
+    expect(m.citedIds).toEqual([...ids.slice(2).reverse(), "<r0@x>"]);
     expect([m.citedIdsCut, m.truncated]).toEqual([true, true]);
     const [row] = await s.rows();
     await s.t.action(s.email.inbound.retry, { id: row?._id } as never);
@@ -2811,6 +2812,23 @@ describe("what a mail answers", () => {
     await s.notify(note("in2"));
     expect(last().truncated).toBe(true);
     expect(last().citedIdsCut).toBeUndefined();
+  });
+
+  test("the first of very many is one of yours, but not what the mail is filed by", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage();
+    const [ours] = await s.messages();
+    const ids = Array.from({ length: 80 }, (_, i) => `<r${i}@x>`);
+    const references = [String(ours?.rfcMessageId), ...ids];
+    s.setMail(mail({ references }));
+    await s.notify(note("in1"));
+    const first = last();
+    expect(first.citedSent?.map((m) => m.messageId)).toEqual([ours?._id]);
+    expect(first.threadId).toBe("<r30@x>");
+    // Another delivery of it is the same mail.
+    await s.notify(note("in2", { recipients: ["other@example.com"] }));
+    expect(receivedInbound).toHaveLength(2);
+    expect(last().mailKey).toBe(first.mailKey);
   });
 
   /** Stores `count` messages like `m`, in the component's own table. */
@@ -3086,7 +3104,7 @@ describe("hostile Message-IDs", () => {
     expect(msg?.rfcMessageId).toBe("<x>");
     expect(msg?.inReplyTo).toBe("<x>");
     expect(msg?.truncated).toBe(true);
-    // Only the last 50 references are looked at; the hostile one is dropped.
+    // Only the first and the last 49 are looked at; the hostile one is dropped.
     expect(msg?.references).toHaveLength(49);
     expect(msg?.references.at(-1)).toBe("<last@x>");
   });

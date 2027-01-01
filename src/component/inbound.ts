@@ -21,6 +21,7 @@ import {
   idsForApp,
   MAX_HEADER_VALUE,
   MAX_ID,
+  MAX_REFERENCES,
   mayBeCut,
   nearestFirst,
   plainId,
@@ -256,6 +257,11 @@ function bound(parsed: ParsedInbound) {
     truncated,
     malformedHeaders: parsed.malformedHeaders === true || hidesFrom,
     ...ids,
+    // A mail that answers nothing we have is filed under this one.
+    thread: readIds({
+      references: parsed.references.slice(-MAX_REFERENCES),
+      people: [],
+    }).references[0],
     from,
     to,
     cc,
@@ -696,6 +702,7 @@ export const process = internalAction({
         inReplyTo: b.inReplyTo,
         references: b.references,
         ...(b.citedIdsCut ? { citedIdsCut: true as const } : {}),
+        thread: b.thread,
         from: b.from,
         to: b.to,
         cc: b.cc,
@@ -1557,6 +1564,7 @@ export const commit = internalMutation({
     inReplyTo: v.optional(v.string()),
     references: v.array(v.string()),
     citedIdsCut: v.optional(v.literal(true)),
+    thread: v.optional(v.string()),
     from: vAddr,
     to: v.array(vAddr),
     cc: v.array(vAddr),
@@ -1682,7 +1690,7 @@ export const commit = internalMutation({
       ));
     const threadId =
       thread?.threadId ??
-      args.references[0] ??
+      args.thread ??
       messageIds(args.inReplyTo ?? "").at(-1) ??
       rfcMessageId;
 

@@ -155,7 +155,7 @@ describe("readMessageIds", () => {
     }
   });
 
-  it("keeps the last 50 and 10, and says that it left some out", () => {
+  it("keeps the last 10, and the first and the last 49, and says that it left some out", () => {
     const ids = (n: number, of: string) =>
       Array.from({ length: n }, (_, i) => `<${of}${i}@x>`);
     const read = (answered: number, refs: number) =>
@@ -169,7 +169,14 @@ describe("readMessageIds", () => {
     expect(read(10, 51).citedIdsCut).toBe(true);
     expect(read(10, 51).citedIds).toEqual([
       ...ids(10, "a").reverse(),
-      ...ids(51, "r").slice(1).reverse(),
+      ...ids(51, "r").slice(2).reverse(),
+      "<r0@x>",
+    ]);
+    const references = ids(200, "r");
+    // As they were written.
+    expect(readIds({ references, people: [] }).references).toEqual([
+      "<r0@x>",
+      ...references.slice(-49),
     ]);
   });
 

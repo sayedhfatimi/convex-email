@@ -349,8 +349,8 @@ export type InboundForApp = {
   citedIds?: string[];
   /**
    * Set when ids were left out of `citedIds`: only the last 10 of In-Reply-To
-   * and the last 50 of References are kept, and none over 512 bytes. Never set
-   * for mail stored before 0.3.0.
+   * and the first and the last 49 of References are kept, and none over 512 bytes.
+   * Never set for mail stored before 0.3.0.
    */
   citedIdsCut?: true;
   /**
