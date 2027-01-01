@@ -2764,6 +2764,56 @@ describe("text derived from HTML-only mail", () => {
     }
   });
 
+  test.each([
+    ["zero-width characters", "\u200b\u200c\u200d\u2060\ufeff"],
+    ["soft hyphens", "\u00ad \u00ad\r\n"],
+    ["variation selectors", "\ufe0f\ufe00\u{e0100}\u180b"],
+    ["direction marks", "\u200e\u200f\u061c\u202e\u2066\u2069"],
+    ["blanks", "\u00a0\u2003\u3000\u2028\u2029\u0085\u2800\u3164\u115f"],
+    ["control characters", "\u0000\u0007\t"],
+    ["a preheader's padding", "\u034f\u200c\u00a0".repeat(200)],
+  ])(
+    "a text part with nothing that shows counts as absent: %s",
+    async (_, blank) => {
+      const s = await setup({ onInbound: true });
+      const html =
+        '<head><title>TITLE</title></head><div style="display:none">HIDDEN</div><p>from html</p>';
+      s.setMail(mail({ text: blank, html }));
+      await s.notify(note());
+      expect(last().text).toBe("from html");
+      expect(last().textFromHtml).toBe(true);
+    },
+  );
+
+  test.each([
+    ["an emoji of several characters", "\u200b\u2764\ufe0f\u200d\u{1f525}"],
+    ["one character", "\u200b.\u200b"],
+    ["a letter that reads from right to left", "\u200f\u05d0"],
+  ])("a text part with %s is kept as it came", async (_, text) => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ text, html: "<p>from html</p>" }));
+    await s.notify(note());
+    expect(last().text).toBe(text);
+    expect(last()).not.toHaveProperty("textFromHtml");
+  });
+
+  test.each([
+    ["an image", '<img src="https://t.example/p.gif" alt="logo">'],
+    ["a hidden part and a title", "<title>T</title><p hidden>HIDDEN</p>"],
+    ["direction marks", "<p>\u200e\u202e</p>"],
+    ["a blank pattern", "<p>\u2800</p>"],
+  ])("HTML that shows nothing leaves the text part: %s", async (_, html) => {
+    for (const text of ["\u200b\n", undefined]) {
+      resetScript();
+      const s = await setup({ onInbound: true });
+      s.setMail(mail({ text, html }));
+      await s.notify(note());
+      expect(last().text).toBe(text);
+      expect(last()).not.toHaveProperty("textFromHtml");
+      vi.useRealTimers();
+    }
+  });
+
   test("neither part: text stays absent", async () => {
     const s = await setup({ onInbound: true });
     s.setMail(mail({ text: undefined, html: undefined }));

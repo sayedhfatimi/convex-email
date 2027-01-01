@@ -152,6 +152,36 @@ describe("htmlToText", () => {
     LINEAR_TIMEOUT,
   );
 
+  const MAX = 2 * 1024 * 1024;
+  const fill = (unit: string, size = MAX) =>
+    unit.repeat(Math.floor(size / unit.length));
+  const halves = (a: string, b: string) => fill(a, MAX / 2) + fill(b, MAX / 2);
+
+  // 2 MiB is the most that is read of a mail.
+  it.each([
+    ["tags never closed", fill("<i> ")],
+    ["blocks never closed", fill("<div>")],
+    ["cells never closed", fill("<table><tr><td>")],
+    ["tags closed in turn", halves("<i>", "</i>")],
+    ["closing tags of no element", halves("<i>", "</b>")],
+    ["closing tags of no paragraph", halves("<i>", "</p>")],
+    ["hidden parts never closed", fill("<b hidden>")],
+    ["closing tags in a hidden part", halves("<svg>", "</i>")],
+    ["forms", halves("<i>", "<form>")],
+    ["links never closed", fill('<a href="https://x.example/">')],
+    ["attributes", `<a ${fill("a ")}>`],
+    ["comments", fill("<!--")],
+    ["entities", fill("&a")],
+  ])(
+    "reads 2 MiB of %s in linear time",
+    (_name, html) => {
+      const started = performance.now();
+      expect(htmlToText(`<p>before</p>${html}`)).toMatch(/^before/);
+      expect(performance.now() - started).toBeLessThan(LINEAR_MS);
+    },
+    LINEAR_TIMEOUT,
+  );
+
   it("handles an anchor opened inside an anchor (the parser closes the first)", () => {
     expect(
       htmlToText(
