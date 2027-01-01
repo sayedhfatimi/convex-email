@@ -403,6 +403,7 @@ describe("cleanup.run", () => {
     vi.advanceTimersByTime(2 * DAY);
     // The one stored file is the inbound message's body.
     expect(await cleanup(DAY)).toEqual({ removed: 1, more: true });
+    expect(await cleanup(DAY)).toEqual({ removed: 0, more: true });
     expect(await cleanup(DAY)).toEqual({ removed: 0, more: false });
   });
 
@@ -1369,6 +1370,148 @@ describe("cleanup.run", () => {
         expect(await rows(inComponent, "messages")).toHaveLength(0);
         // Well past any share: most of what the call could do.
         expect(await orphans(inComponent)).toBeLessThan(500);
+      });
+
+      describe("what one call does, however much is due", () => {
+        /** One call from a mutation that says which reads it made in all. */
+        const counted = (
+          { t, email }: Awaited<ReturnType<typeof setup>>,
+          args: { purge?: boolean; orphanedEventsOlderThanMs?: number } = {},
+        ) =>
+          t.run(async (ctx) => {
+            const { more } = await ctx.runMutation(email.cleanup.run, {
+              olderThanMs: DAY,
+              ...args,
+            });
+            const used = await ctx.meta.getTransactionMetrics();
+            return { more, lookups: used.databaseQueries.used };
+          });
+        const insertMany = (
+          inComponent: InComponentFn,
+          count: number,
+          one: (ctx: Ctx, i: number) => Promise<unknown>,
+        ) =>
+          inComponent(async (ctx) => {
+            for (let i = 0; i < count; i++) await one(ctx, i);
+          });
+
+        test.each([[false], [true]])(
+          "at most 200 messages, each list read once (purge: %s)",
+          async (purge) => {
+            const s = await setup();
+            await insertMany(s.inComponent, 450, (ctx, i) =>
+              insertMessage(ctx, { status: i % 2 ? "sent" : "delivered" }),
+            );
+            vi.advanceTimersByTime(2 * DAY);
+            const due = async () =>
+              (await rows(s.inComponent, "messages")).filter(
+                (m) => m.bodiesPurgedAt === undefined,
+              ).length;
+            for (const left of [250, 50, 0]) {
+              const { more, lookups } = await counted(s, { purge });
+              expect(await due()).toBe(left);
+              expect(more).toBe(left > 0);
+              // For each message its attachments, and its events in a purge,
+              // which can come to it twice. Then one for each list of messages.
+              // Looking for each next message would be one more for each.
+              expect(lookups).toBeLessThan((purge ? 3 : 1) * 200 + 30);
+            }
+            expect(await rows(s.inComponent, "messages")).toHaveLength(
+              purge ? 0 : 450,
+            );
+          },
+        );
+
+        test.each([[false], [true]])(
+          "at most 200 received messages (purge: %s)",
+          async (purge) => {
+            const s = await setup();
+            await insertMany(s.inComponent, 250, (ctx) =>
+              ctx.db.insert("inbound", { provider: "raw", state: "handled" }),
+            );
+            vi.advanceTimersByTime(2 * DAY);
+            for (const left of [50, 0]) {
+              const { more, lookups } = await counted(s, { purge });
+              const due = (await rows(s.inComponent, "inbound")).filter(
+                (r) => r.purgedAt === undefined,
+              );
+              expect(due).toHaveLength(left);
+              expect(more).toBe(left > 0);
+              expect(lookups).toBeLessThan(30);
+            }
+          },
+        );
+
+        test("a message's events and the orphans are each read once", async () => {
+          const s = await setup();
+          const id = await s.inComponent((ctx) =>
+            insertMessage(ctx, { status: "sent" }),
+          );
+          await insertMany(s.inComponent, 600, (ctx) =>
+            ctx.db.insert("events", event(id)),
+          );
+          await insertMany(s.inComponent, 600, (ctx) =>
+            ctx.db.insert("events", orphan("late")),
+          );
+          vi.advanceTimersByTime(2 * DAY);
+          const { more, lookups } = await counted(s, { purge: true });
+          expect(more).toBe(false);
+          expect(await rows(s.inComponent, "events")).toHaveLength(0);
+          expect(await rows(s.inComponent, "messages")).toHaveLength(0);
+          // One for each list, whatever is in it: 1,200 events are 24 steps.
+          expect(lookups).toBeLessThan(40);
+        });
+
+        test("about 2,000 reads, when the transaction allows twice as many", async () => {
+          // Here only a delete's write is counted, not its read.
+          const s = await setup({ documentsWritten: 4096 });
+          await seed(s.inComponent, 2300, (ctx) =>
+            ctx.db.insert("events", orphan("late")),
+          );
+          vi.advanceTimersByTime(2 * DAY);
+          const calls = [await counted(s, { purge: true })];
+          const left = await orphans(s.inComponent);
+          expect(left).toBeGreaterThanOrEqual(300);
+          expect(left).toBeLessThan(450);
+          calls.push(await counted(s, { purge: true }));
+          expect(calls.map((c) => c.more)).toEqual([true, false]);
+          expect(await orphans(s.inComponent)).toBe(0);
+        });
+      });
+
+      test("a message that goes while its files are taken in parts is no error", async () => {
+        const { inComponent, cleanup } = await setup(QUARTER);
+        await inComponent(async (ctx) => {
+          // The first by age, so its files are the first to go, and the last by
+          // its last change, so the purge begins with the other message.
+          const first = await insertMessage(ctx, {
+            status: "sent",
+            updatedAt: 1,
+          });
+          const other = await insertMessage(ctx, { status: "sent" });
+          // More than a turn of the purge.
+          for (let i = 0; i < 120; i++) {
+            await ctx.db.insert("events", event(other));
+          }
+          // More than a call has room for, if each had a file of its own. They
+          // share one, so the rest of them fit when the purge comes to them.
+          const storageId = await ctx.storage.store(new Blob(["file"]));
+          for (let i = 0; i < 300; i++) {
+            await ctx.db.insert("attachments", {
+              messageId: first,
+              storageId,
+              filename: "a.txt",
+              contentType: "text/plain",
+              size: 4,
+              disposition: "attachment",
+            });
+          }
+        });
+        vi.advanceTimersByTime(2 * DAY);
+        expect(await cleanup(DAY, true)).toEqual({ removed: 1, more: false });
+        for (const table of ["messages", "attachments", "events"]) {
+          expect(await rows(inComponent, table)).toHaveLength(0);
+        }
       });
 
       test("every kind of clean-up moves in one call", async () => {
