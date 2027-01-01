@@ -930,7 +930,13 @@ type Mail = Pick<
   | "truncated"
   | "malformedHeaders"
   | "verdicts"
-> & { from: Addr; to: Addr[]; cc: Addr[] };
+> & {
+  from: Addr;
+  to: Addr[];
+  cc: Addr[];
+  /** Whether its HTML is stored: a run can have left it out. */
+  hasHtml: boolean;
+};
 
 /**
  * The headers that an app, or this component, goes by as they are written: who
@@ -981,7 +987,10 @@ function whatIsWritten(name: string, value: string, isWhole: boolean) {
  * does. `isWhole`: no header is cut yet.
  */
 function whatCounts(
-  mail: Omit<Mail, "tenant" | "rfcMessageId" | "contentHash" | "verdicts">,
+  mail: Omit<
+    Mail,
+    "tenant" | "rfcMessageId" | "contentHash" | "verdicts" | "hasHtml"
+  >,
   isWhole = false,
 ): string {
   const written = new Map<string, ReturnType<typeof whatIsWritten>[]>();
@@ -1065,7 +1074,8 @@ const isVerifiedAsWell = (
  *   without `mail`.
  * - `worse`: the same mail, and its sender is proved, but another check did
  *   worse. The app gets `mail` for the better result, and is told of the other.
- * - `other`: another mail, or one that may be a forged copy.
+ * - `other`: another mail, one that may be a forged copy, or this one without
+ *   its HTML, which `mail` has.
  *
  * So it isn't the same both ways round.
  */
@@ -1075,6 +1085,14 @@ function comparison(mail: Mail) {
     if (
       !isSameContent(message.contentHash, mail.contentHash) ||
       whatCounts({ ...message, ...addressesOf(message) }) !== counts
+    ) {
+      return "other";
+    }
+    // `cleanup` takes the HTML of all, so then it says nothing.
+    if (
+      mail.hasHtml &&
+      !message.htmlStorageId &&
+      message.bodiesPurgedAt === undefined
     ) {
       return "other";
     }
@@ -1312,6 +1330,7 @@ async function route(
       replyTo: message.replyTo,
       inReplyTo: message.inReplyTo,
       references: message.references,
+      hasHtml: message.htmlStorageId !== undefined,
     },
     {
       onComplete: internal.inbound.handlerDone,
@@ -1340,6 +1359,7 @@ export const callHandler = internalMutation({
     replyTo: v.array(v.string()),
     inReplyTo: v.optional(v.string()),
     references: v.array(v.string()),
+    hasHtml: v.boolean(),
   },
   returns: v.any(),
   handler: async (ctx, { handler, forApp, ...rest }): Promise<unknown> => {
@@ -1434,7 +1454,13 @@ export const commit = internalMutation({
     const replyTo = args.replyTo.map((a) => a.address);
     const { duplicateOf, copyOf, fresh, reused } = await findCopies(
       ctx,
-      { ...args, tenant, rfcMessageId, replyTo },
+      {
+        ...args,
+        tenant,
+        rfcMessageId,
+        replyTo,
+        hasHtml: args.htmlStorageId !== undefined,
+      },
       all,
       room.part(MAX_COPIES_BYTES),
     );

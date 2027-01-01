@@ -720,6 +720,7 @@ describe("inbound pipeline", () => {
         contentHash: "hash",
         replyTo: [],
         references: [],
+        hasHtml: false,
       });
     const refusal = "Function execution timed out (maximum duration: 1s)";
     script.onInbound = () => {
@@ -1070,6 +1071,64 @@ describe("hardening", () => {
     expect(receivedInbound).toHaveLength(2);
     expect(last()).toMatchObject({ html: "<p>hi</p>", mailKey });
     expect(last()).not.toHaveProperty("copies");
+  });
+
+  test("one that comes again with its HTML is no repeat of it, cut or not", async () => {
+    const s = await setup({ onInbound: true });
+    // Something else in it is cut too, so both are `truncated`.
+    s.setMail(mail({ html: "<p>hi</p>", subject: "x".repeat(3000) }));
+    await died(s, NO_MEMORY);
+    const { mailKey } = last();
+    expect(last()).not.toHaveProperty("html");
+    await s.notify(note("again"));
+    expect(receivedInbound).toHaveLength(2);
+    expect(last()).toMatchObject({
+      html: "<p>hi</p>",
+      truncated: true,
+      mailKey,
+    });
+    expect(last()).not.toHaveProperty("copies");
+    // From here on it is known, also when it comes once more without.
+    await s.notify(note("and-again"));
+    expect((await s.rows()).at(-1)?.appNote).toMatch(/^duplicate/);
+    expect(receivedInbound).toHaveLength(2);
+  });
+
+  test("nor is one whose HTML is too large to come inline", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(
+      mail({
+        html: `<p>${"hi ".repeat(100_000)}</p>`,
+        subject: "x".repeat(3000),
+      }),
+    );
+    await died(s, NO_MEMORY);
+    await s.notify(note("again"));
+    expect(receivedInbound).toHaveLength(2);
+    expect(last().bodyByReference).toBe(true);
+    expect(last()).not.toHaveProperty("copies");
+  });
+
+  test("once cleaned up, one with its HTML still counts", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ html: "<p>hi</p>" }));
+    await s.notify(note());
+    await s.inComponent(async (ctx) => {
+      const [m] = (await ctx.db
+        .query("messages")
+        .collect()) as Doc<"messages">[];
+      await (
+        ctx.db as unknown as {
+          patch: (id: string, doc: object) => Promise<void>;
+        }
+      ).patch(m?._id as string, {
+        htmlStorageId: undefined,
+        textStorageId: undefined,
+        bodiesPurgedAt: 1,
+      });
+    });
+    await s.notify(note("again"));
+    expect(receivedInbound).toHaveLength(1);
   });
 
   test("one whose next fetch fails for now still arrives without its HTML", async () => {
