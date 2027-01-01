@@ -88,6 +88,7 @@ const MAX_FILENAME = 255;
  * What the lookups by Message-ID read for one mail, all together and each. What
  * they haven't found by then counts as not there, and the mail is taken all the
  * same. The look for a parent comes last and gets what is left, 1 MiB at least.
+ * `findOwn` isn't counted: it reads 3 messages at most.
  */
 const LOOKUP_BYTES = 13 * 1024 * 1024;
 const MAX_TENANT_BYTES = 2 * 1024 * 1024;
@@ -892,19 +893,46 @@ async function findSent(
 }
 
 /**
- * The addresses a row's mail was delivered to, as `onInbound` gets them, or
- * undefined when nobody said (a raw hand-in). Capped like `To` and `Cc`: an app
- * may look each one up.
+ * Our message that has a received one's own Message-ID, in any form of it: that
+ * one came back, or somebody wrote its id. Ours is the oldest with the id, so
+ * one message of each form is read.
  */
-const deliveredTo = (row: Doc<"inbound"> | null): string[] | undefined =>
+async function findOwn(
+  ctx: Pick<MutationCtx, "db">,
+  { tenant, rfcMessageId }: Doc<"messages">,
+): Promise<Doc<"messages"> | undefined> {
+  const forms = new Set([...formsOf(rfcMessageId), plainId(rfcMessageId)]);
+  for (const form of forms) {
+    const first = await sameId(ctx, tenant, form).first();
+    if (first?.direction === "outbound") return first;
+  }
+  return undefined;
+}
+
+/**
+ * The addresses a row's mail was delivered to, or undefined when nobody said (a
+ * raw hand-in).
+ */
+const recipientsOf = (row: Doc<"inbound"> | null): string[] | undefined =>
   row?.notification &&
-  [
-    ...new Set(
-      row.notification.recipients
-        .map(normalizeAddress)
-        .filter((a) => a !== "" && a.length <= MAX_ADDRESS),
-    ),
-  ].slice(0, MAX_ADDRS);
+  [...new Set(row.notification.recipients.map(normalizeAddress))].filter(
+    (a) => a !== "",
+  );
+
+/**
+ * Those that `onInbound` gets, capped like `To` and `Cc`: an app may look each
+ * one up. And the others: the ones that are `tooLong` for it, and the ones
+ * `beyond` the cap, which it can still get with a later delivery.
+ */
+function toldOfRecipients(recipients: string[]) {
+  const fits = (a: string) => a.length <= MAX_ADDRESS;
+  const short = recipients.filter(fits);
+  return {
+    deliveredTo: short.slice(0, MAX_ADDRS),
+    beyond: short.slice(MAX_ADDRS),
+    tooLong: recipients.filter((a) => !fits(a)),
+  };
+}
 
 const addressesOf = (message: Doc<"messages">) => {
   const bare = (address: string): Addr => ({ address });
@@ -1149,6 +1177,17 @@ async function* withItsId(
   }
 }
 
+/**
+ * The addresses that had a row's mail, as far as the app could know: one too
+ * long to be named counts, because the app was told that one is missing.
+ */
+function hadBy(row: Doc<"inbound"> | null): Set<string> | undefined {
+  const all = recipientsOf(row);
+  if (!all) return undefined;
+  const { deliveredTo, tooLong } = toldOfRecipients(all);
+  return new Set([...deliveredTo, ...tooLong]);
+}
+
 /** What `findCopies` learned about the mail stored under one Message-ID. */
 type Copies = {
   /** The stored message this one repeats: it brings nobody the mail is new to. */
@@ -1189,8 +1228,8 @@ async function findCopies(
     if (is === "same") {
       const row = m.inboundId ? await ctx.db.get(m.inboundId) : null;
       if (row) room.use(row);
-      const had = deliveredTo(row);
-      fresh = had && fresh?.filter((a) => !had.includes(a));
+      const had = hadBy(row);
+      fresh = had && fresh?.filter((a) => !had.has(a));
       if (!fresh?.length) return { duplicateOf: m, reused };
     }
     copyOf ??= m;
@@ -1252,6 +1291,7 @@ async function buildForApp(
       (a) => normalizeAddress(a) === sender,
     ),
   });
+  const own = await findOwn(ctx, message);
   const { parent, sent, cut } = await findSent(ctx, message, room);
   const citedSent: ReturnType<typeof toldOf>[] = [];
   let sentBytes = 0;
@@ -1261,7 +1301,8 @@ async function buildForApp(
     if (sentBytes > MAX_CITED_SENT_BYTES) break;
     citedSent.push(told);
   }
-  const delivered = deliveredTo(row);
+  const recipients = recipientsOf(row);
+  const told = recipients && toldOfRecipients(recipients);
   const ids = idsForApp(message);
   return {
     messageId: message._id,
@@ -1270,7 +1311,10 @@ async function buildForApp(
     from: addrs.from,
     to: addrs.to,
     cc: addrs.cc,
-    ...(delivered ? { deliveredTo: delivered } : {}),
+    ...(told ? { deliveredTo: told.deliveredTo } : {}),
+    ...(told?.beyond.length || told?.tooLong.length
+      ? { deliveredToCut: true as const }
+      : {}),
     subject: message.subject,
     ...(body.byReference || body.text === undefined ? {} : { text: body.text }),
     ...(message.textFromHtml ? { textFromHtml: true as const } : {}),
@@ -1295,6 +1339,7 @@ async function buildForApp(
     ...(cut || citedSent.length < sent.length
       ? { citedSentCut: true as const }
       : {}),
+    ...(own ? { ownSent: toldOf(own) } : {}),
     headers: message.headers,
   };
 }
@@ -1450,7 +1495,7 @@ export const commit = internalMutation({
     };
     const rawPatch = rawKept ? {} : { rawStorageId: undefined };
 
-    const all = deliveredTo(row);
+    const all = recipientsOf(row);
     const replyTo = args.replyTo.map((a) => a.address);
     const { duplicateOf, copyOf, fresh, reused } = await findCopies(
       ctx,

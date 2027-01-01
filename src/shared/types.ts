@@ -234,6 +234,12 @@ export type InboundForApp = {
    */
   deliveredTo?: string[];
   /**
+   * Set when this message was delivered to an address that `deliveredTo` leaves
+   * out: it has at most 500, and none over 320 characters. Not known for an
+   * address that a version before 0.3.0 left out of a later delivery.
+   */
+  deliveredToCut?: true;
+  /**
    * The `messageId`s of the other stored messages that are this same mail,
    * delivered in deliveries of their own, oldest first, at most 50. One that
    * differs in anything an app goes by (its Reply-To, say) isn't listed, nor
@@ -344,6 +350,20 @@ export type InboundForApp = {
    * or handed over for one mail was reached.
    */
   citedSentCut?: true;
+  /**
+   * Your own sent message whose Message-ID this mail has as its own, in this
+   * message's tenant: most likely that message came back to you, as somebody
+   * redirected it or a list passed it on. Anyone who knows the id can write it,
+   * so it is a hint and no proof. As in `parent`, `senderWasRecipient` is about
+   * the `From` of this mail, which is your own address when it came back as it
+   * was. Absent when there is none.
+   */
+  ownSent?: {
+    messageId: string;
+    threadId: string;
+    tags: Record<string, string>;
+    senderWasRecipient: boolean;
+  };
   headers: { name: string; value: string }[];
 };
 
