@@ -210,11 +210,13 @@ class Rest {
     return false;
   }
 
-  /** What stands for an attachment whose bytes aren't here. */
+  /**
+   * What stands for an attachment whose bytes aren't here. Without a `file` it was
+   * left out, and the mail is `truncated` when the mark is found.
+   */
   mark(encoding: string, file?: StoredFile | null): void {
     const mark = `${this.name}${this.marks++}`;
     if (file) this.files.set(mark, file);
-    else this.truncated = true;
     this.add(encoder.encode(encoding === "base64" ? btoa(mark) : mark), CRLF);
   }
 

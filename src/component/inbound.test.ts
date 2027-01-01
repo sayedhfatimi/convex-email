@@ -5334,6 +5334,26 @@ describe("mail that is too large to be read as a whole", () => {
     await s.expectOnlyUsed(2);
   });
 
+  test("when others are too busy for it, they are removed later", async () => {
+    const BUSY =
+      'Documents read from or written to the "attachments" table changed while this mutation was being run and on every subsequent retry.';
+    const s = await setup({ onInbound: true });
+    let refused = 0;
+    mutations.around = async (name, run) => {
+      if (name === "inbound:commit") throw new Error("something went wrong");
+      if (name !== "held:discard") return await run();
+      refused += 1;
+      throw new Error(BUSY);
+    };
+    await s.notify(note());
+    expect(refused).toBe(1);
+    expect((await s.rows())[0]?.state).toBe("failed");
+    const files = await s.inComponent((ctx) =>
+      ctx.db.system.query("_storage").collect(),
+    );
+    expect(files).toEqual([]);
+  });
+
   test("with more files than a message has, the others are removed", async () => {
     const s = await setupLarge(0, { transactionLimits: true });
     const html = [
@@ -5553,6 +5573,32 @@ describe("a file that can't be stored as it comes", () => {
   const BODY = "a body of its own size";
   const isBody = (file: Blob) => file.size >= BODY.length && NO_ROOM;
 
+  test.each<[string, Partial<ParsedInbound>, string]>([
+    ["text", { text: BODY }, "html"],
+    ["html", { html: `<p>${BODY}</p>`, text: "hi" }, "text"],
+  ])(
+    "a mail whose %s can't be stored arrives without, and says so",
+    async (left, body, kept) => {
+      const s = await setup({ onInbound: true });
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+      s.setMail(mail({ html: "<p>hi</p>", ...body }));
+      refuseFiles(isBody);
+      await s.notify(note());
+      logged.mockRestore();
+      warned.mockRestore();
+      const [message] = await s.messages();
+      const ids = {
+        text: message?.textStorageId,
+        html: message?.htmlStorageId,
+      };
+      expect(ids[left as "text"]).toBeUndefined();
+      expect(await s.text(ids[kept as "text"])).toContain("hi");
+      expect(last().truncated).toBe(true);
+      expect(message?.truncated).toBe(true);
+    },
+  );
+
   test.each<[string, Partial<ParsedInbound>]>([
     ["text", { text: BODY }],
     [
@@ -5580,6 +5626,38 @@ describe("a file that can't be stored as it comes", () => {
     expect(stored).toEqual([undefined, BODY]);
     const notes = (await s.rows()).map((r) => r.appNote?.split(" ")[0]);
     expect(notes).toEqual([undefined, "duplicate", "Message-ID", "duplicate"]);
+  });
+
+  test("two mails that lack a file have a key each, as it may be another", async () => {
+    const s = await setup({ onInbound: true });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    refuseFiles((file) => file.size === 8 && NO_ROOM);
+    for (const [i, content] of ["too much", "TOO MUCH"].entries()) {
+      const a = { filename: "a", contentType: "text/plain", size: 8 };
+      const bytes = new TextEncoder().encode(content).buffer as ArrayBuffer;
+      s.setMail(
+        mail({
+          attachments: [{ ...a, disposition: "attachment", content: bytes }],
+        }),
+      );
+      await s.notify(note(`in${i}`, { recipients: [`a${i}@example.com`] }));
+    }
+    logged.mockRestore();
+    warned.mockRestore();
+    const keys = (receivedInbound as InboundForApp[]).map((m) => m.mailKey);
+    expect(new Set(keys).size).toBe(2);
+  });
+
+  test("a type too long to be stored isn't cut to another", async () => {
+    const s = await setup({ onInbound: true });
+    const contentType = `text/html${"x".repeat(300)}`;
+    const content = new ArrayBuffer(1);
+    const a = { filename: "a", contentType, size: 1, content };
+    s.setMail(mail({ attachments: [{ ...a, disposition: "attachment" }] }));
+    await s.notify(note());
+    const types = (await storedFiles(s)).map((f) => f.contentType);
+    expect(types).toEqual(["text/plain", undefined]);
   });
 
   test("a mail's files are noted on its row before the message is stored", async () => {
