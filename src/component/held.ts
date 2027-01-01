@@ -22,7 +22,8 @@ export class NotStored extends Error {}
  * then it is stored without, and the message alone has what the mail said.
  *
  * One that can't be stored ends the run, which is tried again later. In the last
- * try it is left out, so that it never keeps the rest of its mail from the app.
+ * try it is left out when it is refused twice while others aren't, so that it
+ * never keeps the rest of its mail from the app.
  */
 export class RunFiles {
   /** Those that the row holds for this run. */
@@ -83,18 +84,29 @@ export class RunFiles {
   }
 
   private async put(file: Blob): Promise<Id<"_storage"> | null> {
+    const why = (e: unknown) => `a file can't be stored: ${errorText(e)}`;
     try {
-      const id = await this.putWithType(file);
-      this.stored.push(id);
-      return id;
+      return await this.putOnce(file);
     } catch (e) {
-      const why = `a file can't be stored: ${errorText(e)}`;
-      if (!this.isLastTry || !(await this.canStore())) throw new NotStored(why);
+      if (!this.isLastTry || !(await this.canStore())) {
+        throw new NotStored(why(e));
+      }
+    }
+    // Storage works, but it may not have a moment ago: then the file is fine.
+    try {
+      return await this.putOnce(file);
+    } catch (e) {
       console.error(
-        `[convex-email] inbound mail ${this.inboundId}: left out of it, as ${why}`,
+        `[convex-email] inbound mail ${this.inboundId}: left out of it, as ${why(e)}`,
       );
       return null;
     }
+  }
+
+  private async putOnce(file: Blob): Promise<Id<"_storage">> {
+    const id = await this.putWithType(file);
+    this.stored.push(id);
+    return id;
   }
 
   private async putWithType(file: Blob): Promise<Id<"_storage">> {

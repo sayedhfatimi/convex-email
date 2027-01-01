@@ -5441,7 +5441,8 @@ describe("a file that can't be stored as it comes", () => {
       await s.notify(note());
       // It may have been so for a moment only.
       expect(tries).toBe(4);
-      expect(warned).toHaveBeenCalledTimes(1);
+      // The last try has two goes at it.
+      expect(warned).toHaveBeenCalledTimes(2);
       warned.mockRestore();
       expect(receivedFailures).toEqual([]);
       expect(receivedInbound).toHaveLength(1);
@@ -5453,6 +5454,39 @@ describe("a file that can't be stored as it comes", () => {
         /left out .*no room for this file/,
       );
       logged.mockRestore();
+    },
+  );
+
+  test.each([
+    ["with a type", "text/plain"],
+    ["with one that is none", "pdf"],
+  ])(
+    "one that is refused once in the last try is there all the same (%s)",
+    async (_, type) => {
+      const s = await setup({ onInbound: true });
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+      let tries = 0;
+      s.setFetch(async (_creds, _n, keep) => {
+        tries += 1;
+        if (tries < 4) throw new Error("the provider is away");
+        const stored = await keep.store(new Blob(["too much"], { type }));
+        if (!stored) return mail({ truncated: true });
+        const file = { filename: "a", contentType: type, size: 8, stored };
+        const content = new ArrayBuffer(0);
+        return mail({
+          attachments: [{ ...file, disposition: "attachment", content }],
+        });
+      });
+      // With its type and without, before the check that storage works.
+      let refused = type === "pdf" ? 1 : 2;
+      refuseFiles((f) => f.size === 8 && refused-- > 0 && NO_ROOM);
+      await s.notify(note());
+      warned.mockRestore();
+      expect(tries).toBe(4);
+      expect(last().truncated).toBeUndefined();
+      expect(await filesOf(s)).toEqual([[type, "too much"]]);
+      // The file and the text.
+      expect(await storedFiles(s)).toHaveLength(2);
     },
   );
 
