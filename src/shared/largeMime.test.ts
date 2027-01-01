@@ -498,6 +498,18 @@ describe("hostile mail", () => {
     expect(await Promise.all(found)).toEqual([true, true, true]);
   });
 
+  test("a quoted-printable line with megabytes of space in it isn't held: the file is left out", async () => {
+    const line = `a${" ".repeat(2_200_000)}b`;
+    const mail = await read(
+      multipart(text("Hello"), file(line, "quoted-printable"), named("next")),
+      {},
+      65_536,
+    );
+    expect(mail.attachments.map((a) => a.filename)).toEqual(["next"]);
+    expect(mail.text).toBe("Hello");
+    expect(mail.truncated).toBe(true);
+  });
+
   test("a file in a mail in others goes to the parser without its lines", async () => {
     let mail = lines(...HEAD);
     for (let i = 0; i < 9; i++) {
@@ -588,6 +600,27 @@ describe("hostile mail", () => {
     expect(whole.attachments).toEqual([]);
     expect(whole).toMatchObject({ truncated: true, malformedHeaders: true });
   });
+
+  test.each([
+    [
+      "whose headers are too long",
+      0,
+      lines("Content-Type: text/plain", `X: ${"x".repeat(2_200_000)}`, "", ""),
+    ],
+    ["that is one too many", 9998, "\r\nNever"],
+  ])(
+    "a text before a part %s has no line break that isn't its own",
+    async (_, count, last) => {
+      const before = Array(count).fill(lines("Content-Type: a/b", ""));
+      const mail = await read(
+        multipart(...before, text("Hello"), last),
+        {},
+        65_536,
+      );
+      expect(mail.text).toBe("Hello");
+      expect(mail.truncated).toBe(true);
+    },
+  );
 
   test("a text that ends in megabytes of CR is cut there", async () => {
     const many = "\r".repeat(2_200_000);
