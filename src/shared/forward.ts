@@ -43,19 +43,34 @@ export function oneLine(value: string): string {
 }
 
 /**
+ * What may end a line somewhere, hides, or turns the direction of the text
+ * behind it: control, format and other invisible characters (a blank Braille
+ * pattern is one), and the separators of lines and paragraphs.
+ */
+const UNSEEN =
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+
+/** A stranger's words, with a space for each character that isn't to be seen. */
+const visible = (value: string): string => value.replace(UNSEEN, " ");
+
+/** The same for a date or names, where no run of spaces has a meaning either. */
+const visibleWords = (value: string): string =>
+  visible(value).replace(/\s+/g, " ").trim();
+
+/**
  * The plain-text forwarded block: the separator, then From, Date, Subject, To
- * and (only when there was one) Cc, one per line. A value can never break
- * onto a line of its own.
+ * and (only when there was one) Cc, one per line. A value is a stranger's: it
+ * can never break onto a line of its own, hide, or change how the rest reads.
  */
 export function forwardHeaderBlock(o: ForwardOriginal): string {
   const lines = [
     FORWARD_SEPARATOR,
-    `From: ${oneLine(o.from)}`,
-    `Date: ${oneLine(o.date)}`,
-    `Subject: ${oneLine(o.subject)}`,
-    `To: ${oneLine(o.to)}`,
+    `From: ${visibleWords(o.from)}`,
+    `Date: ${visibleWords(o.date)}`,
+    `Subject: ${visible(o.subject)}`,
+    `To: ${visibleWords(o.to)}`,
   ];
-  if (o.cc !== undefined) lines.push(`Cc: ${oneLine(o.cc)}`);
+  if (o.cc !== undefined) lines.push(`Cc: ${visibleWords(o.cc)}`);
   return lines.join("\n");
 }
 
@@ -193,7 +208,7 @@ export function composeForward(a: {
       files: a.omitted.filter((o) => o.reason === "type"),
     },
   ].filter((l) => l.files.length > 0);
-  const line = (o: OmittedFile) => `${oneLine(o.filename)} (${o.size} bytes)`;
+  const line = (o: OmittedFile) => `${visible(o.filename)} (${o.size} bytes)`;
 
   let text = "";
   if (noteText) text += `${noteText}\n\n`;
