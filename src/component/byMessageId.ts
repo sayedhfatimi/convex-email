@@ -80,10 +80,14 @@ export const isProved = (
   m: Pick<Doc<"messages">, "verdicts" | "malformedHeaders">,
 ): boolean => m.verdicts?.dmarc === "pass" && !m.malformedHeaders;
 
+const older = (a: Doc<"messages">, b: Doc<"messages"> | undefined) =>
+  b && b._creationTime < a._creationTime ? b : a;
+
 /**
- * The stored message that a mail citing `id` belongs with. Several can have the
- * id, because anyone can send a mail with one that they know, before the real
- * sender does or after. In this order:
+ * The stored message that a mail citing an id belongs with. `forms` are the ways
+ * to write that one id, and a message under any of them counts alike. Several can
+ * have the id, because anyone can send a mail with one that they know, before the
+ * real sender does or after. In this order:
  *
  * 1. Our own.
  * 2. One proved to be from `people`: whoever wrote the mail that cites it or,
@@ -99,29 +103,36 @@ export const isProved = (
 export async function findCited(
   ctx: Pick<QueryCtx, "db">,
   tenant: string | undefined,
-  id: string,
+  forms: string[],
   people: string[],
   room: Room,
 ): Promise<Doc<"messages"> | null> {
-  if (room.isUsedUp) return null;
-  const oldest = await sameId(ctx, tenant, id).first();
+  let oldest: Doc<"messages"> | undefined;
+  for (const id of forms) {
+    if (room.isUsedUp) break;
+    const first = await sameId(ctx, tenant, id).first();
+    if (!first) continue;
+    room.use(first);
+    // Ours is stored before anyone can know its id.
+    if (first.direction === "outbound") return first;
+    oldest = older(first, oldest);
+  }
   if (!oldest) return null;
-  room.use(oldest);
-  // Ours is stored before anyone can know its id.
-  if (oldest.direction === "outbound") return oldest;
   const wanted = new Set(people.map(normalizeAddress));
   const named = normalizeAddress(oldest.from);
   let ofNamed = isProved(oldest) ? oldest : undefined;
   if (ofNamed && wanted.has(named)) return oldest;
   let ofWanted: Doc<"messages"> | undefined;
-  // From the latest, so that nobody can fill the room before a mail comes.
-  const later = sameId(ctx, tenant, id, oldest._creationTime).order("desc");
-  for await (const m of within(room, later)) {
-    if (m.direction === "outbound") return m;
-    if (!isProved(m)) continue;
-    const from = normalizeAddress(m.from);
-    if (wanted.has(from)) ofWanted = m;
-    if (from === named && ofNamed !== oldest) ofNamed = m;
+  for (const id of forms) {
+    // From the latest, so that nobody can fill the room before a mail comes.
+    const later = sameId(ctx, tenant, id, oldest._creationTime).order("desc");
+    for await (const m of within(room, later)) {
+      if (m.direction === "outbound") return m;
+      if (!isProved(m)) continue;
+      const from = normalizeAddress(m.from);
+      if (wanted.has(from)) ofWanted = older(m, ofWanted);
+      if (from === named) ofNamed = older(m, ofNamed);
+    }
   }
   return ofWanted ?? ofNamed ?? oldest;
 }

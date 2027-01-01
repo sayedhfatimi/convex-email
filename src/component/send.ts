@@ -113,7 +113,7 @@ async function resolveParent(
     return parent;
   }
   const room = new Room(MAX_PARENT_BYTES);
-  return await findCited(ctx, tenant, inReplyTo, recipients, room);
+  return await findCited(ctx, tenant, [inReplyTo], recipients, room);
 }
 
 export type SendInput = Infer<typeof vSendInput>;
@@ -338,7 +338,7 @@ export async function enqueueMessage(
     const parent = await resolveParent(ctx, tenant, message.inReplyTo, all);
     if (parent) {
       references = buildReferences(parent);
-      inReplyTo = references.at(-1);
+      inReplyTo = buildReferences({ ...parent, references: [] })[0];
       threadId = parent.threadId;
     } else {
       inReplyTo = message.inReplyTo;

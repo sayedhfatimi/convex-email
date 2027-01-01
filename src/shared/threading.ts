@@ -12,10 +12,11 @@ export function buildReferences(parent: {
   references: string[];
 }): string[] {
   // De-duplicate keeping the LAST occurrence, so the parent id is always last.
-  // White space in a folded id can be a tab, which SES takes in no header.
-  const all = [...parent.references, parent.rfcMessageId].map((id) =>
-    id.replace(/\s+/g, " "),
-  );
+  // White space in a folded id can be a tab, which SES takes in no header. And
+  // somebody else made these ids up: one with other characters is left out.
+  const all = [...parent.references, parent.rfcMessageId]
+    .map((id) => id.replace(/\s+/g, " "))
+    .filter((id) => /^[ -~]+$/.test(id));
   const seen = new Set<string>();
   const ordered: string[] = [];
   for (let i = all.length - 1; i >= 0; i--) {

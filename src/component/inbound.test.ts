@@ -2795,15 +2795,16 @@ describe("one mail delivered more than once", () => {
     expect(last().threadId).toBe("<root@x>");
   });
 
+  const retry = async (s: Awaited<ReturnType<typeof setup>>, index: number) => {
+    const row = (await s.rows())[index];
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+  };
+
   describe("copies", () => {
     const copies = () => got().map((m) => m.copies);
     type Setup = Awaited<ReturnType<typeof received>>;
     const ids = async (s: Setup): Promise<string[]> =>
       (await s.messages()).map((m) => m._id);
-    const retry = async (s: Setup, index: number) => {
-      const row = (await s.rows())[index];
-      await s.t.action(s.email.inbound.retry, { id: row?._id as string });
-    };
 
     test("a later delivery names the earlier ones, oldest first", async () => {
       const s = await received();
@@ -3298,6 +3299,33 @@ describe("one mail delivered more than once", () => {
         expect(last().parent?.messageId).toBe(id);
       });
 
+      test("find the genuine one behind a forged one with a space in the id", async () => {
+        // A server folded the id where the forger put a space.
+        const folded = "<m1@exam ple.com>";
+        const cites = { inReplyTo: folded, references: [] };
+        const s = await judging();
+        for (const messageId of [folded, "<m1@example.com>"]) {
+          s.setMail(mail(messageId === folded ? { ...evil, messageId } : {}));
+          await s.judged(messageId, messageId === folded ? UNPROVED : PASS, A);
+        }
+        s.setMail(answer(cites));
+        await s.judged("re", PASS, A);
+        expect(last().threadId).toBe("<m1@example.com>");
+      });
+
+      test("find ours behind a forged one with a space in the id", async () => {
+        const s = await judging();
+        const id = await s.sendMessage();
+        const [ours] = await s.messages();
+        const folded = ours?.rfcMessageId?.replace("@", " @");
+        s.setMail(mail({ ...evil, messageId: folded }));
+        await s.judged("ses1", PASS, A);
+        s.setMail(answer({ inReplyTo: folded, references: [] }));
+        await s.judged("ses2", PASS, A);
+        expect(last().threadId).toBe(ours?.threadId);
+        expect(last().parent?.messageId).toBe(id);
+      });
+
       test("are found behind many forged ones", async () => {
         const s = await judging({ transactionLimits: true });
         s.setMail(mail(evil));
@@ -3407,6 +3435,7 @@ describe("one mail delivered more than once", () => {
       "so is one whose ids it read in another way: %s",
       async (_, header, old) => {
         const s = await judging();
+        script.onInbound = () => ({ handled: false });
         const headers = header.startsWith("Message-ID")
           ? [BOB[0] as string, header]
           : [...BOB, header];
@@ -3424,6 +3453,12 @@ describe("one mail delivered more than once", () => {
         expect(receivedInbound).toHaveLength(1);
         await s.judged("ses3", PASS, B);
         expect(last().copies).toEqual([message?._id]);
+        // And the other way round, when the old one is handed over again.
+        const copy = last().messageId;
+        await retry(s, 0);
+        await s.drain();
+        expect(last().messageId).toBe(message?._id);
+        expect(last().copies).toEqual([copy]);
       },
     );
 

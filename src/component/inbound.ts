@@ -709,8 +709,8 @@ export const processed = internalMutation({
 });
 
 /**
- * Nearest first: In-Reply-To, then References, each from the last. One with
- * white space in it comes as it is written, then without.
+ * Nearest first: In-Reply-To, then References, each from the last. Each in the
+ * ways it can be stored: as it is written, and without the white space in it.
  */
 const candidateIds = (inReplyTo: string | undefined, references: string[]) => {
   const ids = [
@@ -718,22 +718,26 @@ const candidateIds = (inReplyTo: string | undefined, references: string[]) => {
     ...[...references].reverse(),
   ];
   const nearest = [...new Set(ids)].slice(0, MAX_THREAD_CANDIDATES);
-  return new Set(nearest.flatMap((id) => [id, withoutSpace(id)]));
+  return nearest.map((id) => [...new Set([id, withoutSpace(id)])]);
 };
 
 /**
- * Our own messages among those that carry one Message-ID, oldest first. Ours is
- * stored before anyone can repeat its id, so this stops at the first received
- * one: there can be many of those, one for each address a mail was delivered to.
+ * Our own messages among those that carry one Message-ID, in any of its forms,
+ * oldest first. Ours is stored before anyone can repeat its id, so this stops at
+ * the first received one of a form: there can be many of those, one for each
+ * address a mail was delivered to.
  */
 async function ownAmong(
   room: Room,
-  messages: AsyncIterable<Doc<"messages">>,
+  forms: string[],
+  messages: (id: string) => AsyncIterable<Doc<"messages">>,
 ): Promise<Doc<"messages">[]> {
   const own: Doc<"messages">[] = [];
-  for await (const m of within(room, messages)) {
-    if (m.direction !== "outbound" || own.length === MAX_OWN) break;
-    own.push(m);
+  for (const id of forms) {
+    for await (const m of within(room, messages(id))) {
+      if (m.direction !== "outbound" || own.length === MAX_OWN) break;
+      own.push(m);
+    }
   }
   return own;
 }
@@ -752,9 +756,8 @@ async function adoptTenant(
   references: string[],
   room: Room,
 ): Promise<string | undefined> {
-  for (const id of candidateIds(inReplyTo, references)) {
-    const outbound = await ownAmong(
-      room,
+  for (const forms of candidateIds(inReplyTo, references)) {
+    const outbound = await ownAmong(room, forms, (id) =>
       ctx.db
         .query("messages")
         .withIndex("by_rfcMessageId", (q) => q.eq("rfcMessageId", id)),
@@ -783,8 +786,8 @@ async function findThread(
   references: string[],
   room: Room,
 ): Promise<Doc<"messages"> | null> {
-  for (const id of candidateIds(inReplyTo, references)) {
-    const cited = await findCited(ctx, tenant, id, [from], room);
+  for (const forms of candidateIds(inReplyTo, references)) {
+    const cited = await findCited(ctx, tenant, forms, [from], room);
     if (cited) return cited;
   }
   return null;
@@ -803,8 +806,8 @@ async function findParent(
   references: string[],
   room: Room,
 ): Promise<Doc<"messages"> | null> {
-  for (const id of candidateIds(inReplyTo, references)) {
-    const own = await ownAmong(room, sameId(ctx, tenant, id));
+  for (const forms of candidateIds(inReplyTo, references)) {
+    const own = await ownAmong(room, forms, (id) => sameId(ctx, tenant, id));
     const match = own.find((m) => m.threadId === threadId);
     if (match) return match;
   }
@@ -976,8 +979,8 @@ function comparison(mail: Mail) {
 }
 
 /**
- * The latest messages stored under `mail`'s Message-ID. Versions before 0.3.0
- * left a comment behind the id in it, so then those come after.
+ * The latest messages stored under `mail`'s Message-ID, then under its other
+ * form: versions before 0.3.0 left a comment behind the id in it.
  */
 async function* withItsId(
   ctx: Pick<MutationCtx, "db">,
@@ -988,8 +991,10 @@ async function* withItsId(
   const written =
     mail.headers.find((h) => h.name.toLowerCase() === "message-id")?.value ??
     "";
-  const before = bracketed(written);
-  if (before && ownMessageId(written) === mail.rfcMessageId) ids.add(before);
+  const forms = [bracketed(ownMessageId(written)), bracketed(written)];
+  if (forms.includes(mail.rfcMessageId)) {
+    for (const form of forms) if (form) ids.add(form);
+  }
   for (const id of ids) {
     yield* within(room, sameId(ctx, mail.tenant, id).order("desc"));
   }
