@@ -872,37 +872,56 @@ const COMPARED_HEADERS = [
   "x-autorespond",
 ];
 
-/** Of these a cut one isn't compared: where it ends depends on its folding. */
-const PARSED_HEADERS = new Set(["reply-to", "to", "cc", "references"]);
+/** What is read from these is compared too, so white space in them isn't. */
+const ADDRESS_HEADERS = new Set(["reply-to", "to", "cc"]);
+const ID_HEADERS = new Set(["in-reply-to", "references"]);
+
+/**
+ * What counts of a header: the text, but of ids only the ids, and of a date
+ * the time, which Resend writes in a form of its own. Null for a cut one where
+ * what was read from it says more: where it ends depends on its folding.
+ */
+function whatIsWritten(name: string, value: string) {
+  const hasIds = ID_HEADERS.has(name);
+  if (hasIds || ADDRESS_HEADERS.has(name)) {
+    // A cut ends at most 3 bytes short: it never splits a character.
+    if (bytes(value) > MAX_HEADER_VALUE - 4) return null;
+    return hasIds ? messageIds(value).map(withoutSpace) : withoutSpace(value);
+  }
+  const text = unfolded(value);
+  const time =
+    name === "date" ? Date.parse(text.replace(/^"|"$/g, "")) : Number.NaN;
+  return Number.isNaN(time) ? text : time;
+}
 
 /**
  * All that an app goes by in a mail, its content and verdicts apart: the
- * compared headers as they are written, name by name, and what was read from
- * them, because a long header is cut in `headers`. Servers fold headers, and
- * put them in order, each in their own way, so neither counts; the order of
- * two headers of one name does.
+ * compared headers, name by name, and what was read from them, because a long
+ * header is cut in `headers`. Servers fold headers, and put them in order, each
+ * in their own way, so neither counts; the order of two headers of one name
+ * does.
  */
 function whatCounts(mail: Mail): string {
-  const written = new Map<string, (string | null)[]>();
+  const written = new Map<string, ReturnType<typeof whatIsWritten>[]>();
   for (const { name, value } of mail.headers) {
     const key = name.toLowerCase();
-    // A cut ends at most 3 bytes short: it never splits a character.
-    const isCut =
-      PARSED_HEADERS.has(key) && bytes(value) > MAX_HEADER_VALUE - 4;
     const values = written.get(key) ?? [];
-    values.push(isCut ? null : unfolded(value));
+    values.push(whatIsWritten(key, value));
     written.set(key, values);
   }
   const people = (xs: Addr[]) =>
     xs.map((a) => [a.address, unfolded(a.name ?? "")]);
+  // Only where the header doesn't say: earlier versions read ids differently.
+  const ids = (header: string, read: string[]) =>
+    written.get(header)?.every((x) => x !== null) ? [] : read.map(withoutSpace);
   return JSON.stringify([
     COMPARED_HEADERS.map((name) => written.get(name) ?? []),
     normalizeAddress(mail.from.address),
     people(mail.to),
     people(mail.cc),
     mail.replyTo,
-    messageIds(mail.inReplyTo ?? ""),
-    mail.references,
+    ids("in-reply-to", messageIds(mail.inReplyTo ?? "")),
+    ids("references", mail.references),
     mail.truncated === true,
     mail.malformedHeaders === true,
   ]);
@@ -956,25 +975,6 @@ function comparison(mail: Mail) {
   };
 }
 
-/** What `findCopies` learned about the mail stored under one Message-ID. */
-type Copies = {
-  /** The stored message this one repeats: it brings nobody the mail is new to. */
-  duplicateOf?: Doc<"messages">;
-  /** The latest stored message that is the same mail, if this isn't a repeat. */
-  copyOf?: Doc<"messages">;
-  /** The addresses none of them was for; undefined when nobody said. */
-  fresh?: string[];
-  /** Another mail has the Message-ID, or what may be a forged copy of this one. */
-  reused: boolean;
-};
-
-/**
- * Compares a mail with those stored under its Message-ID. A server may deliver
- * one mail to each address by itself (Bcc, aliases, lists), so the same mail is
- * a duplicate only when every address had it already, or when it isn't known who
- * had it. Only INBOUND mail counts: our own outbound copy looping back is not a
- * duplicate.
- */
 /**
  * The latest messages stored under `mail`'s Message-ID. Versions before 0.3.0
  * left a comment behind the id in it, so then those come after.
@@ -995,6 +995,25 @@ async function* withItsId(
   }
 }
 
+/** What `findCopies` learned about the mail stored under one Message-ID. */
+type Copies = {
+  /** The stored message this one repeats: it brings nobody the mail is new to. */
+  duplicateOf?: Doc<"messages">;
+  /** The latest stored message that is the same mail, if this isn't a repeat. */
+  copyOf?: Doc<"messages">;
+  /** The addresses none of them was for; undefined when nobody said. */
+  fresh?: string[];
+  /** Another mail has the Message-ID, or what may be a forged copy of this one. */
+  reused: boolean;
+};
+
+/**
+ * Compares a mail with those stored under its Message-ID. A server may deliver
+ * one mail to each address by itself (Bcc, aliases, lists), so the same mail is
+ * a duplicate only when every address had it already, or when it isn't known who
+ * had it. Only INBOUND mail counts: our own outbound copy looping back is not a
+ * duplicate.
+ */
 async function findCopies(
   ctx: Pick<MutationCtx, "db">,
   mail: Mail,
