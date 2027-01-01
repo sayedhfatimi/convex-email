@@ -187,6 +187,8 @@ The mutation that is told of each inbound mail that couldn't be taken in, so tha
 - It is called each time an inbound row ends `failed`: after the last of the tries that the component makes by itself, not after each of them. When you call `retryInbound` and the mail fails again, it is called again, with the same `id` and a higher `tries`.
 - It is not called for a mail that is stored and that your `onInbound` doesn't handle, or throws for: that row is `unhandled`.
 - It runs in the transaction in which the row becomes `failed`, so you are told exactly once for each time, and what it writes is there as soon as the row is `failed`. Keep it short: write a row, and schedule what takes longer, such as an alert, with `ctx.scheduler.runAfter`.
+- It is only called for a mail that isn't stored. Until it has gone through, the row is still `received`.
+- When others write to what it reads at the same moment, Convex runs it again, as any mutation. If that goes on for long, the component has it run later, until it goes through: you are told late, but of the first reason, and the mail isn't fetched again for it. So write a row for each mail rather than to one that all mails share, such as a counter.
 - When it throws, what it wrote is undone, the row is `failed` all the same, and the component logs `onInboundFailed failed for inbound mail` with the row's id and the error. It isn't called again for that time.
 - `from` is what the provider's notification says and proves nothing: no check of the sender has been stored for such a mail. `deliveredTo` can name Bcc'd addresses: show a tenant only its own.
 - `tenant` is the one that the notification came with. A mail on an account-level route has none, even when it answers a tenant's message, because that is found out only when it is stored.
@@ -203,9 +205,13 @@ export const mailProblems = defineTable({
   tenant: v.optional(v.string()),
   from: v.optional(v.string()),
   deliveredTo: v.optional(v.array(v.string())),
+  mailId: v.optional(v.string()),
   failure: v.string(),
   tries: v.number(),
-}).index("by_inbound", ["inboundId"]);
+  arrivedAs: v.optional(v.string()), // the message, once the mail is there
+})
+  .index("by_inbound", ["inboundId"])
+  .index("by_mail", ["mailId"]);
 
 /** Set as `onInboundFailed`: one open row for each mail that didn't arrive. */
 export const onInboundFailed = internalMutation({
@@ -216,6 +222,7 @@ export const onInboundFailed = internalMutation({
       tenant: m.tenant,
       from: m.from,
       deliveredTo: m.deliveredTo,
+      mailId: m.mailId,
       failure: m.failure,
       tries: m.tries,
     };
@@ -229,7 +236,32 @@ export const onInboundFailed = internalMutation({
     return null;
   },
 });
+
+/** Set as `onInbound`: a mail that failed and is there now closes its row. */
+export const fileAndClose = internalMutation({
+  args: vInboundForApp,
+  handler: async (ctx, m): Promise<{ handled: boolean }> => {
+    if (m.mailId !== undefined) {
+      const problems = await ctx.db
+        .query("mailProblems")
+        .withIndex("by_mail", (q) => q.eq("mailId", m.mailId))
+        .take(100);
+      for (const p of problems) {
+        // The same mail to another tenant or address is another row.
+        const isHere =
+          (p.tenant === undefined || p.tenant === m.tenant) &&
+          (!p.deliveredTo ||
+            p.deliveredTo.some((a) => m.deliveredTo?.includes(a)));
+        if (isHere) await ctx.db.patch(p._id, { arrivedAs: m.messageId });
+      }
+    }
+    // File the mail here, as in the example of `onInbound`.
+    return { handled: true };
+  },
+});
 ```
+
+A row is open while it has no `arrivedAs`. Some are never closed in this way: one without a `mailId`, because nobody said what the mail's Message-ID was, and one whose mail turns out to be a repeat of a stored message, for which `onInbound` isn't called. When `listUnhandled` no longer has the row's `inboundId`, its mail was taken in. Anyone who knows a Message-ID can write a mail with it, so the example says which message it was closed for and deletes nothing.
 
 **See also:** [`InboundFailedForApp`](types.md#inboundfailedforapp), [`listUnhandled`](inbound.md#listunhandled), [`retryInbound`](inbound.md#retryinbound), [`onInbound`](#oninbound).
 

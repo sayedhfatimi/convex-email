@@ -465,9 +465,13 @@ export const mailProblems = defineTable({
   tenant: v.optional(v.string()),
   from: v.optional(v.string()),
   deliveredTo: v.optional(v.array(v.string())),
+  mailId: v.optional(v.string()),
   failure: v.string(),
   tries: v.number(),
-}).index("by_inbound", ["inboundId"]);
+  arrivedAs: v.optional(v.string()), // the message, once the mail is there
+})
+  .index("by_inbound", ["inboundId"])
+  .index("by_mail", ["mailId"]);
 
 /** Set as `onInboundFailed`: one open row for each mail that didn't arrive. */
 export const onInboundFailed = internalMutation({
@@ -478,6 +482,7 @@ export const onInboundFailed = internalMutation({
       tenant: m.tenant,
       from: m.from,
       deliveredTo: m.deliveredTo,
+      mailId: m.mailId,
       failure: m.failure,
       tries: m.tries,
     };
@@ -489,6 +494,29 @@ export const onInboundFailed = internalMutation({
     if (row) await ctx.db.replace(row._id, problem);
     else await ctx.db.insert("mailProblems", problem);
     return null;
+  },
+});
+
+/** Set as `onInbound`: a mail that failed and is there now closes its row. */
+export const fileAndClose = internalMutation({
+  args: vInboundForApp,
+  handler: async (ctx, m): Promise<{ handled: boolean }> => {
+    if (m.mailId !== undefined) {
+      const problems = await ctx.db
+        .query("mailProblems")
+        .withIndex("by_mail", (q) => q.eq("mailId", m.mailId))
+        .take(100);
+      for (const p of problems) {
+        // The same mail to another tenant or address is another row.
+        const isHere =
+          (p.tenant === undefined || p.tenant === m.tenant) &&
+          (!p.deliveredTo ||
+            p.deliveredTo.some((a) => m.deliveredTo?.includes(a)));
+        if (isHere) await ctx.db.patch(p._id, { arrivedAs: m.messageId });
+      }
+    }
+    // File the mail here, as in the example of `onInbound`.
+    return { handled: true };
   },
 });
 
