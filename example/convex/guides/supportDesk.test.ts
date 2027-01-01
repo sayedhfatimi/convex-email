@@ -208,6 +208,16 @@ describe("support-desk guide: fileSupportMail", () => {
     expect(await filed(t)).toEqual([["m1", true]]);
   });
 
+  test("a mail that is handed over again is on the ticket once", async () => {
+    const { t } = await twoTickets();
+    await arrive(t, "m1");
+    expect(await arrive(t, "m1")).toEqual({
+      handled: true,
+      note: "already on the ticket",
+    });
+    expect(await filed(t)).toEqual([["m1", true]]);
+  });
+
   test("a verified copy is filed after an unverified one", async () => {
     const { t, victim } = await twoTickets();
     const none = { verdicts: { dmarc: "none" as const } };

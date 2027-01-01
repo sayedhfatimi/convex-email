@@ -114,6 +114,16 @@ describe("reply-by-email guide: postReply", () => {
     expect(await notifications()).toBe(2);
   });
 
+  test("a reply that is handed over again is posted once", async () => {
+    const { reply, comments } = await setup();
+    await reply("m1");
+    expect(await reply("m1")).toEqual({
+      handled: true,
+      note: "already posted",
+    });
+    expect(await comments()).toEqual(["I agree."]);
+  });
+
   test("it is posted when an earlier copy was not", async () => {
     const { reply, comments } = await setup();
     await reply("m1", { verdicts: { dmarc: "temperror" } });

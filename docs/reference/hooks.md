@@ -108,6 +108,7 @@ The mutation that receives each inbound message once it is stored. It decides wh
 
 - `no onInbound handler configured`: the option is not set, so no call is made. If the component had a note of its own, it comes first, as in `<note>; no onInbound handler configured`.
 - `handler was canceled`: the call was canceled before it finished.
+- `how the onInbound call ended was never recorded: it may have done its work`: the call is over, but the step that records how it ended was lost. The component finds this out by itself, as a rule within two hours.
 
 When your mutation throws, the row also ends `unhandled`, and its `appNote` is the error message, cut to its first line, with each `http://` or `https://` URL that has a query string (a `?`) replaced by `[url]`, and at most 500 characters long. A URL without a query string stays as written.
 
@@ -117,6 +118,7 @@ When your mutation throws, the row also ends `unhandled`, and its `appNote` is t
 - It is not called for a message that repeats one already stored, with no new address in `deliveredTo`: that row is marked `handled` with the note `duplicate of a stored message with the same Message-ID`. Mail that only shares the Message-ID, or is verified better than the stored copy, is stored and delivered as a message of its own. It has the note `Message-ID reused by a different message`, unless the stored copy passed DMARC too: then that one is in `copies`. See [The same mail](../inbound.md).
 - The other messages of the same mail are in `copies`, except those verified worse than this one that didn't pass DMARC. It is read in the hook's own transaction: when two deliveries are handled at the same moment, the one that commits last lists the other, and sees what your hook wrote for it. To act once on a mail, look for what you did for one of them, for this same customer, mailbox or thing: with several customers on one account-level route, `copies` can list a message that went to another customer. See [Acting once on a mail](../inbound.md).
 - It runs on the `callbacks` Workpool, in a transaction of its own, and is not retried. A throw does not undo the stored message. Run [`retryInbound`](inbound.md#retryinbound) on the `unhandled` row to call the hook again with the stored message and nothing else.
+- A retry can hand over a message for which the hook has done its work already, when how the call ended was never recorded. So look for what you stored under this `messageId` before you act, as the example does. `copies` doesn't help here: it names the other messages only.
 - Resend inbound mail is fetched about once a second by default, so a burst reaches the hook at that pace. See [`inboundFetchRate`](email-client.md#inboundfetchrate).
 - With `resend` among the providers and `onInbound` set, the `resend.ownDomains` option is required. See [`resend`](email-client.md#resend).
 - `malformedHeaders: true` says that another program may have read other headers in the mail than you get, another `From` too. Don't take the sender for proved then, whatever `verdicts` says. It is absent when nothing was found, on mail stored before 0.3.0, and on mail from Resend, unless a `From` was too much for the limits. See [Malformed headers](../inbound.md).
@@ -151,6 +153,12 @@ export const fileInbound = internalMutation({
       // Not handled: it stays in `listUnhandled` for a person to look at.
       return { handled: false, note: "DMARC failed" };
     }
+    // A retry can hand over a message that is filed already.
+    const filed = await ctx.db
+      .query("mailbox")
+      .withIndex("by_message", (q) => q.eq("messageId", m.messageId))
+      .first();
+    if (filed) return { handled: true };
     await ctx.db.insert("mailbox", {
       tenant: m.tenant,
       threadId: m.threadId,

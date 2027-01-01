@@ -168,6 +168,14 @@ export const fileTeamMail = internalMutation({
     }
 
     for (const [tenant, inbox] of inboxFor) {
+      // A retry can hand over a message that is filed already.
+      const filed = await ctx.db
+        .query("inboxMessages")
+        .withIndex("by_message", (q) =>
+          q.eq("tenant", tenant).eq("messageId", m.messageId),
+        )
+        .first();
+      if (filed) continue;
       await ctx.db.insert("inboxMessages", {
         tenant,
         inbox,

@@ -286,8 +286,9 @@ export const postReply = internalMutation({
     }
     const body = commentBody(replyText(m.text));
     if (body === null) return ignore("empty or too long");
-    // The same reply, delivered to another of your addresses by itself.
-    for (const copy of m.copies ?? []) {
+    // This message, handed over again by a retry, or the same reply, delivered
+    // to another of your addresses by itself.
+    for (const copy of [m.messageId, ...(m.copies ?? [])]) {
       const posted = await ctx.db
         .query("issueComments")
         .withIndex("by_message", (q) => q.eq("messageId", copy))
@@ -328,7 +329,7 @@ The checks, in order, and why each one is there:
 - **The user's current address.** The notification went to the address the user had when it was sent. If they have changed it since, whoever now holds the old address could otherwise still post as them. The comparison expects `users.email` to be a bare address, without a display name; both sides are lower-cased.
 - **The issue's tenant.** A reply is in the tenant of the notification it answers, so it must match the issue's. An issue stored without a tenant is in the `tenant` set in your `Email` options (`mail.options.tenant`, `undefined` when you set none), as the component treats a send without one, so that is what the reply's tenant is compared with.
 - **The same rule as the app:** the issue may have been locked, or the user removed from it, since the notification went out.
-- **Not posted before.** The sender's server may deliver one reply to two of your addresses by itself, for example when the person also copies in your support address. Each delivery is a message of its own with the same `parent`, so without this check the comment is posted, and everybody notified, twice. `copies` names the other deliveries. One that it leaves out, because this one is verified better, had no DMARC pass, so no comment was posted for it. The check comes after the others, and looks for a comment rather than for a copy, so that a reply is still posted when an earlier copy was not.
+- **Not posted before.** The sender's server may deliver one reply to two of your addresses by itself, for example when the person also copies in your support address. Each delivery is a message of its own with the same `parent`, so without this check the comment is posted, and everybody notified, twice. `copies` names the other deliveries, and the message's own id is looked up too, because a retry can hand over one that is posted already. One that it leaves out, because this one is verified better, had no DMARC pass, so no comment was posted for it. The check comes after the others, and looks for a comment rather than for a copy, so that a reply is still posted when an earlier copy was not.
 
 A DMARC pass authenticates the domain, not the mailbox: it does not stop a domain that lets its own users send as each other. A domain with no DMARC record never gets a pass, so its users' replies are ignored; tell them to comment in the app. If the component recorded no verdicts for a message (see Verdicts in [Inbound mail](../inbound.md)), it never gets a pass either.
 
@@ -400,7 +401,7 @@ A message whose text and HTML together are over 256 KiB arrives with `bodyByRefe
 
 To post it anyway, read it in an action, and keep a row for it in a table of your own (`largeReplies`, say, with an index on `messageId`) until it is posted. The row has to be written in `postReply` itself: `copies` is only right while the hook runs, so if a scheduled function looked for the other deliveries instead, two of them could each miss the other and both post.
 
-1. **In `postReply`,** run every other check first, those on the user, the issue and its tenant included. Then look for one of `copies` among your comments, as for a small reply, and in `largeReplies`; if either has one, ignore this delivery. Otherwise insert a row with the message id, the reply's `From` address (`m.from.address`), the tenant (`m.tenant`) and the user and issue ids from the tags, schedule an internal action with the row's id and the message id, and return `handled: true`.
+1. **In `postReply`,** run every other check first, those on the user, the issue and its tenant included. Then look for the message itself, or one of `copies`, among your comments, as for a small reply, and in `largeReplies`; if either has one, ignore this delivery. Otherwise insert a row with the message id, the reply's `From` address (`m.from.address`), the tenant (`m.tenant`) and the user and issue ids from the tags, schedule an internal action with the row's id and the message id, and return `handled: true`.
 2. **The action** reads the text with [`mail.inboundBody(ctx, messageId)`](../reference/inbound.md#inboundbody) and passes it, with the row's id, to an internal mutation.
 3. **The mutation** stops if the row is gone, and deletes it if not. It runs the text through `replyText` and `commentBody`, runs the checks on the user, the `From` against their current address, the issue's tenant and the issue again, since they can change in between, and posts the comment with the row's message id.
 

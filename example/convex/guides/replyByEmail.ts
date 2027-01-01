@@ -286,8 +286,9 @@ export const postReply = internalMutation({
     }
     const body = commentBody(replyText(m.text));
     if (body === null) return ignore("empty or too long");
-    // The same reply, delivered to another of your addresses by itself.
-    for (const copy of m.copies ?? []) {
+    // This message, handed over again by a retry, or the same reply, delivered
+    // to another of your addresses by itself.
+    for (const copy of [m.messageId, ...(m.copies ?? [])]) {
       const posted = await ctx.db
         .query("issueComments")
         .withIndex("by_message", (q) => q.eq("messageId", copy))

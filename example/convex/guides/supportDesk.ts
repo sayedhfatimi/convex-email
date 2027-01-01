@@ -228,8 +228,8 @@ export const fileSupportMail = internalMutation({
 });
 
 /**
- * Whether the same mail, delivered to another of your addresses by itself, is
- * on this ticket. One on another ticket doesn't count: with tenants of your
+ * Whether this message, handed over again by a retry, or the same mail,
+ * delivered to another of your addresses by itself, is on this ticket. One on another ticket doesn't count: with tenants of your
  * own, that may be another customer's. A verified copy is still filed after an
  * unverified one: only a verified message may change the ticket.
  */
@@ -239,7 +239,7 @@ async function alreadyFiled(
   m: InboundForApp,
   verified: boolean,
 ): Promise<boolean> {
-  for (const copy of m.copies ?? []) {
+  for (const copy of [m.messageId, ...(m.copies ?? [])]) {
     const filed = await ctx.db
       .query("supportMessages")
       .withIndex("by_message", (q) => q.eq("messageId", copy))
