@@ -1,11 +1,13 @@
 import { componentsGeneric, internalMutationGeneric } from "convex/server";
 import {
   vEventForApp,
+  vInboundFailedForApp,
   vInboundForApp,
   vUnsubscribeForApp,
 } from "../../src/shared/validators.js";
 import {
   received,
+  receivedFailures,
   receivedInbound,
   receivedUnsubscribe,
   script,
@@ -26,6 +28,16 @@ export const inbound = internalMutationGeneric({
   handler: async (_ctx, args) => {
     receivedInbound.push(args);
     return script.onInbound(args);
+  },
+});
+
+/** Stands in for the app's `onInboundFailed` handler. */
+export const inboundFailed = internalMutationGeneric({
+  args: vInboundFailedForApp,
+  handler: async (ctx, args) => {
+    receivedFailures.push(args);
+    await script.onInboundFailed(args, ctx);
+    return null;
   },
 });
 

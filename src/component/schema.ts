@@ -36,6 +36,7 @@ export default defineSchema({
     sendVia: vProviderName,
     credentialsHandle: v.string(),
     onInboundHandle: v.optional(v.string()),
+    onInboundFailedHandle: v.optional(v.string()),
     onEventHandle: v.optional(v.string()),
     onUnsubscribeHandle: v.optional(v.string()),
     testMode: v.boolean(),
@@ -276,6 +277,8 @@ export default defineSchema({
     failure: v.optional(v.string()),
     /** Scheduled fetch re-attempts used so far. */
     attempts: v.optional(v.number()),
+    /** Times it was queued to be taken in, from 2 on, until it is stored. */
+    tries: v.optional(v.number()),
     /** Files that are stored already for the message that isn't yet. */
     heldFiles: v.optional(v.array(v.id("_storage"))),
     appNote: v.optional(v.string()),

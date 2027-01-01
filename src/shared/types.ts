@@ -162,6 +162,8 @@ export type InboundNotification = {
    */
   recipients: string[];
   from?: string;
+  /** The mail's Message-ID, as the provider told it. */
+  rfcMessageId?: string;
   location:
     | { kind: "resend"; emailId: string }
     | { kind: "s3"; bucket: string; key: string };
@@ -361,7 +363,9 @@ export type InboundForApp = {
    * redirected it or a list passed it on. Anyone who knows the id can write it,
    * so it is a hint and no proof. As in `parent`, `senderWasRecipient` is about
    * the `From` of this mail, which is your own address when it came back as it
-   * was. Absent when there is none.
+   * was. Of mail without a tenant it names your messages without one, and if
+   * several customers share those, another customer's too. Absent when there is
+   * none.
    */
   ownSent?: {
     messageId: string;
@@ -370,6 +374,39 @@ export type InboundForApp = {
     senderWasRecipient: boolean;
   };
   headers: { name: string; value: string }[];
+};
+
+/**
+ * What the app's `onInboundFailed` handler receives for each inbound mail that
+ * ended `failed`.
+ */
+export type InboundFailedForApp = {
+  /** For `retryInbound` and `purgeInbound`: `listUnhandled` has the same. */
+  id: string;
+  /** As on the notification: a mail takes another only once it is stored. */
+  tenant?: string;
+  provider: ProviderName | "raw";
+  /** The provider's id for the mail. Absent for `receiveRaw`. */
+  providerId?: string;
+  /** What `receiveRaw` was called with. */
+  source?: string;
+  /**
+   * The mail's own Message-ID in the form that `onInbound` has in `mailId`.
+   * Absent when the mail has none, or wasn't read and the provider didn't say.
+   */
+  mailId?: string;
+  /** The sender as the provider told it, which proves nothing. */
+  from?: string;
+  /** The same as `deliveredTo` in `onInbound`. */
+  deliveredTo?: string[];
+  /** The same as `deliveredToCut` in `onInbound`. */
+  deliveredToCut?: true;
+  /** When the component got the mail, in epoch milliseconds. */
+  receivedAt: number;
+  /** How often it was tried, in all. */
+  tries: number;
+  /** The reason the last time, as `listUnhandled` has it. */
+  failure: string;
 };
 
 export type AdapterOptions = { resend?: { ownDomains: string[] } };
@@ -404,6 +441,7 @@ export type RuntimeConfig = {
   sendVia: ProviderName;
   credentialsHandle: string;
   onInboundHandle?: string;
+  onInboundFailedHandle?: string;
   onEventHandle?: string;
   onUnsubscribeHandle?: string;
   testMode: boolean;

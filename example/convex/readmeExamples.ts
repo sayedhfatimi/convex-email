@@ -31,6 +31,7 @@ import {
   type UnsubscribeCredentials,
   vCredentialPurpose,
   vEventForApp,
+  vInboundFailedForApp,
   vInboundForApp,
   vProviderName,
   vUnsubscribeForApp,
@@ -40,7 +41,7 @@ import { action, httpAction, internalAction } from "./_generated/server";
 import { mail } from "./email";
 
 // Not in the README. This app's schema (the live-test app's) does not have the
-// `mailbox`, `notificationPreferences` or `staff` tables, so the builders, `Doc`,
+// `mailbox`, `mailProblems`, `notificationPreferences` or `staff` tables, so the builders, `Doc`,
 // `Id` and `DatabaseReader` are typed with them locally, as an app's own
 // `./_generated/server` and `./_generated/dataModel` type them once the tables
 // are in its schema.
@@ -48,6 +49,7 @@ type DataModel = DataModelFromSchemaDefinition<
   SchemaDefinition<
     {
       mailbox: typeof mailbox;
+      mailProblems: typeof mailProblems;
       notificationPreferences: typeof notificationPreferences;
       staff: typeof staff;
     },
@@ -454,6 +456,39 @@ export const routeInbound = internalMutation({
       return { handled: false, note: "not a reply to a ticket" };
     }
     return { handled: true };
+  },
+});
+
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `mailProblems`. */
+export const mailProblems = defineTable({
+  inboundId: v.string(), // for `retryInbound`, once you know what was wrong
+  tenant: v.optional(v.string()),
+  from: v.optional(v.string()),
+  deliveredTo: v.optional(v.array(v.string())),
+  failure: v.string(),
+  tries: v.number(),
+}).index("by_inbound", ["inboundId"]);
+
+/** Set as `onInboundFailed`: one open row for each mail that didn't arrive. */
+export const onInboundFailed = internalMutation({
+  args: vInboundFailedForApp,
+  handler: async (ctx, m): Promise<null> => {
+    const problem = {
+      inboundId: m.id,
+      tenant: m.tenant,
+      from: m.from,
+      deliveredTo: m.deliveredTo,
+      failure: m.failure,
+      tries: m.tries,
+    };
+    // A retry that fails again calls this again, with the same id.
+    const row = await ctx.db
+      .query("mailProblems")
+      .withIndex("by_inbound", (q) => q.eq("inboundId", m.id))
+      .unique();
+    if (row) await ctx.db.replace(row._id, problem);
+    else await ctx.db.insert("mailProblems", problem);
+    return null;
   },
 });
 

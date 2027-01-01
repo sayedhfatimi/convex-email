@@ -14,6 +14,7 @@ import type {
   EventForApp,
   FetchRate,
   ForwardInput,
+  InboundFailedForApp,
   InboundForApp,
   InboundId,
   InboundView,
@@ -91,6 +92,7 @@ type CredentialsOption = FunctionReference<
 interface HookOptions {
   credentials: CredentialsOption;
   onInbound?: FunctionReference<"mutation", "internal", InboundForApp, { handled: boolean; note?: string }>;
+  onInboundFailed?: FunctionReference<"mutation", "internal", InboundFailedForApp, null>;
   onEvent?: FunctionReference<"mutation", "internal", EventForApp, null>;
   onUnsubscribe?: FunctionReference<"mutation", "internal", UnsubscribeForApp, null>;
 }
@@ -173,7 +175,11 @@ export type _hookOptions = Expect<
     HookOptions,
     Pick<
       EmailOptions,
-      "credentials" | "onInbound" | "onEvent" | "onUnsubscribe"
+      | "credentials"
+      | "onInbound"
+      | "onInboundFailed"
+      | "onEvent"
+      | "onUnsubscribe"
     >
   >
 >;

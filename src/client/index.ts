@@ -15,6 +15,7 @@ import { fetchRateError } from "../shared/fetchRate.js";
 import type {
   CredentialPurpose,
   EventForApp,
+  InboundFailedForApp,
   InboundForApp,
   MessageStatus,
   ProviderName,
@@ -33,6 +34,7 @@ export type {
   EventForApp,
   EventType,
   FetchRate,
+  InboundFailedForApp,
   InboundForApp,
   MessageStatus,
   ProviderName,
@@ -45,6 +47,7 @@ export type {
 export {
   vCredentialPurpose,
   vEventForApp,
+  vInboundFailedForApp,
   vInboundForApp,
   vProviderName,
   vUnsubscribeForApp,
@@ -148,6 +151,17 @@ export type EmailOptions = {
     "internal",
     InboundForApp,
     { handled: boolean; note?: string }
+  >;
+  /**
+   * Called when an inbound mail ends `failed`: it couldn't be taken in, and
+   * isn't tried again by itself. Runs in the transaction that ends it, so each
+   * time it does is told once. If it throws, the mail is `failed` all the same.
+   */
+  onInboundFailed?: FunctionReference<
+    "mutation",
+    "internal",
+    InboundFailedForApp,
+    null
   >;
   onEvent?: FunctionReference<"mutation", "internal", EventForApp, null>;
   /**
@@ -259,6 +273,9 @@ export class Email {
       sendVia: o.sendVia,
       credentialsHandle: await h(o.credentials),
       onInboundHandle: o.onInbound ? await h(o.onInbound) : undefined,
+      onInboundFailedHandle: o.onInboundFailed
+        ? await h(o.onInboundFailed)
+        : undefined,
       onEventHandle: o.onEvent ? await h(o.onEvent) : undefined,
       onUnsubscribeHandle: o.onUnsubscribe
         ? await h(o.onUnsubscribe)

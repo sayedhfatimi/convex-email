@@ -52,10 +52,11 @@ The second constructor argument, kept as a public property. The `tenant` option 
 
 `EmailOptions` has these keys. `providers`, `sendVia` and `credentials` are required; every other key is optional.
 
-Four options take a Convex function of your own and have their entries in [Hooks and callbacks](hooks.md):
+Five options take a Convex function of your own and have their entries in [Hooks and callbacks](hooks.md):
 
 - [`credentials`](hooks.md#credentials): the action that returns provider credentials and the unsubscribe secret.
 - [`onInbound`](hooks.md#oninbound): the mutation that receives each inbound message.
+- [`onInboundFailed`](hooks.md#oninboundfailed): the mutation that is told of each inbound mail that couldn't be taken in.
 - [`onEvent`](hooks.md#onevent): the mutation that receives each delivery event.
 - [`onUnsubscribe`](hooks.md#onunsubscribe): the mutation that runs when a one-click unsubscribe stores a new opt-out.
 

@@ -476,6 +476,7 @@ describe("parseWebhook", () => {
         providerId: received.data.email_id,
         recipients: ["probe@resend-test.convex-email.dev"],
         from: "sender@example.org",
+        rfcMessageId: received.data.message_id,
         location: { kind: "resend", emailId: received.data.email_id },
       },
     ]);

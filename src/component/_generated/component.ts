@@ -83,6 +83,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;
+            onInboundFailedHandle?: string;
             onInboundHandle?: string;
             onUnsubscribeHandle?: string;
             providers: Array<"resend" | "ses">;
@@ -169,6 +170,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;
+            onInboundFailedHandle?: string;
             onInboundHandle?: string;
             onUnsubscribeHandle?: string;
             providers: Array<"resend" | "ses">;
@@ -390,6 +392,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;
+            onInboundFailedHandle?: string;
             onInboundHandle?: string;
             onUnsubscribeHandle?: string;
             providers: Array<"resend" | "ses">;
@@ -508,6 +511,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;
+            onInboundFailedHandle?: string;
             onInboundHandle?: string;
             onUnsubscribeHandle?: string;
             providers: Array<"resend" | "ses">;
@@ -564,6 +568,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             keepRawMime: boolean;
             messageIdDomain?: string;
             onEventHandle?: string;
+            onInboundFailedHandle?: string;
             onInboundHandle?: string;
             onUnsubscribeHandle?: string;
             providers: Array<"resend" | "ses">;

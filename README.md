@@ -38,7 +38,7 @@ Sending:
 - **A text part for HTML-only mail.** A send with `html` and no `text` gets plain text derived from the HTML, so it goes out as `multipart/alternative` on Resend and SES alike.
 - **Suppression.** Hard bounces and complaints suppress the address for later sends.
 - **One-click unsubscribe.** RFC 8058 `List-Unsubscribe` headers with signed links, per category.
-- **Events.** Sent, delivered, bounced, complained and the rest update the message, with an optional `onEvent` hook. An optional `onUnsubscribe` hook tells your app when a recipient unsubscribes.
+- **Events.** Sent, delivered, bounced, complained and the rest update the message, with an optional `onEvent` hook. An optional `onUnsubscribe` hook tells your app when a recipient unsubscribes, and an optional `onInboundFailed` hook when a received mail couldn't be taken in.
 - **Tenants.** One deployment can serve several customers, each with their own provider account.
 - **Test mode**, on by default: only addresses you allowlist are really sent to.
 - **Split or switch providers.** Send on one provider while the other receives (for example, send on SES and keep receiving on Resend): `sendVia` picks the provider that sends, and each provider's webhook route keeps receiving. Or move from Resend to SES (and back) by flipping `sendVia`. Either way suppressions, unsubscribes and threads stay in one place.

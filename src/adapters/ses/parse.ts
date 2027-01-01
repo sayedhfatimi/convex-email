@@ -182,6 +182,7 @@ function parseReceipt(payload: Json): InboundNotification | null {
   const recipients = strings(receipt.recipients);
   const from =
     str(mail.source) || strings(section(mail, "commonHeaders").from)[0];
+  const rfcMessageId = str(section(mail, "commonHeaders").messageId);
   const verdicts: InboundNotification["verdicts"] = {};
   for (const [name, field] of [
     ["spf", "spfVerdict"],
@@ -202,6 +203,7 @@ function parseReceipt(payload: Json): InboundNotification | null {
     providerId,
     recipients: recipients.length > 0 ? recipients : strings(mail.destination),
     ...(from ? { from } : {}),
+    ...(rfcMessageId ? { rfcMessageId } : {}),
     location: { kind: "s3", bucket, key },
     ...(Object.keys(verdicts).length > 0 ? { verdicts } : {}),
   };

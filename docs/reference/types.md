@@ -98,6 +98,17 @@ export type EmailOptions = {
     InboundForApp,
     { handled: boolean; note?: string }
   >;
+  /**
+   * Called when an inbound mail ends `failed`: it couldn't be taken in, and
+   * isn't tried again by itself. Runs in the transaction that ends it, so each
+   * time it does is told once. If it throws, the mail is `failed` all the same.
+   */
+  onInboundFailed?: FunctionReference<
+    "mutation",
+    "internal",
+    InboundFailedForApp,
+    null
+  >;
   onEvent?: FunctionReference<"mutation", "internal", EventForApp, null>;
   /**
    * Called, through a queue, when a recipient's one-click unsubscribe stores a
@@ -366,7 +377,9 @@ export type InboundForApp = {
    * redirected it or a list passed it on. Anyone who knows the id can write it,
    * so it is a hint and no proof. As in `parent`, `senderWasRecipient` is about
    * the `From` of this mail, which is your own address when it came back as it
-   * was. Absent when there is none.
+   * was. Of mail without a tenant it names your messages without one, and if
+   * several customers share those, another customer's too. Absent when there is
+   * none.
    */
   ownSent?: {
     messageId: string;
@@ -385,6 +398,45 @@ What your `onInbound` handler receives for each stored inbound message. Declare 
 **Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies`, `malformedHeaders`, `mailId`, `mailKey`, `citedIds`, `citedIdsCut`, `citedSent`, `citedSentCut`, `ownSent` and `deliveredToCut` since 0.3.0.
 
 **See also:** [`onInbound`](hooks.md#oninbound), [`vInboundForApp`](#vinboundforapp), [`Verdicts`](#verdicts), [`readMessageIds`](inbound.md#readmessageids).
+
+## `InboundFailedForApp`
+
+```ts
+export type InboundFailedForApp = {
+  /** For `retryInbound` and `purgeInbound`: `listUnhandled` has the same. */
+  id: string;
+  /** As on the notification: a mail takes another only once it is stored. */
+  tenant?: string;
+  provider: ProviderName | "raw";
+  /** The provider's id for the mail. Absent for `receiveRaw`. */
+  providerId?: string;
+  /** What `receiveRaw` was called with. */
+  source?: string;
+  /**
+   * The mail's own Message-ID in the form that `onInbound` has in `mailId`.
+   * Absent when the mail has none, or wasn't read and the provider didn't say.
+   */
+  mailId?: string;
+  /** The sender as the provider told it, which proves nothing. */
+  from?: string;
+  /** The same as `deliveredTo` in `onInbound`. */
+  deliveredTo?: string[];
+  /** The same as `deliveredToCut` in `onInbound`. */
+  deliveredToCut?: true;
+  /** When the component got the mail, in epoch milliseconds. */
+  receivedAt: number;
+  /** How often it was tried, in all. */
+  tries: number;
+  /** The reason the last time, as `listUnhandled` has it. */
+  failure: string;
+};
+```
+
+What your `onInboundFailed` handler receives each time an inbound mail ends `failed`. Declare the handler's `args` as [`vInboundFailedForApp`](#vinboundfailedforapp). `from` and `deliveredTo` are what the provider's notification said, so they are absent for `receiveRaw`. `from` proves nothing: no check of the sender has been stored for such a mail.
+
+**Since:** 0.3.0.
+
+**See also:** [`onInboundFailed`](hooks.md#oninboundfailed), [`vInboundFailedForApp`](#vinboundfailedforapp), [`InboundView`](#inboundview), [`retryInbound`](inbound.md#retryinbound).
 
 ## `EventForApp`
 
@@ -600,6 +652,14 @@ A Convex validator (`v.object`) with exactly the fields of [`InboundForApp`](#in
 **Since:** `deliveredTo` and `parent.threadId` since 0.1.5, `copies`, `malformedHeaders`, `mailId`, `mailKey`, `citedIds`, `citedIdsCut`, `citedSent`, `citedSentCut`, `ownSent` and `deliveredToCut` since 0.3.0.
 
 **See also:** [`InboundForApp`](#inboundforapp), [`onInbound`](hooks.md#oninbound).
+
+## `vInboundFailedForApp`
+
+A Convex validator (`v.object`) with exactly the fields of [`InboundFailedForApp`](#inboundfailedforapp). Use it as the `args` of your `onInboundFailed` mutation.
+
+**Since:** 0.3.0.
+
+**See also:** [`InboundFailedForApp`](#inboundfailedforapp), [`onInboundFailed`](hooks.md#oninboundfailed).
 
 ## `vEventForApp`
 
