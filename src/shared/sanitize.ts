@@ -11,11 +11,19 @@ const DATA_IMAGE_SRC =
 const CID_SRC = /^cid:[^\s:]+$/;
 
 /**
+ * Whether a comment begins in a URL, once the blanks are out. sanitize-html
+ * takes each out by itself and copies the rest each time, which took minutes for
+ * a few megabytes of them. No real mail has one, so such a URL is left out.
+ */
+const hasComment = (url = "") => url.replace(STRIP, "").includes("<!--");
+
+/**
  * Clean attacker-controlled inbound HTML. Runs in Convex's default runtime
  * (proven in Task 1). Allow-list modelled on vemail's inbound sanitiser, but
  * images are limited to http(s) sources. Takes time in proportion to the HTML,
- * however its tags are nested, and broken: see `limitNesting`. `cut`: it was so
- * deep that tags were left out, such as a link, or the text of a broken element.
+ * however its tags are nested, and broken (see `limitNesting`), and whatever is
+ * in a URL (see `hasComment`). `cut`: it was so deep that tags were left out,
+ * such as a link, or the text of a broken element.
  */
 export function sanitizeInboundHtml(html: string): {
   html: string;
@@ -36,13 +44,21 @@ export function sanitizeInboundHtml(html: string): {
     allowedSchemesByTag: { img: ["http", "https", "cid", "data"] },
     allowProtocolRelative: false,
     transformTags: {
-      a: (tagName, attribs) => ({
-        tagName,
-        attribs: { ...attribs, target: "_blank", rel: "noopener noreferrer" },
-      }),
+      a: (tagName, attribs) => {
+        const { href, ...rest } = attribs;
+        return {
+          tagName,
+          attribs: {
+            ...(hasComment(href) ? rest : attribs),
+            target: "_blank",
+            rel: "noopener noreferrer",
+          },
+        };
+      },
       img: (tagName, attribs) => {
         // The marker comes only from the sanitiser, never from input.
         const { "data-remote-image": _drop, src: rawSrc, ...rest } = attribs;
+        if (hasComment(rawSrc)) return { tagName, attribs: rest };
         // A data: source stays only when it is a plain raster image; it is
         // local, so it is not marked remote. Anything else loses its src.
         if (/^data:/i.test((rawSrc ?? "").replace(STRIP, ""))) {

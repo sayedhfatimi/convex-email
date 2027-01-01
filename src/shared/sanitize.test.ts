@@ -102,6 +102,53 @@ describe("sanitizeInboundHtml", () => {
     expect(out.hasRemoteImages).toBe(false);
   });
 
+  it.each([
+    ["in a link", '<a href="https://x.example/<!-- -->a">text</a>'],
+    ["in one with no end", '<a href="<!--javascript:x">text</a>'],
+    ["with a blank in it", '<a href="x<!\n-- -->">text</a>'],
+    ["written as entities", '<a href="x&lt;!&#45;- -->">text</a>'],
+  ])("leaves out an address with a comment %s, not the text", (_, html) => {
+    expect(sanitizeInboundHtml(html).html).toBe(
+      '<a target="_blank" rel="noopener noreferrer">text</a>',
+    );
+  });
+
+  it("leaves out an image source with a comment in it, and marks nothing", () => {
+    for (const src of [
+      "https://x.example/<!-- -->p.gif",
+      "ht<!-- -->tps://x.example/p.gif",
+      "cid:a<!---->b",
+      "/<! -- -->p.gif",
+    ]) {
+      const out = sanitizeInboundHtml(`<img alt="a" src="${src}" width="1">`);
+      expect(out.html).toBe('<img alt="a" width="1" />');
+      expect(out.hasRemoteImages).toBe(false);
+    }
+  });
+
+  it("keeps the order of a link's attributes", () => {
+    const { html } = sanitizeInboundHtml('<a name="n" href="/x<!-" rel="r">x');
+    expect(html).toBe(
+      '<a name="n" href="/x&lt;!-" rel="noopener noreferrer" target="_blank">x</a>',
+    );
+  });
+
+  // Each of these took from half a minute to minutes.
+  it.each([
+    ["a link", '<a href="x', "<!---->", '">text</a>'],
+    ["a link, with blanks", '<a href="x', "<! -- -- >", '">text</a>'],
+    ["an image", '<img src="https://x.example/', "<!---->", '">text'],
+  ])(
+    "takes little time for comments in the address of %s",
+    (_, before, part, after) => {
+      const html =
+        before + part.repeat((3 * 1024 * 1024) / part.length) + after;
+      const out = sanitizeInboundHtml(html).html;
+      expect(out.length).toBeLessThan(100);
+      expect(out).toContain("text");
+    },
+  );
+
   it("drops malformed cid sources", () => {
     const out = sanitizeInboundHtml('<img src="cid:javascript:alert(1)">');
     expect(out.html).not.toContain("src=");
