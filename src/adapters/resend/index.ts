@@ -1,12 +1,9 @@
+import { REFUSED_EXTENSIONS } from "../../shared/refusedFiles.js";
 import type { ResendCredentials } from "../../shared/types.js";
 import type { ProviderAdapter } from "../types.js";
 import { fetchResendInbound } from "./inbound.js";
 import { parseResendWebhook } from "./parse.js";
-import {
-  RESEND_MAX_BYTES,
-  RESEND_REFUSED_EXTENSIONS,
-  sendViaResend,
-} from "./send.js";
+import { RESEND_MAX_BYTES, sendViaResend } from "./send.js";
 import { verifyResendWebhook } from "./webhook.js";
 
 export const resendAdapter: ProviderAdapter<ResendCredentials> = {
@@ -17,7 +14,7 @@ export const resendAdapter: ProviderAdapter<ResendCredentials> = {
     inbound: true,
     maxMessageBytes: RESEND_MAX_BYTES,
     maxAttachmentBytes: RESEND_MAX_BYTES,
-    refusedExtensions: RESEND_REFUSED_EXTENSIONS,
+    refusedExtensions: REFUSED_EXTENSIONS.resend,
     events: [
       "sent",
       "delivered",
