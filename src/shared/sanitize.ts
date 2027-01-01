@@ -1,4 +1,5 @@
 import sanitizeHtml from "sanitize-html";
+import { DROPPED, limitNesting } from "./nesting.js";
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: mirrors the control-char stripping browsers and sanitize-html apply to URLs
 const STRIP = /[\x00-\x20]/g;
@@ -12,7 +13,7 @@ const CID_SRC = /^cid:[^\s:]+$/;
 /**
  * Clean attacker-controlled inbound HTML. Runs in Convex's default runtime
  * (proven in Task 1). Allow-list modelled on vemail's inbound sanitiser, but
- * images are limited to http(s) sources.
+ * images are limited to http(s) sources. Takes time in proportion to the HTML.
  */
 export function sanitizeInboundHtml(html: string): {
   html: string;
@@ -20,6 +21,8 @@ export function sanitizeInboundHtml(html: string): {
 } {
   let hasRemoteImages = false;
   const clean = sanitizeHtml(html, {
+    ...limitNesting(),
+    nonTextTags: DROPPED,
     allowedTags: sanitizeHtml.defaults.allowedTags.concat(["img", "h1", "h2"]),
     allowedAttributes: {
       a: ["href", "name", "target", "rel"],
