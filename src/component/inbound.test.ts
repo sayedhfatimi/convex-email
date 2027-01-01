@@ -3829,6 +3829,12 @@ describe("one mail delivered more than once", () => {
       ["Reply-To", 'Reply-To: "B"<b@x>', 'Reply-To: "B"\r\n <b@x>', 1],
       ["ids", "References: <a@x><b@x>", "References: <a@x>\r\n <b@x>", 1],
       ["a folded id", "References: <a-b@x>", "References: <a-\r\n b@x>", 1],
+      [
+        "a long folded id",
+        `References: <${"a".repeat(508)}@x>`,
+        `References: <${"a".repeat(508)}\r\n @x>`,
+        1,
+      ],
       ["other ids", "References: <a@x> <b@x>", "References: <b@x> <a@x>", 2],
       ["a date", DATE, 'Date: "2026-12-31T10:00:00.000Z"', 1],
       ["a later date", DATE, DATE.replace(":00 +", ":01 +"), 2],

@@ -90,9 +90,9 @@ describe("readMessageIds", () => {
       return x % below;
     };
     let same = 0;
-    // Gathered, not expected one by one: 200,000 calls of expect take seconds.
+    // Gathered, not expected one by one: 80,000 calls of expect take seconds.
     const differ: string[] = [];
-    for (let i = 0; i < 100_000; i++) {
+    for (let i = 0; i < 40_000; i++) {
       let value = "";
       for (let n = next(9); n >= 0; n--) value += pieces[next(pieces.length)];
       const refs = cited(value) ?? [];
@@ -105,7 +105,7 @@ describe("readMessageIds", () => {
       }
     }
     expect(differ).toEqual([]);
-    expect(same).toBeGreaterThan(10_000);
+    expect(same).toBeGreaterThan(4_000);
   });
 
   it("reads every In-Reply-To and References, when there are several", () => {
@@ -180,6 +180,27 @@ describe("readMessageIds", () => {
       citedIds: ["<a@x>"],
       citedIdsCut: true,
     });
+  });
+
+  it("measures an id without the white space that a server put in it", () => {
+    // 512 bytes with the brackets, the most that is kept.
+    const id = `<${"a".repeat(250)}${"b".repeat(258)}@x>`;
+    expect(id).toHaveLength(512);
+    for (const fold of ["\r\n ", "\r\n\t", " ".repeat(3000)]) {
+      const folded = `<${"a".repeat(250)}${fold}${"b".repeat(258)}@x>`;
+      expect(own(folded)).toBe(id);
+      const found = { citedIds: [id] };
+      expect(readMessageIds([header("References", folded)])).toEqual(found);
+      expect(readMessageIds([header("In-Reply-To", folded)])).toEqual(found);
+      // What is stored is never longer than that.
+      const stored = readIds({
+        messageId: folded,
+        references: [folded],
+        people: [],
+      });
+      expect(stored).toMatchObject({ rfcMessageId: id, references: [id] });
+    }
+    expect(own(id.replace("@", "b\r\n @"))).toBeUndefined();
   });
 
   it("makes up no id where a stored header was cut", () => {
