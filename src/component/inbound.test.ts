@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { readFileSync } from "node:fs";
-import { isNonRetryableError } from "@convex-dev/workpool";
+import { isNonRetryableError, Workpool } from "@convex-dev/workpool";
 import {
   createFunctionHandle,
   type FunctionReference,
@@ -6462,6 +6462,23 @@ describe("a received mail whose run was lost", () => {
       );
     }
     await hasEnded(s);
+  });
+
+  test("isn't taken for lost when Workpool can't be asked", async () => {
+    const s = await setUpLost();
+    mutations.around = undefined;
+    const asked = vi
+      .spyOn(Workpool.prototype, "statusBatch")
+      .mockRejectedValue(new Error("Too many bytes read"));
+    try {
+      await later(s);
+      expect(asked).toHaveBeenCalled();
+      expect((await s.rows())[0]?.state).toBe("received");
+    } finally {
+      asked.mockRestore();
+    }
+    await later(s);
+    expect((await s.rows())[0]?.state).toBe("handled");
   });
 
   test("ends failed when every run is lost, and the app is told once", async () => {
