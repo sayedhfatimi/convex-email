@@ -21,8 +21,8 @@
   ],
   "type": "module",
   "scripts": {
-    "build": "tsc --project ./tsconfig.build.json",
-    "build:codegen": "bunx convex codegen --component-dir ./src/component && tsc -p tsconfig.build.json",
+    "build": "tsc --project ./tsconfig.build.json && node ./scripts/import-entries.mjs",
+    "build:codegen": "bunx convex codegen --component-dir ./src/component && bun run build",
     "build:clean": "rm -rf dist *.tsbuildinfo && bun run build:codegen",
     "typecheck": "tsc --noEmit && tsc --noEmit -p example/convex",
     "lint": "biome check .",

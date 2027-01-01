@@ -1,5 +1,5 @@
-import { refusedType } from "./forward";
-import type { ProviderName } from "./types";
+import { refusedType } from "./forward.js";
+import type { ProviderName } from "./types.js";
 
 /**
  * The attachment file extensions Resend refuses on send, in the order Resend

@@ -93,7 +93,7 @@ Everything is at [convex-email.dev](https://convex-email.dev/), and the same pag
 
 - `bun install`
 - `bun run check` runs Biome, `tsc --noEmit` for `src` and `example/convex`, and the vitest suite (`vitest run --typecheck`).
-- `bun run build` emits `dist`.
+- `bun run build` emits `dist`, then imports each built entry in plain Node, as an app's own tests do.
 - `bun run build:codegen` regenerates `src/component/_generated` and `example/convex/_generated`, then builds. It needs a Convex deployment (`convex codegen` has none to talk to otherwise), so run it locally against a local deployment after you change a component function. The generated files are committed, and CI relies on them instead of running codegen.
 - Tests use `vi.useFakeTimers()`, register the component with `register(t)` from `@sayedhfatimi/convex-email/test`, and drain queued jobs with `await t.finishAllScheduledFunctions(vi.runAllTimers)`.
 - TypeScript 7.0.2, Biome for lint and format, bun for everything. npm is used only by the release workflow to publish.
