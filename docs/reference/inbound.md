@@ -101,7 +101,7 @@ Try an `unhandled` or `failed` inbound message again. It needs an action `ctx`.
 
 **Behaviour:**
 
-- A `failed` row runs the whole pipeline again (fetch, parse, store, `onInbound`), with its attempt count reset.
+- A `failed` row runs the whole pipeline again (fetch, parse, store, `onInbound`), with its attempt count reset. If it fails again, [`onInboundFailed`](hooks.md#oninboundfailed) is called again.
 - An `unhandled` row that has a stored message calls your [`onInbound`](hooks.md#oninbound) again and does nothing else. The message is passed with its bodies inline, or `bodyByReference` when text and HTML together are over 256 KiB.
 - A row in any other state, or an `unhandled` row with no stored message, is left alone: `acted` is `false`.
 - The call takes the row id only: there is no `tenant` argument and the component does not check one. Authorize the caller yourself.
@@ -214,7 +214,9 @@ Hand in a raw RFC 822 message your app already holds. It runs the same pipeline 
 
 **Returns:** `Promise<InboundId>`, the id of the new inbound row ([`InboundId`](types.md#inboundid)), as soon as the bytes are stored. Parsing, storing the message and calling `onInbound` happen afterwards in the background; a failure there is recorded on the row, not thrown.
 
-**Errors:** Convex refuses arguments over 16 MiB, with `Arguments for inbound.js:receiveRaw are too large`. Nothing is stored then. A smaller mail can still be too large to be read, and its row ends `failed`: see **Limits** in [Inbound mail](../inbound.md).
+**Errors:**
+
+- `receiveRaw takes mail of less than 16 MiB`: `mime` is larger than Convex passes to a function (16 MiB, less 1 KiB for the other arguments). The message ends with its size, as in `; this one is 20971520 bytes`. Nothing is stored then. See [Mail over 16 MiB](../inbound.md) for what to do.
 
 **Behaviour:**
 
