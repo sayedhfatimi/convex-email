@@ -706,7 +706,8 @@ export class Email {
    * events that match no message) older than that go too, whatever the other
    * two say; use a day or more, because an event that arrives before its send
    * is recorded waits as an orphan. Global. Each call removes at most 200
-   * messages, a little of each kind in turn: call it again while `more`.
+   * messages, fewer with attachments or events, a little of each kind in
+   * turn: call it again while `more`.
    */
   async cleanup(
     ctx: RunMutationCtx,
