@@ -211,6 +211,11 @@ describe("a stranger's words in the forwarded block", () => {
       "бо сс@фирма.рф",
     ],
     ["a joiner in quotes in one", 'x "б\u200cо"@фирма.рф', 'x "б о"@фирма.рф'],
+    [
+      "a joiner in quotes with a space",
+      'x "ад\u200cмин x"@фир\u200cма.рф',
+      'x "ад мин x"@фир ма.рф',
+    ],
     ["a joiner in its domain", "x бос@фир\u200dма.рф", "x бос@фир ма.рф"],
     ["a mark in one that isn't Latin", "бос\ufe0fс@фирма.рф", "бос с@фирма.рф"],
     [
@@ -246,6 +251,37 @@ describe("originalFromRow", () => {
     headers: [] as { name: string; value: string }[],
     createdAt: Date.UTC(2026, 11, 1, 10, 0, 0),
   };
+
+  it("leaves no joiner in an address, whatever its quotes hold", () => {
+    for (const quoted of [
+      '"ад\u200cмин x"',
+      '"ад\u200cм\\"ин x"',
+      'x."а\u200cд x"',
+    ]) {
+      const address = `${quoted}@bank.test`;
+      const shown = address.replace("\u200c", " ");
+      const name = "\u0645\u06cc\u200c\u062e";
+      const named = `${name} <${shown}>`;
+      const bare = originalFromRow({
+        ...row,
+        from: address,
+        to: [address],
+        cc: [address],
+      });
+      expect([bare.from, bare.to, bare.cc]).toEqual([shown, shown, shown]);
+      const addr = { address, name };
+      const o = originalFromRow({
+        ...row,
+        addrs: { from: addr, to: [addr, { address }], cc: [addr] },
+      });
+      expect([o.from, o.to, o.cc]).toEqual([
+        named,
+        `${named}, ${shown}`,
+        named,
+      ]);
+      expect(forwardHeaderBlock(o)).toContain(`\nFrom: ${named}\n`);
+    }
+  });
 
   it("takes Date from the Date header, case-insensitively", () => {
     const o = originalFromRow({

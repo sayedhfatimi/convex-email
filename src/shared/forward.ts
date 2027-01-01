@@ -57,8 +57,11 @@ const JOINERS = new Set(["\u200c", "\u200d"]);
 const EMOJI_BEFORE = /\p{Extended_Pictographic}$/u;
 const KEY_BEFORE = /[0-9#*]$/;
 const KEYCAP = 0x20e3;
-/** An address is one, with or without the signs around it. */
-const WORD = /[^\s<>]+/g;
+/**
+ * An address is one, with or without the signs around it, and with the blanks
+ * that its quotes may hold.
+ */
+const WORD = /"[^"]*"[@\uff20\ufe6b][^\s<>]*|[^\s<>]+/g;
 const AT = /[@\uff20\ufe6b]/;
 
 /**
@@ -108,7 +111,13 @@ export function forwardHeaderBlock(o: ForwardOriginal): string {
 
 type Addr = { address: string; name?: string };
 
-const display = (a: Addr) => (a.name ? `${a.name} <${a.address}>` : a.address);
+/** What isn't to be seen has no use in an address, so not even a joiner stays. */
+const plainly = (address: string) => address.replace(UNSEEN, " ");
+
+const display = (a: Addr) => {
+  const address = plainly(a.address);
+  return a.name ? `${a.name} <${address}>` : address;
+};
 
 /**
  * The block's values from a stored inbound message row: names from `addrs`
@@ -124,9 +133,9 @@ export function originalFromRow(row: {
   createdAt: number;
   addrs?: { from: Addr; to: Addr[]; cc: Addr[] };
 }): ForwardOriginal {
-  const from = row.addrs ? display(row.addrs.from) : row.from;
-  const to = row.addrs ? row.addrs.to.map(display) : row.to;
-  const cc = row.addrs ? row.addrs.cc.map(display) : row.cc;
+  const from = row.addrs ? display(row.addrs.from) : plainly(row.from);
+  const to = row.addrs ? row.addrs.to.map(display) : row.to.map(plainly);
+  const cc = row.addrs ? row.addrs.cc.map(display) : row.cc.map(plainly);
   const date =
     row.headers.find((h) => h.name.toLowerCase() === "date")?.value ??
     new Date(row.createdAt).toUTCString();
