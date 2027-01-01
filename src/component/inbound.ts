@@ -88,7 +88,7 @@ const MAX_FILENAME = 255;
  * What the lookups by Message-ID read for one mail, all together and each. What
  * they haven't found by then counts as not there, and the mail is taken all the
  * same. The look for a parent comes last and gets what is left, 1 MiB at least.
- * `findOwn` isn't counted: it reads 3 messages at most.
+ * `findOwn` isn't counted: it reads one message at most.
  */
 const LOOKUP_BYTES = 13 * 1024 * 1024;
 const MAX_TENANT_BYTES = 2 * 1024 * 1024;
@@ -893,20 +893,16 @@ async function findSent(
 }
 
 /**
- * Our message that has a received one's own Message-ID, in any form of it: that
- * one came back, or somebody wrote its id. Ours is the oldest with the id, so
- * one message of each form is read.
+ * Our message that has a received one's own Message-ID: that one came back, or
+ * somebody wrote its id. Ours are all stored with the plain form of it, and ours
+ * is the oldest with the id, so one message is read.
  */
 async function findOwn(
   ctx: Pick<MutationCtx, "db">,
   { tenant, rfcMessageId }: Doc<"messages">,
 ): Promise<Doc<"messages"> | undefined> {
-  const forms = new Set([...formsOf(rfcMessageId), plainId(rfcMessageId)]);
-  for (const form of forms) {
-    const first = await sameId(ctx, tenant, form).first();
-    if (first?.direction === "outbound") return first;
-  }
-  return undefined;
+  const first = await sameId(ctx, tenant, plainId(rfcMessageId)).first();
+  return first?.direction === "outbound" ? first : undefined;
 }
 
 /**

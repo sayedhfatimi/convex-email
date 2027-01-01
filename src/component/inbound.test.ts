@@ -2640,6 +2640,26 @@ describe("what a mail answers", () => {
       expect(last().threadId).toBe(sent?.threadId);
     });
 
+    test("nor in ours when what it answers had such an id and was purged", async () => {
+      const s = await setup({ onInbound: true });
+      const first = await s.sendMessage();
+      await s.inComponent((ctx) =>
+        (
+          ctx.db as unknown as {
+            patch: (id: string, doc: object) => Promise<void>;
+          }
+        ).patch(first, { rfcMessageId: "<0100@email.amazonses.com>" }),
+      );
+      await s.sendMessage({ inReplyTo: first });
+      const [root, sent] = await s.messages();
+      expect(sent?.threadId).toBe(root?.threadId);
+      await s.t.mutation(s.email.purge.message, { id: first } as never);
+      s.setMail(back(sent));
+      await s.notify(note());
+      expect(last().threadId).toBe("<0100@email.amazonses.com>");
+      expect(last().ownSent?.threadId).toBe(sent?.threadId);
+    });
+
     test("two deliveries of it are one mail, and ours is no copy", async () => {
       const s = await setup({ onInbound: true });
       await s.sendMessage();
