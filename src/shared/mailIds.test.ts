@@ -90,17 +90,21 @@ describe("readMessageIds", () => {
       return x % below;
     };
     let same = 0;
+    // Gathered, not expected one by one: 200,000 calls of expect take seconds.
+    const differ: string[] = [];
     for (let i = 0; i < 100_000; i++) {
       let value = "";
       for (let n = next(9); n >= 0; n--) value += pieces[next(pieces.length)];
       const refs = cited(value) ?? [];
       // In-Reply-To is stored as one string, and read again.
-      expect(cited(value, "In-Reply-To") ?? [], value).toEqual(refs);
+      const replied = cited(value, "In-Reply-To") ?? [];
+      if (replied.join("\n") !== refs.join("\n")) differ.push(value);
       if (refs.length === 1) {
-        expect(own(value), value).toBe(refs[0]);
+        if (own(value) !== refs[0]) differ.push(value);
         same++;
       }
     }
+    expect(differ).toEqual([]);
     expect(same).toBeGreaterThan(10_000);
   });
 
