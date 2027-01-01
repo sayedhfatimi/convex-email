@@ -44,6 +44,7 @@ import type {
 import { register } from "../test.js";
 import { api, internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
+import crons from "./crons.js";
 
 // As it is, unless a test has it fail.
 vi.mock("../shared/sanitize.js", { spy: true });
@@ -6297,4 +6298,482 @@ describe("onInboundFailed", () => {
     expect((await s.rows())[0]?.state).toBe("unhandled");
     expect(failures()).toEqual([]);
   });
+});
+
+describe("a received mail whose run was lost", () => {
+  type S = Awaited<ReturnType<typeof setup>>;
+  type Component = {
+    runMutation: RunMutation;
+    runQuery: (f: unknown, args: object) => Promise<unknown>;
+    scheduler: {
+      runAfter: (ms: number, f: unknown, args: object) => Promise<unknown>;
+    };
+    db: {
+      insert: (table: string, doc: object) => Promise<string>;
+      patch: (id: string, doc: object) => Promise<void>;
+      query: (table: string) => { collect: () => Promise<{ _id: string }[]> };
+    };
+  };
+  const MINUTE = 60 * 1000;
+  const HOUR = 60 * MINUTE;
+  const inComponent = async <R>(s: S, f: (ctx: Component) => Promise<R>) =>
+    (await s.inComponent((ctx) => f(ctx as unknown as Component))) as R;
+  const failures = () => receivedFailures as InboundFailedForApp[];
+  const hasEnded = async (s: S) =>
+    expect((await s.rows()).filter((r) => "run" in r)).toEqual([]);
+
+  /** The job that the component has Convex run every hour. */
+  const look = async (s: S) =>
+    await inComponent(s, (ctx) =>
+      ctx.scheduler.runAfter(0, internal.inbound.lookForLost, {}),
+    );
+  const later = async (s: S, ms = HOUR) => {
+    vi.setSystemTime(Date.now() + ms);
+    await look(s);
+    await s.drain();
+  };
+  /** What a look would find if it were this much later. */
+  const lostIn = async (s: S, ms: number) =>
+    (
+      (await inComponent(s, (ctx) =>
+        ctx.runQuery(internal.inbound.lostRuns, {
+          now: Date.now() + ms,
+          after: 0,
+        }),
+      )) as { lost: unknown[] }
+    ).lost;
+  /** A run ends, and how it ended is never recorded. */
+  const lose = (isLost: () => boolean = () => true) => {
+    mutations.around = async (name, run) =>
+      /^inbound:(commit|fail|fetchFailed)$/.test(name) && isLost()
+        ? true
+        : await run();
+  };
+  const setUpLost = async (count = 1) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const s = await setup({ onInbound: true, onInboundFailed: true });
+    s.setFetch(async (_creds, n) => {
+      s.fetches.push(n);
+      return mail({ messageId: `<${n.providerId}@example.com>` });
+    });
+    lose();
+    await s.notify(
+      ...Array.from({ length: count }, (_, i) => note(`in${i + 1}`)),
+    );
+    expect(await s.rows()).toHaveLength(count);
+    expect((await s.rows())[0]?.state).toBe("received");
+    return s;
+  };
+  /** An outcome that is recorded late, of a run from `row` as it was then. */
+  const recordLate = async (s: S, row: Doc<"inbound">, result: object) =>
+    await inComponent(s, async (ctx) => {
+      await ctx.runMutation(internal.inbound.processed, {
+        workId: row.run?.workId ?? "w",
+        context: {
+          inboundId: row._id,
+          tries: row.tries,
+          rerun: row.run?.rerun,
+        },
+        result,
+      });
+    });
+
+  afterEach(() => {
+    vi.mocked(console.error).mockRestore?.();
+    vi.mocked(console.warn).mockRestore?.();
+  });
+
+  test("is looked for every hour", () => {
+    const { crons: jobs } = crons as unknown as { crons: unknown };
+    expect(jobs).toEqual({
+      "look for received mail whose run was lost": {
+        name: "inbound:lookForLost",
+        args: [{}],
+        schedule: { type: "interval", hours: 1 },
+      },
+    });
+  });
+
+  test("is run once more", async () => {
+    const s = await setUpLost();
+    mutations.around = undefined;
+    await later(s);
+    expect(s.fetches).toHaveLength(2);
+    expect(receivedInbound).toHaveLength(1);
+    expect(failures()).toEqual([]);
+    expect((await s.rows())[0]?.state).toBe("handled");
+    await hasEnded(s);
+  });
+
+  test("ends failed when every run is lost, and the app is told once", async () => {
+    const s = await setUpLost();
+    for (let i = 0; i < 6; i++) await later(s);
+    expect(s.fetches).toHaveLength(3);
+    const [row] = await s.rows();
+    expect(row).toMatchObject({
+      state: "failed",
+      failure: expect.stringContaining("was never recorded"),
+    });
+    expect(failures()).toMatchObject([
+      { id: row?._id, tries: 3, failure: row?.failure },
+    ]);
+    await hasEnded(s);
+
+    // And a retry by the app starts from the beginning.
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    await s.drain();
+    for (let i = 0; i < 6; i++) await later(s);
+    expect(s.fetches).toHaveLength(6);
+    expect(failures()).toMatchObject([{ tries: 3 }, { tries: 6 }]);
+  });
+
+  test("ends failed when its last fetch fails, without a wait for more", async () => {
+    const s = await setUpLost();
+    mutations.around = undefined;
+    await inComponent(s, async (ctx) => {
+      const [row] = await ctx.db.query("inbound").collect();
+      await ctx.db.patch(row?._id as string, { attempts: 3, tries: 4 });
+    });
+    s.setFetch(async () => {
+      throw new Error("provider said no");
+    });
+    await later(s);
+    expect(failures()).toMatchObject([
+      { tries: 5, failure: expect.stringContaining("provider said no") },
+    ]);
+  });
+
+  test("isn't one that is going on, waits in a full queue or between two tries", async () => {
+    const s = await setup({ onInbound: true, onInboundFailed: true });
+    const going: (() => void)[] = [];
+    let isDown = true;
+    s.setFetch(async (_creds, n) => {
+      s.fetches.push(n);
+      await new Promise<void>((resolve) => going.push(resolve));
+      if (isDown) throw new Error("provider said no");
+      return mail({ messageId: `<${n.providerId}@example.com>` });
+    });
+    await s.ingest("resend", ...[1, 2, 3, 4, 5, 6, 7].map((i) => note(`${i}`)));
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    // Five go on, and two wait for them.
+    expect(going).toHaveLength(5);
+    expect(await lostIn(s, 100 * HOUR)).toEqual([]);
+
+    for (const end of going.splice(0)) end();
+    await vi.advanceTimersByTimeAsync(5000);
+    // Two go on, and five wait for their next try.
+    expect(going).toHaveLength(2);
+    expect((await s.rows()).filter((r) => r.attempts === 1)).toHaveLength(5);
+    expect(await lostIn(s, 100 * HOUR)).toEqual([]);
+
+    isDown = false;
+    const drained = s.drain();
+    while ((await s.rows()).some((r) => r.state !== "handled")) {
+      for (const end of going.splice(0)) end();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    await drained;
+    expect(s.fetches).toHaveLength(12);
+    expect(receivedInbound).toHaveLength(7);
+    expect(failures()).toEqual([]);
+  });
+
+  test("isn't one whose end is recorded between the two looks", async () => {
+    const s = await setUpLost();
+    const [row] = (await s.rows()) as [Doc<"inbound">];
+    mutations.around = undefined;
+    vi.setSystemTime(Date.now() + HOUR);
+    await look(s);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(s.fetches).toHaveLength(1);
+    await recordLate(s, row, { kind: "failed", error: "boom" });
+    await s.drain();
+    expect(s.fetches).toHaveLength(2);
+    expect(receivedInbound).toHaveLength(1);
+  });
+
+  test.each([
+    ["ran again", 1],
+    ["ended failed", 3],
+  ])(
+    "stays as it is when the end of its run is recorded after it %s",
+    async (_, looks) => {
+      const s = await setUpLost();
+      let row = (await s.rows())[0] as Doc<"inbound">;
+      for (let i = 1; i < looks; i++) {
+        await later(s);
+        row = (await s.rows())[0] as Doc<"inbound">;
+      }
+      if (looks === 1) mutations.around = undefined;
+      await later(s);
+      const before = await s.rows();
+      expect(before[0]?.state).toBe(looks === 1 ? "handled" : "failed");
+      await recordLate(s, row, { kind: "failed", error: "boom" });
+      await recordLate(s, row, { kind: "canceled" });
+      await later(s);
+      expect(await s.rows()).toEqual(before);
+      expect(s.fetches).toHaveLength(looks === 1 ? 2 : 3);
+      expect(receivedInbound).toHaveLength(looks === 1 ? 1 : 0);
+      expect(failures()).toHaveLength(looks === 1 ? 0 : 1);
+    },
+  );
+
+  test("is found however many wait", async () => {
+    const s = await setUpLost(3);
+    const [row] = await s.rows();
+    // Of an earlier version, and each is run again.
+    await inComponent(s, async (ctx) => {
+      for (let i = 0; i < 240; i++) {
+        const { _id, _creationTime, run, ...others } = row as Doc<"inbound">;
+        await ctx.db.insert("inbound", {
+          ...others,
+          providerId: `old${i}`,
+          notification: note(`old${i}`),
+        });
+      }
+    });
+    mutations.around = undefined;
+    const parts = await inComponent(s, async (ctx) => {
+      const sizes: number[] = [];
+      let after: number | undefined = 0;
+      while (after !== undefined) {
+        const part = (await ctx.runQuery(internal.inbound.lostRuns, {
+          now: Date.now() + 25 * HOUR,
+          after,
+        })) as { lost: unknown[]; next?: number };
+        sizes.push(part.lost.length);
+        after = part.next;
+      }
+      return sizes;
+    });
+    expect(parts.reduce((a, b) => a + b)).toBe(243);
+    expect(parts.length).toBeGreaterThan(1);
+  });
+
+  test("of an earlier version, which kept no note of it, is given a day", async () => {
+    const s = await setUpLost();
+    await inComponent(s, async (ctx) => {
+      const [row] = await ctx.db.query("inbound").collect();
+      await ctx.db.patch(row?._id as string, { run: undefined });
+    });
+    mutations.around = undefined;
+    await later(s, 23 * HOUR);
+    expect(s.fetches).toHaveLength(1);
+    await later(s, 2 * HOUR);
+    expect(s.fetches).toHaveLength(2);
+    expect(receivedInbound).toHaveLength(1);
+    expect(failures()).toEqual([]);
+  });
+
+  test("of an earlier version, whose run was only waiting, is taken in once", async () => {
+    const s = await setUpLost();
+    const inboundId = await inComponent(s, async (ctx) => {
+      const [row] = await ctx.db.query("inbound").collect();
+      await ctx.db.patch(row?._id as string, { run: undefined });
+      return row?._id;
+    });
+    mutations.around = undefined;
+    vi.setSystemTime(Date.now() + 25 * HOUR);
+    await look(s);
+    // It begins when the mail is already queued once more.
+    await inComponent(s, (ctx) =>
+      ctx.scheduler.runAfter(5 * MINUTE + 1, internal.inbound.process, {
+        inboundId,
+      }),
+    );
+    await s.drain();
+    expect(receivedInbound).toHaveLength(1);
+    expect(failures()).toEqual([]);
+    await hasEnded(s);
+  });
+
+  test("is one that Workpool gave up on", async () => {
+    const s = await setup({ onInbound: true });
+    await s.ingest("resend", note());
+    expect(await lostIn(s, 2 * HOUR)).toEqual([]);
+    const [row] = (await s.rows()) as [Doc<"inbound">];
+    await (
+      s.t as unknown as {
+        runInComponent: (
+          path: string,
+          f: (ctx: Component) => Promise<unknown>,
+        ) => Promise<unknown>;
+      }
+    ).runInComponent("email/callbacks", (ctx) =>
+      ctx.db.insert("deadLetter", {
+        workId: row.run?.workId,
+        attempt: 0,
+        error: "too many system operations",
+      }),
+    );
+    expect(await lostIn(s, 2 * HOUR)).toEqual([
+      { inboundId: row._id, workId: row.run?.workId },
+    ]);
+    await s.drain();
+  });
+
+  /** Runs die, are lost or end late, as they come, and the app does its part. */
+  test.each([1, 2, 3, 4])(
+    "every mail is taken in or failed in the end, and each failure told once (%i)",
+    async (seed) => {
+      let state = seed;
+      /** From 0 to below 1, and the same for one seed. */
+      const random = () => {
+        state = (state * 48271) % 2147483647;
+        return state / 2147483647;
+      };
+      const isOneIn = (n: number) => random() < 1 / n;
+      const oneOf = <T>(list: T[]) =>
+        list[Math.floor(random() * list.length)] as T;
+
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const s = await setup({ onInbound: true, onInboundFailed: true });
+      const MAILS = 9;
+      let isCalm = false;
+      s.setFetch(async (_creds, n) => {
+        s.fetches.push(n);
+        if (!isCalm && isOneIn(2)) {
+          await new Promise((end) => setTimeout(end, random() * 9 * MINUTE));
+        }
+        // One that never comes, and others that don't at the moment.
+        if (n.providerId === "in1" || (!isCalm && isOneIn(3))) {
+          throw new Error("provider said no");
+        }
+        return mail({
+          messageId: `<${n.providerId}@example.com>`,
+          subject: n.providerId,
+        });
+      });
+      /** Runs that somebody may still record, or that go on, when all is over. */
+      const old: Doc<"inbound">[] = [];
+      mutations.around = async (name, run) => {
+        if (isCalm || !/^inbound:(commit|fail|fetchFailed)$/.test(name)) {
+          return await run();
+        }
+        old.push(...(await s.rows()).filter((r) => r.state === "received"));
+        const how = oneOf(["ends", "ends", "is lost", "dies", "dies late"]);
+        if (how === "is lost") return true;
+        if (how === "dies") throw new Error("connection lost");
+        const result = await run();
+        if (how === "dies late") throw new Error("connection lost");
+        return result;
+      };
+
+      let nextLook = Date.now() + HOUR;
+      const pass = async (ms: number) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          const isLook = nextLook <= end;
+          const until = isLook ? nextLook : end;
+          await vi.advanceTimersByTimeAsync(Math.max(0, until - Date.now()));
+          if (isLook) {
+            await look(s);
+            nextLook += HOUR;
+          }
+        }
+      };
+      /** How often each has ended `failed`, and was retried or purged since. */
+      const ended = new Map<string, number>();
+      const count = (id: string) => ended.set(id, (ended.get(id) ?? 0) + 1);
+      const purged = new Set<string>();
+      let replays = 0;
+      const steps: (() => Promise<unknown>)[] = [
+        async () => {
+          const failed = (await s.rows()).filter((r) => r.state === "failed");
+          if (failed.length === 0) return;
+          const { _id } = oneOf(failed);
+          count(_id);
+          await s.t.action(s.email.inbound.retry, { id: _id });
+        },
+        async () => {
+          if (old.length === 0) return;
+          await recordLate(
+            s,
+            oneOf(old),
+            oneOf([
+              { kind: "failed", error: "timed out" },
+              { kind: "failed", error: "boom" },
+              { kind: "canceled" },
+              { kind: "success", returnValue: null },
+            ]),
+          );
+        },
+        async () => {
+          if (old.length === 0) return;
+          const { _id, tries, run } = oneOf(old);
+          replays += 1;
+          await inComponent(s, (ctx) =>
+            ctx.scheduler.runAfter(0, internal.inbound.process, {
+              inboundId: _id,
+              tries,
+              rerun: run?.rerun,
+            }),
+          );
+        },
+        async () =>
+          await s.t.mutation(s.email.cleanup.run, {
+            olderThanMs: 0,
+            purge: isOneIn(2),
+          }),
+        async () => {
+          // As an earlier version left it, whether or not its run is still due.
+          const [row] = (await s.rows()).filter((r) => r.state === "received");
+          if (!row) return;
+          await inComponent(s, (ctx) =>
+            ctx.db.patch(row._id, { run: undefined }),
+          );
+        },
+        async () => {
+          if (!isOneIn(6)) return;
+          const row = oneOf(await s.rows());
+          if (!row || row.state === "handled") return;
+          if (row.state === "failed") count(row._id);
+          purged.add(row.providerId as string);
+          await s.t.mutation(s.email.purge.inbound, { id: row._id });
+        },
+      ];
+
+      const ids = Array.from({ length: MAILS }, (_, i) => `in${i + 1}`);
+      await s.ingest("resend", ...ids.map((id) => note(id)));
+      for (let i = 0; i < 40; i++) {
+        await pass(random() * 45 * MINUTE);
+        await oneOf(steps)();
+      }
+      isCalm = true;
+      await pass(32 * HOUR);
+      await s.drain();
+
+      const rows = await s.rows();
+      const states = rows.map((r) => r.state);
+      expect(states.filter((x) => x !== "handled" && x !== "failed")).toEqual(
+        [],
+      );
+      await hasEnded(s);
+      const arrived = (receivedInbound as InboundForApp[]).map(
+        (m) => m.subject,
+      );
+      expect(new Set(arrived).size).toBe(arrived.length);
+      for (const id of ids) {
+        // Once it was taken in, `cleanup` may have removed its row.
+        const isFailed = rows.some(
+          (r) => r.providerId === id && r.state === "failed",
+        );
+        if (!purged.has(id)) {
+          expect(arrived.includes(id)).toBe(!isFailed);
+        }
+      }
+      const told = new Map<string, number>();
+      for (const { id } of failures()) told.set(id, (told.get(id) ?? 0) + 1);
+      for (const r of rows) if (r.state === "failed") count(r._id);
+      expect(told).toEqual(ended);
+      const perTry = failures().map((f) => `${f.id} ${f.tries}`);
+      expect(new Set(perTry).size).toBe(perTry.length);
+      // Four tries of a fetch, and two runs after ones that were lost.
+      expect(s.fetches.length).toBeLessThanOrEqual(
+        6 * (MAILS + failures().length) + replays,
+      );
+    },
+  );
 });

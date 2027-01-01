@@ -13,6 +13,7 @@ import type * as byMessageId from "../byMessageId.js";
 import type * as cleanup from "../cleanup.js";
 import type * as config from "../config.js";
 import type * as credentials from "../credentials.js";
+import type * as crons from "../crons.js";
 import type * as deliver from "../deliver.js";
 import type * as events from "../events.js";
 import type * as forward from "../forward.js";
@@ -41,6 +42,7 @@ const fullApi: ApiFromModules<{
   cleanup: typeof cleanup;
   config: typeof config;
   credentials: typeof credentials;
+  crons: typeof crons;
   deliver: typeof deliver;
   events: typeof events;
   forward: typeof forward;

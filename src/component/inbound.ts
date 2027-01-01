@@ -1,6 +1,8 @@
 import {
   NonRetryableError,
   vOnCompleteArgs,
+  vWorkId,
+  type WorkId,
   Workpool,
 } from "@convex-dev/workpool";
 import type { FunctionReference } from "convex/server";
@@ -68,7 +70,7 @@ import { cleanError, fetchCredentials, secretStrings } from "./credentials.js";
 import { dropHeld, NotStored, RunFiles } from "./held.js";
 import { fetchRate, reserve } from "./rateLimit.js";
 import { errorText, isForNow, runOrSchedule } from "./runOrSchedule.js";
-import { vInboundProvider, vInboundState } from "./schema.js";
+import { vInboundProvider, vInboundState, vRerun } from "./schema.js";
 
 /** Its own lane: a slow or failing app handler never delays a send. */
 const callbacks = new Workpool(components.callbacks, { maxParallelism: 5 });
@@ -136,6 +138,23 @@ const LATER_LIMITS = {
 };
 /** Waits before the scheduled fetch re-attempts: 30 s, 2 min, 10 min. */
 const FETCH_RETRY_MS = [30_000, 120_000, 600_000];
+/**
+ * From this age on, each mail that is still `received` is looked at every hour
+ * (`lookForLost`). All but a few are long taken in by then.
+ */
+const LOOK_AFTER_MS = 60 * 60 * 1000;
+/**
+ * One whose run isn't known, because an earlier version queued it, may still be
+ * waiting for it: it is run again only when it is this old.
+ */
+const LOOK_AFTER_MS_UNKNOWN = 24 * LOOK_AFTER_MS;
+/**
+ * A run that is over while its mail is still `received` gets a second look this
+ * much later: what records how it ended may itself be scheduled, and still due.
+ */
+const CONFIRM_AFTER_MS = 5 * 60 * 1000;
+/** Rows, and their bytes, that one query of the look reads. */
+const LOOK = { rows: 100, bytes: 4 * 1024 * 1024 };
 const REUSED_NOTE = "Message-ID reused by a different message";
 const MAX_NOTE = 500;
 const MAX_FAILURE = 1000;
@@ -162,9 +181,10 @@ const TOOK_TOO_MUCH =
 /** And of one where it doesn't say why: that may have been the same. */
 const SAYS_NOTHING =
   /^$|\b(?:server|internal|transient) error\b|couldn't be completed|scheduled job not found/i;
+/** Of a run that nobody said anything of. `SAYS_NOTHING` takes it for that. */
+const LOST =
+  "processing couldn't be completed: how the last run ended was never recorded";
 
-/** A run of `process` after one that ended with nothing recorded. */
-const vRerun = v.union(v.literal("whole"), v.literal("withoutHtml"));
 type Rerun = Infer<typeof vRerun>;
 
 /**
@@ -372,12 +392,13 @@ const isTurnOf = (
  * provider's budget, no earlier than `wait`, and is queued to start at it:
  * deferred, never dropped, and not counted as an attempt. `rerun`: see `process`.
  * `row` is as it is from now on: the run has its turn for as long as `tries` stays.
+ * The row keeps which run it waits for, so that one that is lost can be told.
  */
 async function enqueueProcess(
   ctx: MutationCtx,
   row: Pick<Doc<"inbound">, "_id" | "provider" | "tries">,
   { wait, rerun }: { wait?: number; rerun?: Rerun } = {},
-): Promise<unknown> {
+): Promise<void> {
   let runAfter = wait;
   if (row.provider !== "raw") {
     const rate = fetchRate(await getConfig(ctx), row.provider);
@@ -393,7 +414,7 @@ async function enqueueProcess(
       runAfter = start > now ? start - now : undefined;
     }
   }
-  return await callbacks.enqueueAction(
+  const workId: WorkId = await callbacks.enqueueAction(
     ctx,
     internal.inbound.process,
     { inboundId: row._id, tries: row.tries, rerun },
@@ -403,6 +424,7 @@ async function enqueueProcess(
       ...(runAfter === undefined ? {} : { runAfter }),
     },
   );
+  await ctx.db.patch(row._id, { run: { workId, rerun } });
 }
 
 /**
@@ -791,7 +813,7 @@ async function endFailed(
   mailId?: string,
 ): Promise<void> {
   await dropHeld(ctx, row);
-  await ctx.db.patch(row._id, { state: "failed", failure });
+  await ctx.db.patch(row._id, { state: "failed", failure, run: undefined });
   const handle = (await getConfig(ctx))?.onInboundFailedHandle;
   if (!handle) return;
   const handler = handle as unknown as FunctionReference<
@@ -855,10 +877,37 @@ export const fail = internalMutation({
 });
 
 /**
+ * After a run that ended with nothing recorded, one more follows, see `process`:
+ * without the HTML only when that is what it takes, so at last when no reason is
+ * given. After the last of them the row is ended.
+ */
+async function followUp(
+  ctx: MutationCtx,
+  row: Doc<"inbound">,
+  rerun: Rerun | undefined,
+  error: string,
+): Promise<void> {
+  const again = rerun === "whole";
+  const tooMuch =
+    TOOK_TOO_MUCH.test(error) || (again && SAYS_NOTHING.test(error));
+  if (rerun === "withoutHtml" || (again && !tooMuch)) {
+    await endFailed(ctx, row, truncate(cleanError(error, []), MAX_FAILURE));
+    return;
+  }
+  await dropHeld(ctx, row);
+  const tries = triesOf(row) + 1;
+  await ctx.db.patch(row._id, { tries });
+  await enqueueProcess(
+    ctx,
+    { ...row, tries },
+    { rerun: tooMuch ? "withoutHtml" : "whole" },
+  );
+}
+
+/**
  * Terminal outcome of `process`: catches runs that ended by throwing, or that
- * were ended for taking too much. One more follows, see `process`: without the
- * HTML only when that is what it takes, so at last when no reason is given. Not
- * after a run whose turn is over: then the one to follow is queued already.
+ * were ended for taking too much. Nothing follows a run whose turn is over: what
+ * was to follow it is queued already.
  */
 export const processed = internalMutation({
   args: vOnCompleteArgs(
@@ -872,25 +921,104 @@ export const processed = internalMutation({
     if (result.kind === "success") return null;
     const row = await ctx.db.get(context.inboundId);
     if (!isTurnOf(row, context.tries)) return null;
-    if (result.kind === "failed" && context.rerun !== "withoutHtml") {
-      const { error } = result;
-      const again = context.rerun === "whole";
-      const tooMuch =
-        TOOK_TOO_MUCH.test(error) || (again && SAYS_NOTHING.test(error));
-      if (tooMuch || !again) {
-        const rerun = tooMuch ? "withoutHtml" : "whole";
-        await dropHeld(ctx, row);
-        const tries = triesOf(row) + 1;
-        await ctx.db.patch(row._id, { tries });
-        await enqueueProcess(ctx, { ...row, tries }, { rerun });
-        return null;
+    if (result.kind === "failed") {
+      await followUp(ctx, row, context.rerun, result.error);
+    } else await endFailed(ctx, row, "processing was canceled");
+    return null;
+  },
+});
+
+/** `workId` is unknown when an earlier version queued the run. */
+type LostRun = { inboundId: Id<"inbound">; workId?: WorkId };
+
+/**
+ * The runs that are over though their mail is still `received`, of a part of the
+ * mails: those that came after `after`, oldest first. It asks Workpool, and
+ * never the clock, so a mail that waits behind a long backlog or between two
+ * tries isn't among them, however old it is.
+ */
+export const lostRuns = internalQuery({
+  args: { now: v.number(), after: v.number() },
+  handler: async (
+    ctx,
+    { now, after },
+  ): Promise<{
+    lost: LostRun[];
+    /** Where the next part starts, if there is one. */
+    next?: number;
+  }> => {
+    const lost: LostRun[] = [];
+    const asked: Required<LostRun>[] = [];
+    let count = 0;
+    let size = 0;
+    let last = after;
+    let next: number | undefined;
+    for await (const row of ctx.db.query("inbound").withIndex("by_state", (q) =>
+      q
+        .eq("state", "received")
+        .gt("_creationTime", after)
+        .lt("_creationTime", now - LOOK_AFTER_MS),
+    )) {
+      // Several can have come at one moment: they are never parted.
+      const isFull = count >= LOOK.rows || size >= LOOK.bytes;
+      if (isFull && row._creationTime !== last) {
+        next = last;
+        break;
+      }
+      count += 1;
+      size += getConvexSize(row);
+      last = row._creationTime;
+      if (row.run) asked.push({ inboundId: row._id, workId: row.run.workId });
+      else if (last < now - LOOK_AFTER_MS_UNKNOWN) {
+        lost.push({ inboundId: row._id });
       }
     }
-    const failure =
-      result.kind === "failed"
-        ? truncate(cleanError(result.error, []), MAX_FAILURE)
-        : "processing was canceled";
-    await endFailed(ctx, row, failure);
+    const runs = await callbacks.statusBatch(
+      ctx,
+      asked.map((run) => run.workId),
+    );
+    lost.push(...asked.filter((_, i) => runs[i]?.state === "finished"));
+    return { lost, ...(next === undefined ? {} : { next }) };
+  },
+});
+
+/**
+ * The net under `process` and `processed`, every hour (`crons.ts`): a run can be
+ * lost with nothing said, as when Workpool gives up on recording how it ended,
+ * and its mail would stay `received` for ever. It costs each mail nothing but the
+ * note of its run on the row, and reads only those that are still waiting.
+ */
+export const lookForLost = internalAction({
+  args: {},
+  handler: async (ctx): Promise<null> => {
+    const now = Date.now();
+    let after: number | undefined = 0;
+    while (after !== undefined) {
+      const part: { lost: LostRun[]; next?: number } = await ctx.runQuery(
+        internal.inbound.lostRuns,
+        { now, after },
+      );
+      for (const run of part.lost) {
+        await ctx.scheduler.runAfter(
+          CONFIRM_AFTER_MS,
+          internal.inbound.endLostRun,
+          run,
+        );
+      }
+      after = part.next;
+    }
+    return null;
+  },
+});
+
+/** Follows up a run that `lostRuns` found, unless its mail has moved on since. */
+export const endLostRun = internalMutation({
+  args: { inboundId: v.id("inbound"), workId: v.optional(vWorkId) },
+  handler: async (ctx, { inboundId, workId }): Promise<null> => {
+    const row = await ctx.db.get(inboundId);
+    if (row?.state !== "received" || row.run?.workId !== workId) return null;
+    console.error(`[convex-email] inbound mail ${inboundId}: its run was lost`);
+    await followUp(ctx, row, row.run?.rerun, LOST);
     return null;
   },
 });
@@ -1682,6 +1810,7 @@ export const commit = internalMutation({
         messageId: duplicateOf._id,
         notification: said,
         tries: undefined,
+        run: undefined,
         failure: undefined,
         appNote: "duplicate of a stored message with the same Message-ID",
         ...rawPatch,
@@ -1762,6 +1891,7 @@ export const commit = internalMutation({
       notification,
       messageId,
       tries: undefined,
+      run: undefined,
       failure: undefined,
       ...rawPatch,
     });

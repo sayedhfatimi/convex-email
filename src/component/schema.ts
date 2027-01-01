@@ -1,3 +1,4 @@
+import { vWorkId } from "@convex-dev/workpool";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 import {
@@ -28,6 +29,9 @@ export const vInboundState = v.union(
   v.literal("unhandled"),
   v.literal("failed"),
 );
+
+/** A run that takes a mail in after one that ended with nothing recorded. */
+export const vRerun = v.union(v.literal("whole"), v.literal("withoutHtml"));
 
 export default defineSchema({
   /** Singleton: the runtime config last passed by the client. No credentials. */
@@ -279,6 +283,8 @@ export default defineSchema({
     attempts: v.optional(v.number()),
     /** Times it was queued to be taken in, from 2 on, until it is stored. */
     tries: v.optional(v.number()),
+    /** The run it waits for, while it is `received` (never before 0.3.0). */
+    run: v.optional(v.object({ workId: vWorkId, rerun: v.optional(vRerun) })),
     /** Files that are stored already for the message that isn't yet. */
     heldFiles: v.optional(v.array(v.id("_storage"))),
     appNote: v.optional(v.string()),
