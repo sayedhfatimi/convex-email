@@ -139,6 +139,7 @@ const FETCH_RETRY_MS = [30_000, 120_000, 600_000];
 const REUSED_NOTE = "Message-ID reused by a different message";
 const MAX_NOTE = 500;
 const MAX_FAILURE = 1000;
+/** Of the ids a mail cites, the nearest that are looked up, and the first too. */
 const MAX_THREAD_CANDIDATES = 21;
 
 const encoder = new TextEncoder();
@@ -895,10 +896,22 @@ export const processed = internalMutation({
 /** The ways an id can be stored: as it is written, and without white space. */
 const formsOf = (id: string) => [...new Set([id, withoutSpace(id)])];
 
-/** Nearest first: In-Reply-To, then References, each from the last. */
-const candidateIds = (inReplyTo: string | undefined, references: string[]) => {
+/**
+ * The ids that say where a mail belongs, nearest first: In-Reply-To, then
+ * References, each from the last. Of very many, the first id of References comes
+ * last, because the mail that the thread began with may be all that is stored.
+ */
+const candidateIds = (
+  inReplyTo: string | undefined,
+  references: string[],
+): string[] => {
   const nearest = nearestFirst(inReplyTo, references);
-  return nearest.slice(0, MAX_THREAD_CANDIDATES).map(formsOf);
+  return [
+    ...new Set([
+      ...nearest.slice(0, MAX_THREAD_CANDIDATES),
+      ...references.slice(0, 1),
+    ]),
+  ];
 };
 
 /**
@@ -936,8 +949,8 @@ async function adoptTenant(
   references: string[],
   room: Room,
 ): Promise<string | undefined> {
-  for (const forms of candidateIds(inReplyTo, references)) {
-    const outbound = await ownAmong(room, forms, (id) =>
+  for (const cited of candidateIds(inReplyTo, references)) {
+    const outbound = await ownAmong(room, formsOf(cited), (id) =>
       ctx.db
         .query("messages")
         .withIndex("by_rfcMessageId", (q) => q.eq("rfcMessageId", id)),
@@ -966,8 +979,8 @@ async function findThread(
   references: string[],
   room: Room,
 ): Promise<Doc<"messages"> | null> {
-  for (const forms of candidateIds(inReplyTo, references)) {
-    const cited = await findCited(ctx, tenant, forms, [from], room);
+  for (const id of candidateIds(inReplyTo, references)) {
+    const cited = await findCited(ctx, tenant, formsOf(id), [from], room);
     if (cited) return cited;
   }
   return null;
@@ -992,11 +1005,12 @@ async function findSent(
   const ids = nearestFirst(inReplyTo, references);
   const ownUnder = async (forms: string[]) =>
     await ownAmong(room, forms, (form) => sameId(ctx, tenant, form));
+  const candidates = candidateIds(inReplyTo, references);
   const sent: Doc<"messages">[][] = [];
   let parent: Doc<"messages"> | undefined;
   for (const id of ids) {
     const own = await ownUnder(formsOf(id));
-    if (sent.length < MAX_THREAD_CANDIDATES) {
+    if (candidates.includes(id)) {
       parent ??= own.find((m) => m.threadId === threadId);
     }
     sent.push(own);
