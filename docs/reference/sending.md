@@ -143,11 +143,11 @@ The rules of [`send`](#send) for what a forward shares with it also apply, with 
 
 **Behaviour:**
 
-- The body is composed when the message is delivered, then stored, so a retry reuses it: your `note` if any, then a `---------- Forwarded message ---------` block with the original's From, Date, Subject, To and Cc (Cc only when it had one), then the original's body. An HTML part exists only when the note or the original has HTML.
+- The body is composed when the message is delivered, then stored, so a retry reuses it: your `note` if any, then a `---------- Forwarded message ---------` block with the original's From, Date, Subject, To and Cc (Cc only when it had one), then the original's body. All of these are a stranger's words: in them, and in the names of the files left off, each control character, line separator, invisible character and mark of text direction becomes a space, so none of them begins a line of its own, hides, or turns the text behind it. An HTML part exists only when the note or the original has HTML.
 - The original's attachment files are shared, never copied: the forward gets new attachment rows pointing at the same files. A file stays in storage until no row uses it.
 - An image in the original's HTML held as a `data:` URI (the form Resend's Receiving API gives inline images by default) is pointed back at its file, `cid:<content id>`, when the forward attaches an inline file with exactly its bytes and a content id made only of letters, digits and `. _ ~ ! $ * + = @ / -`, so mail clients that refuse `data:` images (Gmail) show it. Other `data:` images are sent as they are, as are all of them with `attachments: false` or when the file is left off. `cid:` references already in the original's HTML (SES mail, and Resend mail too large to inline) are sent as they are and point at the inline files the forward carries, when it carries them. Only the forward's body changes: the original's stored HTML does not.
 - Files are taken in order while each is within the provider's attachment limit and the message stays within its message limit; a file that does not fit is skipped and a later one may still fit. Skipped files are listed in the body under `Not attached (too large):`.
-- A file whose type the provider in `sendVia` refuses is left off whatever its size, so the forward is still sent instead of being rejected by the provider, and is listed in the body under `Not attached (file type refused by the provider):`, after the list of files too large. The type is the file name's last extension, compared without regard to case, after everything that trails it and cannot change it is dropped: dots, whitespace (Unicode spaces and line separators too), `/` and `\`, control characters (U+0085 too) and invisible format characters (a zero-width space, a byte order mark, a direction override). So `invoice.pdf.exe`, `SETUP.EXE.` and `run.exe` followed by a zero-width space count as `.exe`, and `run.exe.pdf` as `.pdf`. SES refuses the 90 extensions in [AWS's list](https://docs.aws.amazon.com/ses/latest/dg/attachments.html#mime-types) (`.exe`, `.js`, `.bat`, `.msi` and others) and Resend the 89 in [its own](https://resend.com/docs/knowledge-base/what-attachment-types-are-not-supported) (the same list without `.ade`). [`send`](#send) does not check types: a message you send with such a file fails when the provider refuses it.
+- A file whose type the provider in `sendVia` refuses is left off whatever its size, so the forward is still sent instead of being rejected by the provider, and is listed in the body under `Not attached (file type refused by the provider):`, after the list of files too large. The type is the file name's last extension, compared without regard to case, after everything that trails it and cannot change it is dropped: dots, whitespace (Unicode spaces and line separators too), `/` and `\`, control characters (U+0085 too) and invisible format characters (a zero-width space, a byte order mark, a direction override). So `invoice.pdf.exe`, `SETUP.EXE.` and `run.exe` followed by a zero-width space count as `.exe`, and `run.exe.pdf` as `.pdf`. SES refuses the 90 extensions in [AWS's list](https://docs.aws.amazon.com/ses/latest/dg/attachments.html#mime-types) (`.exe`, `.js`, `.bat`, `.msi` and others) and Resend the 89 in [its own](https://resend.com/docs/knowledge-base/what-attachment-types-are-not-supported) (the same list without `.ade`). [`send`](#send) does not check types: a message you send with such a file fails when the provider refuses it. [`isRefusedFile`](#isrefusedfile) tells you first.
 - The message carries the header `Auto-Submitted: auto-forwarded`. It does not reply to the original: it starts its own thread.
 - In test mode the forward gets the status `test`, is not sent, and its body is still composed so you can read it with [`get`](#get).
 - If the original is purged by [`purgeInbound`](inbound.md#purgeinbound) or [`purgeMessage`](housekeeping.md#purgemessage) before the body is composed, the forward ends `failed`. A forward whose body has been composed keeps its own copy of it.
@@ -452,3 +452,22 @@ export const attachmentLink = query({
 ```
 
 **See also:** [`get`](#get), [`storeAttachment`](#storeattachment).
+
+## `isRefusedFile`
+
+```ts
+isRefusedFile(filename: string, provider: ProviderName): boolean;
+```
+
+Tell whether a provider refuses a message because of the type of a file with this name. It is a plain function that the package exports, not a method of `Email`: it takes no `ctx` and reads nothing.
+
+**Parameters:**
+
+- `filename` (`string`), required. The name the file is attached under.
+- `provider` ([`ProviderName`](types.md#providername)), required. The provider the message goes out on, which is your [`sendVia`](email-client.md#sendvia).
+
+**Returns:** `boolean`: `true` when [`forward`](#forward) would leave the file off for its type. It goes by the last extension of the name, as described there, and says nothing about the file's size.
+
+**Since:** 0.3.0.
+
+**See also:** [`forward`](#forward), [`storeAttachment`](#storeattachment).
