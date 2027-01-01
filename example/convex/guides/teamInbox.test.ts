@@ -104,6 +104,9 @@ describe("team-inbox guide: fileTeamMail", () => {
       );
     expect(await verified("well")).toEqual([true]);
     expect(await verified("odd")).toEqual([false]);
+    // Handed over again, it is still there once.
+    expect(await arrive("well")).toMatchObject({ handled: true });
+    expect(await verified("well")).toEqual([true]);
   });
 });
 

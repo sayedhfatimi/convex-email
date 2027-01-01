@@ -389,3 +389,32 @@ describe("README samples: who may call them", () => {
     ]);
   });
 });
+
+describe("fileInbound", () => {
+  test("files a mail once, however often it is handed over", async () => {
+    const t = convexTest(schema, modules);
+    for (let i = 0; i < 2; i++) {
+      expect(
+        await t.mutation(internal.readmeExamples.fileInbound, {
+          messageId: "m1",
+          provider: "ses",
+          from: { address: "customer@example.net" },
+          to: [{ address: "support@example.com" }],
+          cc: [],
+          subject: "Hello",
+          text: "Hi",
+          bodyByReference: false,
+          hasRemoteImages: false,
+          attachments: [],
+          verdicts: { dmarc: "pass" },
+          threadId: "t1",
+          headers: [],
+        }),
+      ).toEqual({ handled: true });
+    }
+    const rows = await t.run(
+      async (ctx) => await ctx.db.query("mailbox").collect(),
+    );
+    expect(rows).toMatchObject([{ messageId: "m1" }]);
+  });
+});

@@ -5,9 +5,9 @@ Read, retry, remove and hand in received mail. Every method here is on `Email`; 
 Received mail is stored as a message with the status `received`, and a separate inbound row tracks its progress through these states:
 
 - `received`: the notification or raw message is stored and waiting to be processed. No row stays so for good: one whose processing was lost is found within two hours and processed again, or ends `failed`.
-- `fetched`: the message is stored and your `onInbound` call is queued or running.
+- `fetched`: the message is stored and your `onInbound` call is queued or running. No row stays so for good either: one whose call is over, with nothing recorded of how it ended, is found in the same time and becomes `unhandled`.
 - `handled`: `onInbound` returned `handled: true`.
-- `unhandled`: `onInbound` returned `handled: false` or threw, was canceled, or is not configured (the row's `appNote` then reads `no onInbound handler configured`).
+- `unhandled`: `onInbound` returned `handled: false` or threw, was canceled, is not configured (the row's `appNote` then reads `no onInbound handler configured`), or ended and nobody knows how (`how the onInbound call ended was never recorded: it may have done its work`).
 - `failed`: the message could not be fetched or processed; the row's `failure` says why.
 
 [`listUnhandled`](#listunhandled) shows the last two states, and [`retryInbound`](#retryinbound) acts on them.
@@ -102,7 +102,7 @@ Try an `unhandled` or `failed` inbound message again. It needs an action `ctx`.
 **Behaviour:**
 
 - A `failed` row runs the whole pipeline again (fetch, parse, store, `onInbound`), with its attempt count reset. If it fails again, [`onInboundFailed`](hooks.md#oninboundfailed) is called again.
-- An `unhandled` row that has a stored message calls your [`onInbound`](hooks.md#oninbound) again and does nothing else. The message is passed with its bodies inline, or `bodyByReference` when text and HTML together are over 256 KiB.
+- An `unhandled` row that has a stored message calls your [`onInbound`](hooks.md#oninbound) again and does nothing else. The message is passed with its bodies inline, or `bodyByReference` when text and HTML together are over 256 KiB. The call before may have done its work, when how it ended was never recorded, so your hook has to [allow for that](hooks.md#oninbound).
 - A row in any other state, or an `unhandled` row with no stored message, is left alone: `acted` is `false`.
 - The call takes the row id only: there is no `tenant` argument and the component does not check one. Authorize the caller yourself.
 

@@ -20,7 +20,9 @@ export const mailbox = defineTable({
   text: v.optional(v.string()), // absent when the body came by reference
   attachments: v.array(v.object({ id: v.string(), filename: v.string() })),
   at: v.number(),
-}).index("by_thread", ["tenant", "threadId", "at"]);
+})
+  .index("by_thread", ["tenant", "threadId", "at"])
+  .index("by_message", ["messageId"]);
 
 /** Set as `onInbound`: file each message under its thread. */
 export const fileInbound = internalMutation({
@@ -30,6 +32,12 @@ export const fileInbound = internalMutation({
       // Not handled: it stays in `listUnhandled` for a person to look at.
       return { handled: false, note: "DMARC failed" };
     }
+    // A retry can hand over a message that is filed already.
+    const filed = await ctx.db
+      .query("mailbox")
+      .withIndex("by_message", (q) => q.eq("messageId", m.messageId))
+      .first();
+    if (filed) return { handled: true };
     await ctx.db.insert("mailbox", {
       tenant: m.tenant,
       threadId: m.threadId,
