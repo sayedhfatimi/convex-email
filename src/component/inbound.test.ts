@@ -5210,7 +5210,7 @@ describe("mail that is too large to be read as a whole", () => {
     const s = await setupLarge(0);
     const limits: number[][] = [];
     s.setFetch(async (_creds, _n, keep) => {
-      limits.push([keep.maxFile, keep.maxBodies]);
+      limits.push([keep.maxFile, keep.maxBodies, keep.maxWhole]);
       if (limits.length === 1) {
         await s.meanwhile(async () => {
           const [row] = await s.rows();
@@ -5231,6 +5231,8 @@ describe("mail that is too large to be read as a whole", () => {
     const [first, second] = limits;
     expect(second?.[0]).toBeLessThan(first?.[0] ?? 0);
     expect(second?.[1]).toBeLessThan(first?.[1] ?? 0);
+    // A small mail of very many lines, each in many mails, takes too much too.
+    expect(second?.[2]).toBeLessThan(first?.[2] ?? 0);
     expect(s.wrong).toEqual([]);
   });
 });
