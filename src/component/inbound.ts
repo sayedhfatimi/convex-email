@@ -940,22 +940,31 @@ export const processed = internalMutation({
 /** `workId` is unknown when an earlier version queued the run. */
 type LostRun = { inboundId: Id<"inbound">; workId?: WorkId };
 
+/** Whether an argument was refused: in Convex's words, and in convex-test's. */
+const isRefusal = (error: unknown) =>
+  /ArgumentValidationError|Validator error/.test(String(error));
+
 /**
  * Which of these runs are over. Workpool refuses all when one id is none of its
  * own, as after an import into another deployment: each is then asked about by
- * itself, and one that it refuses is a run that will never be heard of.
+ * itself, and one that it refuses is a run that will never be heard of. Any other failure says
+ * nothing about a run, and ends this look: the next one asks again.
  */
 async function areOver(ctx: QueryCtx, ids: WorkId[]): Promise<boolean[]> {
   try {
     const runs = await callbacks.statusBatch(ctx, ids);
     return runs.map((run) => run.state === "finished");
-  } catch {
+  } catch (error) {
+    if (!isRefusal(error)) throw error;
     const over: boolean[] = [];
     for (const id of ids) {
       over.push(
         await callbacks.status(ctx, id).then(
           (run) => run.state === "finished",
-          () => true,
+          (error) => {
+            if (!isRefusal(error)) throw error;
+            return true;
+          },
         ),
       );
     }
