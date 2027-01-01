@@ -1510,7 +1510,7 @@ describe("cleanup.run", () => {
         });
       });
 
-      test("looking for work takes none of the room that the first message needs", async () => {
+      test("the first message found gets forward when looking for it has used up its room", async () => {
         // As little as a caller may leave, and a message that is found last:
         // its attachments would fit, had nothing been read before it.
         const { inComponent, cleanup } = await setup({ databaseQueries: 302 });
