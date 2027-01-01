@@ -138,13 +138,15 @@ function headerDate(raw: string | undefined): number {
   return v ? Date.parse(v) : Number.NaN;
 }
 
-/** Null when the attachment was skipped for size. */
+/** Null when the attachment was skipped for its size, or couldn't be stored. */
 async function fetchAttachment(
   apiKey: string,
   emailId: string,
   meta: Json,
   limit: number,
-  take: (file: Blob) => Promise<Pick<ParsedAttachment, "content" | "stored">>,
+  take: (
+    file: Blob,
+  ) => Promise<Pick<ParsedAttachment, "content" | "stored"> | null>,
 ): Promise<ParsedAttachment | null> {
   const id = str(meta.id);
   if (!id) return null;
@@ -193,11 +195,13 @@ async function fetchAttachment(
   const contentType = str(source.content_type) || "application/octet-stream";
   let file: Blob | null;
   try {
-    file = await readCappedBlob(res, limit, contentType.slice(0, 255));
+    file = await readCappedBlob(res, limit, contentType);
   } catch {
     throw new Error("Resend attachment download failed");
   }
   if (!file) return null;
+  const taken = await take(file);
+  if (!taken) return null;
   const contentId = stripAngles(str(source.content_id));
   const disposition =
     str(source.content_disposition).toLowerCase() === "inline" ||
@@ -210,7 +214,7 @@ async function fetchAttachment(
     size: file.size,
     ...(contentId ? { contentId } : {}),
     disposition,
-    ...(await take(file)),
+    ...taken,
   };
 }
 
@@ -269,10 +273,8 @@ export async function fetchResendInbound(
       limit,
       async (file) => {
         if (inMemory + file.size > RESEND_MAX_BYTES) {
-          return {
-            content: new ArrayBuffer(0),
-            stored: await keep.store(file),
-          };
+          const stored = await keep.store(file);
+          return stored && { content: new ArrayBuffer(0), stored };
         }
         inMemory += file.size;
         return { content: await file.arrayBuffer() };

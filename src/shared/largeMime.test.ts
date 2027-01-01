@@ -51,6 +51,8 @@ const file = (content: string, encoding = "base64", name = "a.png") =>
     "",
   ) + content;
 
+const named = (name: string) => file("QUJD", "base64", name);
+
 const text = (content: string, type = "text/plain") =>
   lines(`Content-Type: ${type}`, "") + content;
 
@@ -312,7 +314,8 @@ describe("files", () => {
     expect(mail.text).toBe("Hello");
     expect(mail.html).toBeUndefined();
     expect(mail.attachments.map((a) => a.bytes)).toEqual(["<script>", "x"]);
-    expect(mail.keep.files.map((f) => f.type.length)).toEqual([9, 255]);
+    // Whoever stores them sees to it that Convex takes the type.
+    expect(mail.keep.files.map((f) => f.type)).toEqual(["text/html", long]);
   });
 
   test("what can't be stored fails the mail, and stops the download", async () => {
@@ -333,6 +336,20 @@ describe("files", () => {
       parseLargeMime(mail, createFakeKeep({ store })),
     ).rejects.toThrow("no room");
     expect(cancel).toHaveBeenCalled();
+  });
+
+  test("one that is said to be impossible to store is left out", async () => {
+    const files = createFakeKeep();
+    let count = 0;
+    const store: Keep["store"] = async (file) =>
+      count++ === 1 ? null : await files.store(file);
+    const parsed = await parseLargeMime(
+      streamOf(multipart(text("Hello"), ...["a", "b", "c"].map(named))),
+      { ...files, store },
+    );
+    expect(parsed.attachments.map((a) => a.filename)).toEqual(["a", "c"]);
+    expect(parsed.text).toBe("Hello");
+    expect(parsed.truncated).toBe(true);
   });
 });
 

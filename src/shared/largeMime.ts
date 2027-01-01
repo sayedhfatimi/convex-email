@@ -14,8 +14,6 @@ const MAX_BOUNDARIES = 1024 * 1024;
 const MAX_FILES = 100;
 /** A longer line ends no part, and the parser takes no longer header. */
 const MAX_LINE = 2 * 1024 * 1024 + 1;
-/** As much of a file's type as the attachment says it has. */
-const MAX_TYPE = 255;
 /** A file is decoded in pieces of this size. */
 const PIECE = 256 * 1024;
 
@@ -37,7 +35,8 @@ export type StoredFile = NonNullable<ParsedAttachment["stored"]>;
 
 /** How a mail that is too large to be read as a whole is taken in. */
 export type Keep = {
-  store: (file: Blob) => Promise<StoredFile>;
+  /** null: the file can't be stored, and is left out. */
+  store: (file: Blob) => Promise<StoredFile | null>;
   /** See `MAX_WHOLE_MAIL`. */
   maxWhole: number;
   /** A file with more bytes than about this is left out. */
@@ -171,7 +170,7 @@ class Rest {
   }
 
   /** What stands for an attachment whose bytes aren't here. */
-  mark(encoding: string, file?: StoredFile): void {
+  mark(encoding: string, file?: StoredFile | null): void {
     const mark = `${this.name}${this.marks++}`;
     if (file) this.files.set(mark, file);
     else this.truncated = true;
@@ -309,7 +308,7 @@ class FilePart implements Sink {
     if (!isBounded && decoder.chunks && decoder.pendingLineBreak) {
       this.file.add(decoder.pendingLineBreak);
     }
-    return this.file.toBlob(this.type.slice(0, MAX_TYPE));
+    return this.file.toBlob(this.type);
   }
 }
 

@@ -4,6 +4,7 @@ import { isNonRetryableError } from "@convex-dev/workpool";
 import {
   createFunctionHandle,
   type FunctionReference,
+  getFunctionName,
   makeFunctionReference,
 } from "convex/server";
 import { ConvexError } from "convex/values";
@@ -18,6 +19,7 @@ import {
 } from "../../test/app/script.js";
 import receivingEmail from "../../test/fixtures/resend/receiving-email.json";
 import sesReceived from "../../test/fixtures/ses/received.json";
+import { refuseFilesAsConvexDoes } from "../../test/storage.js";
 import { createFakeAdapter, createFakeKeep } from "../adapters/fake.js";
 import {
   resetAdaptersForTesting,
@@ -25,7 +27,7 @@ import {
 } from "../adapters/registry.js";
 import { resendAdapter } from "../adapters/resend/index.js";
 import { sesAdapter } from "../adapters/ses/index.js";
-import { type Keep, parseMail } from "../shared/largeMime.js";
+import { type Keep, MAX_WHOLE_MAIL, parseMail } from "../shared/largeMime.js";
 import { readMessageIds } from "../shared/mailIds.js";
 import { parseMime } from "../shared/mime.js";
 import { sanitizeInboundHtml } from "../shared/sanitize.js";
@@ -46,6 +48,35 @@ import type { Doc, Id } from "./_generated/dataModel.js";
 // As it is, unless a test has it fail.
 vi.mock("../shared/sanitize.js", { spy: true });
 vi.mock("../shared/largeMime.js", { spy: true });
+
+type RunMutation = (f: FunctionReference<"mutation">, args: object) => unknown;
+const mutations = vi.hoisted(() => ({
+  /** Called for each mutation an action calls: `run` does what was asked for. */
+  around: undefined as
+    | ((name: string, run: () => unknown) => unknown)
+    | undefined,
+}));
+vi.mock("./_generated/server.js", async (importActual) => {
+  const actual = await importActual<typeof import("./_generated/server.js")>();
+  const wrapped = <T extends object>(ctx: T): T => {
+    const { runMutation } = ctx as { runMutation: RunMutation };
+    const runAround: RunMutation = (f, args) => {
+      const run = () => runMutation(f, args);
+      const { around } = mutations;
+      return around ? around(getFunctionName(f), run) : run();
+    };
+    return { ...ctx, runMutation: runAround };
+  };
+  type Definition = { handler: (ctx: object, args: object) => unknown };
+  return {
+    ...actual,
+    internalAction: (f: Definition) =>
+      actual.internalAction({
+        ...f,
+        handler: (ctx: object, args: object) => f.handler(wrapped(ctx), args),
+      } as never),
+  };
+});
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
 
@@ -250,7 +281,16 @@ async function setup(
   };
 }
 
+/** Undone after each test. */
+let refusals: ReturnType<typeof refuseFilesAsConvexDoes> | undefined;
+const refuseFiles = (...also: Parameters<typeof refuseFilesAsConvexDoes>) => {
+  refusals?.mockRestore();
+  refusals = refuseFilesAsConvexDoes(...also);
+};
+
 afterEach(() => {
+  refusals?.mockRestore();
+  mutations.around = undefined;
   vi.useRealTimers();
   resetAdaptersForTesting();
   resetScript();
@@ -5193,6 +5233,205 @@ describe("mail that is too large to be read as a whole", () => {
     expect(second?.[1]).toBeLessThan(first?.[1] ?? 0);
     expect(s.wrong).toEqual([]);
   });
+});
+
+describe("a file that can't be stored as it comes", () => {
+  const ODD = ["pdf", "garbage", "image/png x", "a/b/c", "a/b;c", "é/b"];
+  const MIME = [
+    "From: Bob <bob@example.com>",
+    "To: support@example.com",
+    "Subject: Files",
+    "Message-ID: <files@example.com>",
+    "Content-Type: multipart/mixed; boundary=b",
+    "",
+    "--b",
+    "",
+    "Here they are",
+    ...ODD.flatMap((type, i) => [
+      "--b",
+      `Content-Type: ${type}`,
+      `Content-Disposition: attachment; filename=${i}`,
+      "Content-Transfer-Encoding: base64",
+      "",
+      btoa(`file ${i}`),
+    ]),
+    "--b--",
+    "",
+  ].join("\r\n");
+  const streamOf = (text: string) =>
+    new Blob([text]).stream() as ReadableStream<Uint8Array>;
+
+  const filesOf = async (s: Awaited<ReturnType<typeof setup>>) => {
+    const rows = (await s.inComponent((ctx) =>
+      ctx.db.query("attachments").collect(),
+    )) as Doc<"attachments">[];
+    return await Promise.all(
+      rows.map(async (a) => [a.contentType, await s.text(a.storageId)]),
+    );
+  };
+  const storedFiles = async (s: Awaited<ReturnType<typeof setup>>) =>
+    (await s.inComponent((ctx) =>
+      ctx.db.system.query("_storage").collect(),
+    )) as { _id: string; contentType?: string }[];
+
+  test.each([
+    ["as a whole", MAX_WHOLE_MAIL],
+    ["as it comes in", 1],
+  ])(
+    "with a type that is none, in a mail read %s, it arrives all the same",
+    async (_, maxWhole) => {
+      const s = await setup({ onInbound: true });
+      refuseFiles();
+      s.setFetch((_creds, _n, keep) =>
+        parseMail(streamOf(MIME), { ...keep, maxWhole }),
+      );
+      await s.notify(note());
+      expect(last()).toMatchObject({ subject: "Files", text: "Here they are" });
+      expect(last().truncated).toBeUndefined();
+      // The message says what the mail did.
+      const parsed = await parseMime(
+        new TextEncoder().encode(MIME).buffer as ArrayBuffer,
+      );
+      const said = parsed.attachments.map((a) => a.contentType);
+      expect(said.slice(0, 4)).toEqual(ODD.slice(0, 4));
+      expect(await filesOf(s)).toEqual(
+        said.map((type, i) => [type, `file ${i}`]),
+      );
+      expect(last().attachments.map((a) => a.contentType)).toEqual(said);
+      const types = (await storedFiles(s)).map((f) => f.contentType);
+      // The one of `a/b;c` is read as `a/b`.
+      expect(types.filter((t) => t !== undefined).sort()).toEqual([
+        "a/b",
+        "text/plain",
+      ]);
+    },
+  );
+
+  /** Two files, in memory or stored at once, of which one is too much. */
+  const twoFiles = (isLarge: boolean) => async (keep: Keep) => {
+    const attachments: ParsedInbound["attachments"] = [];
+    let truncated = false;
+    for (const content of ["fine", "too much"]) {
+      const a = {
+        filename: content,
+        contentType: "text/plain",
+        size: content.length,
+        disposition: "attachment" as const,
+      };
+      const file = new Blob([content], { type: "text/plain" });
+      if (!isLarge) {
+        attachments.push({ ...a, content: await file.arrayBuffer() });
+        continue;
+      }
+      const stored = await keep.store(file);
+      if (stored) {
+        attachments.push({ ...a, content: new ArrayBuffer(0), stored });
+      } else truncated = true;
+    }
+    return mail({ attachments, ...(truncated ? { truncated } : {}) });
+  };
+
+  test.each([false, true])(
+    "one that is refused again and again is left out, and said to be (%s)",
+    async (isLarge) => {
+      const s = await setup({ onInbound: true, onInboundFailed: true });
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+      let tries = 0;
+      s.setFetch(async (_creds, _n, keep) => {
+        tries += 1;
+        return await twoFiles(isLarge)(keep);
+      });
+      refuseFiles((file) => file.size === 8);
+      await s.notify(note());
+      // It may have been so for a moment only.
+      expect(tries).toBe(4);
+      expect(receivedFailures).toEqual([]);
+      expect(receivedInbound).toHaveLength(1);
+      expect(last()).toMatchObject({ text: "hi", truncated: true });
+      expect(await filesOf(s)).toEqual([["text/plain", "fine"]]);
+      // Nothing else is left: the text and the one file.
+      expect(await storedFiles(s)).toHaveLength(2);
+      expect(logged.mock.calls.flat().join("\n")).toMatch(
+        /left out .*no room for this file/,
+      );
+      logged.mockRestore();
+    },
+  );
+
+  test("a mail's files are noted on its row before the message is stored", async () => {
+    const s = await setup({ onInbound: true });
+    const kinds = ["a", "b", "c"].flatMap((c) => Array(8).fill(c));
+    s.setMail(
+      mail({
+        html: "<p>hi</p>",
+        attachments: kinds.map((c, i) => ({
+          filename: `${i}`,
+          contentType: "text/plain",
+          size: 1,
+          disposition: "attachment",
+          content: new TextEncoder().encode(c).buffer as ArrayBuffer,
+        })),
+      }),
+    );
+    let noted = 0;
+    mutations.around = async (name, run) => {
+      const result = await run();
+      const [row] = await s.rows();
+      if (name === "held:hold") noted = row?.heldFiles?.length ?? 0;
+      return result;
+    };
+    await s.notify(note());
+    // The text, the HTML and 24 attachments, all but the last six.
+    expect(noted).toBe(20);
+    const [message] = await s.messages();
+    expect(await s.text(message?.textStorageId)).toBe("hi");
+    expect(await s.text(message?.htmlStorageId)).toContain("hi");
+    expect((await filesOf(s)).map(([, content]) => content)).toEqual(kinds);
+    expect(await storedFiles(s)).toHaveLength(26);
+    expect((await s.rows())[0]).not.toHaveProperty("heldFiles");
+  });
+
+  test.each([false, true])(
+    "one that is refused once is there after the next try (%s)",
+    async (isLarge) => {
+      const s = await setup({ onInbound: true });
+      let tries = 0;
+      s.setFetch(async (_creds, _n, keep) => {
+        tries += 1;
+        return await twoFiles(isLarge)(keep);
+      });
+      refuseFiles((file) => tries === 1 && file.size === 8);
+      await s.notify(note());
+      expect(tries).toBe(2);
+      expect(last().truncated).toBeUndefined();
+      expect(last().attachments).toHaveLength(2);
+      expect(await storedFiles(s)).toHaveLength(3);
+    },
+  );
+
+  test.each([false, true])(
+    "when none can be, the mail fails, and none is left out (%s)",
+    async (isLarge) => {
+      const s = await setup({ onInbound: true, onInboundFailed: true });
+      s.setFetch(async (_creds, _n, keep) => ({
+        ...(await twoFiles(isLarge)(keep)),
+        text: undefined,
+      }));
+      refuseFiles(() => true);
+      await s.notify(note());
+      expect(receivedInbound).toEqual([]);
+      expect(receivedFailures).toMatchObject([
+        { tries: 4, failure: expect.stringContaining("no room") },
+      ]);
+      expect(await storedFiles(s)).toEqual([]);
+
+      refuseFiles();
+      const [row] = await s.rows();
+      await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+      await s.drain();
+      expect(last().attachments).toHaveLength(2);
+    },
+  );
 });
 
 describe("onInboundFailed", () => {

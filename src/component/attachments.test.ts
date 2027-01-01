@@ -2,6 +2,7 @@
 
 import { convexTest } from "convex-test";
 import { describe, expect, test } from "vitest";
+import { refuseFilesAsConvexDoes } from "../../test/storage.js";
 import { api } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
 import schema from "./schema.js";
@@ -89,6 +90,30 @@ describe("attachment metadata", () => {
     ).rejects.toThrow(
       "attachment: contentType must not contain control characters",
     );
+  });
+
+  test("one of received mail is accepted, whatever it says its type is", async () => {
+    const t = setup();
+    const refusals = refuseFilesAsConvexDoes();
+    try {
+      await store(t, { contentType: "pdf" });
+      await store(t, { contentType: "text/plain" });
+    } finally {
+      refusals.mockRestore();
+    }
+    const said = await t.run(async (ctx) => {
+      const rows = await ctx.db.query("attachments").collect();
+      return await Promise.all(
+        rows.map(async (a) => [
+          a.contentType,
+          (await ctx.db.system.get(a.storageId))?.contentType ?? null,
+        ]),
+      );
+    });
+    expect(said).toEqual([
+      ["pdf", null],
+      ["text/plain", "text/plain"],
+    ]);
   });
 
   test("normal metadata is still accepted", async () => {
