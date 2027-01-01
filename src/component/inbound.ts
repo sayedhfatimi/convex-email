@@ -12,7 +12,7 @@ import { mergePages, readPage } from "../shared/creationOrder.js";
 import { htmlToText } from "../shared/htmlToText.js";
 import { parseMime } from "../shared/mime.js";
 import { sanitizeInboundHtml } from "../shared/sanitize.js";
-import { messageIds } from "../shared/threading.js";
+import { bracketed, messageIds, ownMessageId } from "../shared/threading.js";
 import type {
   Addr,
   InboundForApp,
@@ -112,6 +112,8 @@ const truncate = (s: string, max: number) =>
 /** Runs of white space as one space: a server may fold a header anywhere in one. */
 const unfolded = (s: string) => s.replace(/[ \t\r\n]+/g, " ").trim();
 
+const withoutSpace = (s: string) => s.replace(/\s+/g, "");
+
 /**
  * Whether Convex refused a mutation for now only: others kept changing what it
  * had read, as mails with one Message-ID do when many arrive at once, or the
@@ -168,23 +170,14 @@ function bound(parsed: ParsedInbound) {
     return out;
   };
   // Every msg-id is kept in `<…>` form, whatever the adapter (or raw MIME)
-  // handed over, so a bare id from one source still matches another's. The
-  // size cap comes first and the brackets go by index scans: no regex ever
-  // runs over a sender-controlled id.
+  // handed over, so a bare id from one source still matches another's.
   const id = (s: string | undefined) => {
     if (s === undefined) return undefined;
     if (bytes(s) > MAX_ID + 2) {
       truncated = true;
       return undefined;
     }
-    const t = s.trim();
-    let start = 0;
-    let end = t.length;
-    while (start < end && t[start] === "<") start++;
-    while (end > start && t[end - 1] === ">") end--;
-    const inner = t.slice(start, end).trim();
-    if (!inner) return undefined;
-    const out = `<${inner}>`;
+    const out = bracketed(s);
     if (bytes(out) > MAX_ID) {
       truncated = true;
       return undefined;
@@ -233,8 +226,17 @@ function bound(parsed: ParsedInbound) {
   const cc = list(parsed.cc);
   const replyTo = list(parsed.replyTo);
   const subject = cut(parsed.subject, MAX_SUBJECT);
-  const rfcMessageId = id(parsed.messageId);
-  const answered = nearest(messageIds(parsed.inReplyTo ?? ""), MAX_ANSWERED);
+  const rfcMessageId = id(ownMessageId(parsed.messageId ?? ""));
+  // `<id> from Bob <bob@x.io>` names a person too. That is no id, unless the
+  // header says nothing else: then it only looks like an address.
+  const people = [parsed.from, ...parsed.to, ...parsed.cc, ...parsed.replyTo];
+  const named = new Set(people.map((a) => `<${normalizeAddress(a.address)}>`));
+  const isId = (x: string) =>
+    !named.has(x.toLowerCase()) || x === bracketed(parsed.inReplyTo ?? "");
+  const answered = nearest(
+    messageIds(parsed.inReplyTo ?? "").filter(isId),
+    MAX_ANSWERED,
+  );
   const inReplyTo = answered.length > 0 ? answered.join(" ") : undefined;
   // `truncated` is read last: every cut above has been counted by now.
   return {
@@ -706,14 +708,18 @@ export const processed = internalMutation({
   },
 });
 
-/** Nearest first: In-Reply-To, then References, each from the last. */
-const candidateIds = (inReplyTo: string | undefined, references: string[]) =>
-  [
-    ...new Set([
-      ...messageIds(inReplyTo ?? "").reverse(),
-      ...[...references].reverse(),
-    ]),
-  ].slice(0, MAX_THREAD_CANDIDATES);
+/**
+ * Nearest first: In-Reply-To, then References, each from the last. One with
+ * white space in it comes as it is written, then without.
+ */
+const candidateIds = (inReplyTo: string | undefined, references: string[]) => {
+  const ids = [
+    ...messageIds(inReplyTo ?? "").reverse(),
+    ...[...references].reverse(),
+  ];
+  const nearest = [...new Set(ids)].slice(0, MAX_THREAD_CANDIDATES);
+  return new Set(nearest.flatMap((id) => [id, withoutSpace(id)]));
+};
 
 /**
  * Our own messages among those that carry one Message-ID, oldest first. Ours is
@@ -969,6 +975,26 @@ type Copies = {
  * had it. Only INBOUND mail counts: our own outbound copy looping back is not a
  * duplicate.
  */
+/**
+ * The latest messages stored under `mail`'s Message-ID. Versions before 0.3.0
+ * left a comment behind the id in it, so then those come after.
+ */
+async function* withItsId(
+  ctx: Pick<MutationCtx, "db">,
+  mail: Mail,
+  room: Room,
+): AsyncGenerator<Doc<"messages">> {
+  const ids = new Set([mail.rfcMessageId]);
+  const written =
+    mail.headers.find((h) => h.name.toLowerCase() === "message-id")?.value ??
+    "";
+  const before = bracketed(written);
+  if (before && ownMessageId(written) === mail.rfcMessageId) ids.add(before);
+  for (const id of ids) {
+    yield* within(room, sameId(ctx, mail.tenant, id).order("desc"));
+  }
+}
+
 async function findCopies(
   ctx: Pick<MutationCtx, "db">,
   mail: Mail,
@@ -979,8 +1005,7 @@ async function findCopies(
   let fresh = recipients;
   let copyOf: Doc<"messages"> | undefined;
   let reused = false;
-  const stored = sameId(ctx, mail.tenant, mail.rfcMessageId).order("desc");
-  for await (const m of within(room, stored)) {
+  for await (const m of withItsId(ctx, mail, room)) {
     // Ours: nothing to compare.
     if (m.direction !== "inbound") continue;
     const is = compare(m);
@@ -1011,8 +1036,8 @@ async function otherCopies(
 ): Promise<string[]> {
   const compare = comparison(mail);
   const ids: string[] = [];
-  const stored = sameId(ctx, mail.tenant, mail.rfcMessageId).order("desc");
-  for await (const m of within(new Room(MAX_NAMED_COPIES_BYTES), stored)) {
+  const room = new Room(MAX_NAMED_COPIES_BYTES);
+  for await (const m of withItsId(ctx, mail, room)) {
     if (
       m.direction === "inbound" &&
       m._id !== messageId &&
@@ -1299,7 +1324,7 @@ export const commit = internalMutation({
     const threadId =
       thread?.threadId ??
       args.references[0] ??
-      candidateIds(args.inReplyTo, [])[0] ??
+      messageIds(args.inReplyTo ?? "").at(-1) ??
       rfcMessageId;
 
     const now = Date.now();

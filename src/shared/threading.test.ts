@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { buildReferences, generateMessageId, messageIds } from "./threading.js";
+import {
+  buildReferences,
+  generateMessageId,
+  messageIds,
+  ownMessageId,
+} from "./threading.js";
 
 describe("generateMessageId", () => {
   it("has the expected shape and is unique", () => {
@@ -43,6 +48,26 @@ describe("buildReferences", () => {
       }),
     ).toEqual(["<a@x>", "<b@x>"]);
   });
+
+  it("writes the white space of a folded id as a space", () => {
+    // Providers refuse a header with a tab in it.
+    expect(
+      buildReferences({ rfcMessageId: "<b\tc@x>", references: ["<a \td@x>"] }),
+    ).toEqual(["<a d@x>", "<b c@x>"]);
+  });
+});
+
+describe("ownMessageId", () => {
+  it.each<[string, string, string]>([
+    ["an id", "<a@x>", "<a@x>"],
+    ["a comment behind it", "<a@x> (added by b@x.io)", "<a@x>"],
+    ["an id with a space", "<a b@x> (c)", "<a b@x>"],
+    ["two ids", "<a@x> <b@x>", "<a@x> <b@x>"],
+    ["no angle brackets", '"a b"@x', '"a b"@x'],
+    ["nothing", "", ""],
+  ])("%s", (_, raw, id) => {
+    expect(ownMessageId(raw)).toBe(id);
+  });
 });
 
 describe("messageIds", () => {
@@ -59,7 +84,12 @@ describe("messageIds", () => {
     ["an unclosed comment", "Re :( <a@x> (b) <b@x>", ["<a@x>", "<b@x>"]],
     ["an unclosed quote", `5" nails <a@x>`, ["<a@x>"]],
     ["brackets in an id", `<"a(b"@x>`, [`<"a(b"@x>`]],
-    ["an id folded in two", "<abc\r\n def@x>", ["<abcdef@x>"]],
+    ["an id folded in two", "<abc\r\n def@x>", ["<abc def@x>"]],
+    [
+      "an id with a space in it",
+      "< Bob S.1@x > <b@x>",
+      ["<Bob S.1@x>", "<b@x>"],
+    ],
     ["one that never ends", "<a@x> <b@x", ["<a@x>", "<b@x>"]],
     ["brackets twice", "<<a@x>>", ["<a@x>"]],
     ["a bare id", "a@x", ["<a@x>"]],

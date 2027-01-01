@@ -2002,6 +2002,86 @@ describe("Message-ID form", () => {
     expect(stored?.truncated).toBeUndefined();
   });
 
+  /** Hands in raw mail with these headers, and gives the message stored. */
+  const handIn = async (
+    s: Awaited<ReturnType<typeof setup>>,
+    ...headers: string[]
+  ) => {
+    await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: new TextEncoder().encode([...headers, "", "hi"].join("\r\n"))
+        .buffer as ArrayBuffer,
+      source: "router",
+    });
+    await s.drain();
+    return (await s.messages()).at(-1);
+  };
+  const BOB = "From: Bob <bob@example.com>";
+
+  test.each<[string, string, string]>([
+    ["with a space", "<Bob Smith.1@pc>", "<Bob Smith.1@pc>"],
+    ["folded in both", "<a-long\r\n\tid@x>", "<a-long\r\n\tid@x>"],
+    ["folded in the answer", "<a-long-id@x>", "<a-long-\r\n id@x>"],
+    ["with a comment", "<m9@x> (added by postmaster@relay)", "<m9@x>"],
+    ["after words", "Id <m9@x>", "<m9@x>"],
+  ])("an id is found however it is written: %s", async (_, id, cited) => {
+    for (const header of ["In-Reply-To", "References"]) {
+      const s = await setup({ onInbound: true });
+      const root = "References: <root@x>";
+      await handIn(s, BOB, `Message-ID: ${id}`, root);
+      const answer = await handIn(
+        s,
+        BOB,
+        "Message-ID: <re@x>",
+        `${header}: ${cited}`,
+      );
+      expect(answer?.threadId).toBe("<root@x>");
+      resetAdaptersForTesting();
+      vi.useRealTimers();
+    }
+  });
+
+  test.each<[string, string]>([
+    ["two ids", "<a@x> <b@x>"],
+    ["no angle brackets", "a@x (Monday)"],
+    ["a quoted part without them", '"a b"@x'],
+    ["only a comment", "(<a@x>)"],
+  ])("a Message-ID that isn't one id is kept as written: %s", async (_, id) => {
+    const s = await setup({ onInbound: true });
+    const stored = await handIn(s, BOB, `Message-ID: ${id}`);
+    expect(stored?.rfcMessageId).toBe(`<${id.replace(/^<|>$/g, "")}>`);
+  });
+
+  test("an address in an In-Reply-To names no thread", async () => {
+    const s = await setup({ onInbound: true });
+    const answer = async (n: number, cited: string) =>
+      await handIn(
+        s,
+        "From: Eve <eve@x.io>",
+        "To: Bob <bob@x.io>",
+        `Message-ID: <re${n}@x>`,
+        `In-Reply-To: ${cited}`,
+      );
+    const threads = [];
+    for (const [i, cited] of [
+      "<q0@x> from Bob <Bob@x.io>",
+      "Bob <bob@x.io>'s message of Monday <q1@x>",
+      "Message from Bob <bob@x.io> of Monday",
+      "<q3@x> to <eve@x.io>",
+      // Nothing else is there, so it is an id that looks like an address.
+      "<bob@x.io>",
+    ].entries()) {
+      threads.push((await answer(i, cited))?.threadId);
+    }
+    expect(threads).toEqual([
+      "<q0@x>",
+      "<q1@x>",
+      "<re2@x>",
+      "<q3@x>",
+      "<bob@x.io>",
+    ]);
+  });
+
   test("an In-Reply-To with more ids than are kept is cut to the last", async () => {
     const s = await setup({ onInbound: true });
     const ids = Array.from({ length: 12 }, (_, i) => `<p${i}@x>`);
