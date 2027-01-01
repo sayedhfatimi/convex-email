@@ -5748,7 +5748,11 @@ describe("onInboundFailed", () => {
         await ctx.runMutation(
           (s.email as unknown as { inbound: { processed: never } }).inbound
             .processed,
-          { workId: "w", context: { inboundId, rerun }, result } as never,
+          {
+            workId: "w",
+            context: { inboundId, tries: 2, rerun },
+            result,
+          } as never,
         );
       });
     };
@@ -5902,6 +5906,101 @@ describe("onInboundFailed", () => {
     await s.drain();
     expect(turn).toBe(2);
     expect(receivedInbound).toHaveLength(1);
+  });
+
+  describe("a run that Convex says failed, though what it recorded is there", () => {
+    const LOST = "connection lost";
+    /** The first run was ended for `error`, and goes on all the same. */
+    const isEnded = async (
+      s: Awaited<ReturnType<typeof setup>>,
+      error: string | undefined,
+    ) => {
+      if (error === undefined) return;
+      const [row] = await s.rows();
+      await over(s, row?._id, { kind: "failed", error });
+    };
+    const sayLost = () => {
+      mutations.around = async (name, run) => {
+        const result = await run();
+        if (name === "inbound:fetchFailed") throw new Error(LOST);
+        return result;
+      };
+    };
+
+    test.each([
+      ["the first run", undefined, 2],
+      ["one after a run that failed", "boom", 3],
+      ["one without HTML", "timed out", 3],
+    ])("leaves the next its turn: %s", async (_, error, count) => {
+      const s = await setup({ onInbound: true, onInboundFailed: true });
+      let fetches = 0;
+      s.setFetch(async () => {
+        fetches += 1;
+        if (fetches === 1) await isEnded(s, error);
+        if (fetches < count) return await broken();
+        return mail();
+      });
+      sayLost();
+      await s.notify(note());
+      expect(fetches).toBe(count);
+      expect(failures()).toEqual([]);
+      expect(receivedInbound).toHaveLength(1);
+      expect((await s.rows())[0]?.state).toBe("handled");
+    });
+
+    test.each([
+      ["the first run", undefined, 4],
+      ["one after a run that failed", "boom", 5],
+      ["one without HTML", "timed out", 5],
+    ])(
+      "is followed by all the tries there are, and the mail ends: %s",
+      async (_, error, count) => {
+        const s = await setup({ onInbound: true, onInboundFailed: true });
+        let fetches = 0;
+        s.setFetch(async () => {
+          fetches += 1;
+          if (fetches === 1) await isEnded(s, error);
+          return await broken();
+        });
+        sayLost();
+        await s.notify(note());
+        expect(fetches).toBe(count);
+        expect(failures()).toMatchObject([{ tries: count }]);
+        expect((await s.rows())[0]?.state).toBe("failed");
+      },
+    );
+
+    /** Which of the runs are recorded: each bit is one. */
+    const patterns = Array.from({ length: 16 }, (_, i) => i);
+
+    test.each(patterns)(
+      "ends whichever of its runs are recorded, and a retry gets it (%i)",
+      async (pattern) => {
+        const s = await setup({ onInbound: true, onInboundFailed: true });
+        s.setFetch(broken);
+        let run = 0;
+        mutations.around = async (name, record) => {
+          if (name !== "inbound:fetchFailed") return await record();
+          if ((pattern >> run++) & 1) await record();
+          throw new Error(LOST);
+        };
+        await s.notify(note());
+        const [row] = await s.rows();
+        expect(row?.state).toBe("failed");
+        expect(failures()).toHaveLength(1);
+        // The first run of the retry isn't recorded, and is followed all the same.
+        mutations.around = async (name, record) => {
+          if (name === "inbound:fetchFailed") throw new Error(LOST);
+          return await record();
+        };
+        let again = 0;
+        s.setFetch(async () => (again++ === 0 ? await broken() : mail()));
+        await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+        await s.drain();
+        expect((await s.rows())[0]?.state).toBe("handled");
+        expect(receivedInbound).toHaveLength(1);
+      },
+    );
   });
 
   test.each([

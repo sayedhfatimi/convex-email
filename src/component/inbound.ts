@@ -363,10 +363,11 @@ const isTurnOf = (
  * Queue `process` for a row. A provider fetch first takes a slot from that
  * provider's budget, no earlier than `wait`, and is queued to start at it:
  * deferred, never dropped, and not counted as an attempt. `rerun`: see `process`.
+ * `row` is as it is from now on: the run has its turn for as long as `tries` stays.
  */
 async function enqueueProcess(
   ctx: MutationCtx,
-  row: Pick<Doc<"inbound">, "_id" | "provider">,
+  row: Pick<Doc<"inbound">, "_id" | "provider" | "tries">,
   { wait, rerun }: { wait?: number; rerun?: Rerun } = {},
 ): Promise<unknown> {
   let runAfter = wait;
@@ -390,7 +391,7 @@ async function enqueueProcess(
     { inboundId: row._id, rerun },
     {
       onComplete: internal.inbound.processed,
-      context: { inboundId: row._id, rerun },
+      context: { inboundId: row._id, tries: row.tries, rerun },
       ...(runAfter === undefined ? {} : { runAfter }),
     },
   );
@@ -805,22 +806,20 @@ export const fetchFailed = internalMutation({
   },
   handler: async (
     ctx,
-    { inboundId, tries, failure, mailId, rerun },
+    { inboundId, failure, mailId, rerun, ...run },
   ): Promise<null> => {
     const row = await ctx.db.get(inboundId);
-    if (!isTurnOf(row, tries)) return null;
+    if (!isTurnOf(row, run.tries)) return null;
     const attempts = row.attempts ?? 0;
     const wait = FETCH_RETRY_MS[attempts];
     if (wait === undefined) {
       await endFailed(ctx, row, failure, mailId);
       return null;
     }
-    await ctx.db.patch(inboundId, {
-      attempts: attempts + 1,
-      tries: triesOf(row) + 1,
-    });
+    const tries = triesOf(row) + 1;
+    await ctx.db.patch(inboundId, { attempts: attempts + 1, tries });
     // Through the pool, so its onComplete covers a run that dies outside try.
-    await enqueueProcess(ctx, row, { wait, rerun });
+    await enqueueProcess(ctx, { ...row, tries }, { wait, rerun });
     return null;
   },
 });
@@ -845,19 +844,21 @@ export const fail = internalMutation({
 /**
  * Terminal outcome of `process`: catches runs that ended by throwing, or that
  * were ended for taking too much. One more follows, see `process`: without the
- * HTML only when that is what it takes, so at last when no reason is given.
+ * HTML only when that is what it takes, so at last when no reason is given. Not
+ * after a run whose turn is over: then the one to follow is queued already.
  */
 export const processed = internalMutation({
   args: vOnCompleteArgs(
     v.object({
       inboundId: v.id("inbound"),
+      tries: v.optional(v.number()),
       rerun: v.optional(vRerun),
     }),
   ),
   handler: async (ctx, { context, result }): Promise<null> => {
     if (result.kind === "success") return null;
     const row = await ctx.db.get(context.inboundId);
-    if (row?.state !== "received") return null;
+    if (!isTurnOf(row, context.tries)) return null;
     if (result.kind === "failed" && context.rerun !== "withoutHtml") {
       const { error } = result;
       const again = context.rerun === "whole";
@@ -866,8 +867,9 @@ export const processed = internalMutation({
       if (tooMuch || !again) {
         const rerun = tooMuch ? "withoutHtml" : "whole";
         await dropHeld(ctx, row);
-        await ctx.db.patch(row._id, { tries: triesOf(row) + 1 });
-        await enqueueProcess(ctx, row, { rerun });
+        const tries = triesOf(row) + 1;
+        await ctx.db.patch(row._id, { tries });
+        await enqueueProcess(ctx, { ...row, tries }, { rerun });
         return null;
       }
     }
@@ -1885,13 +1887,14 @@ export const requeue = internalMutation({
   handler: async (ctx, { id }): Promise<null> => {
     const row = await ctx.db.get(id);
     if (row?.state !== "failed" || row.messageId) return null;
+    const tries = triesOf(row) + 1;
     await ctx.db.patch(id, {
       state: "received",
       failure: undefined,
       attempts: 0,
-      tries: triesOf(row) + 1,
+      tries,
     });
-    await enqueueProcess(ctx, row);
+    await enqueueProcess(ctx, { ...row, tries });
     return null;
   },
 });
