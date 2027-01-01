@@ -901,8 +901,9 @@ describe("purge.message", () => {
     expect(await s.message(id)).not.toBeNull();
   });
 
-  test("a message over one call's budget is refused with nothing deleted", async () => {
-    for (const over of ["attachments", "events"] as const) {
+  test.each(["attachments", "events"] as const)(
+    "a message over one call's budget is refused with nothing deleted (%s)",
+    async (over) => {
       const s = await setup();
       const id = await s.send();
       await s.drain();
@@ -947,10 +948,8 @@ describe("purge.message", () => {
         events: [],
         blobs: [],
       });
-      resetAdaptersForTesting();
-      vi.useRealTimers();
-    }
-  });
+    },
+  );
 
   test("a reply to a purged parent still sends when inReplyTo is left out", async () => {
     const s = await setup();
