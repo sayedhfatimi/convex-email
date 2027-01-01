@@ -17,7 +17,7 @@ import type { Addr, InboundForApp, ParsedInbound } from "./types.js";
 export const MAX_ID = 512;
 /** A stored header value is cut to this many UTF-8 bytes. */
 export const MAX_HEADER_VALUE = 8 * 1024;
-const MAX_REFERENCES = 50;
+export const MAX_REFERENCES = 50;
 /** Kept of `In-Reply-To`, which has one as a rule. */
 const MAX_ANSWERED = 10;
 
@@ -74,7 +74,11 @@ export function readIds(
     if (ids.length > max) cut = true;
     return ids.slice(-max).flatMap((id) => stored(id) ?? []);
   };
-  const references = nearest(mail.references, MAX_REFERENCES);
+  // And the first of a thread, which alone says what a long one belongs to.
+  const references = [
+    ...nearest(mail.references.slice(0, 1), 1),
+    ...nearest(mail.references.slice(1), MAX_REFERENCES - 1),
+  ];
   // `<id> from Bob <bob@x.io>` names a person too. That is no id, unless the
   // header says nothing else: then it only looks like an address.
   const named = new Set(
