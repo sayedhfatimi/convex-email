@@ -128,7 +128,11 @@ const LIMITS = {
   maxFile: 42 * 1024 * 1024,
 };
 /** And after a run that took more memory or time than there is. */
-const LATER_LIMITS = { ...LIMITS, maxBodies: 1024 * 1024, maxFile: 10_000_000 };
+const LATER_LIMITS = {
+  maxWhole: 1024 * 1024,
+  maxBodies: 1024 * 1024,
+  maxFile: 10_000_000,
+};
 /** Waits before the scheduled fetch re-attempts: 30 s, 2 min, 10 min. */
 const FETCH_RETRY_MS = [30_000, 120_000, 600_000];
 const REUSED_NOTE = "Message-ID reused by a different message";
