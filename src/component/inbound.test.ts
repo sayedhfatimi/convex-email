@@ -1938,6 +1938,54 @@ describe("Message-ID form", () => {
     });
   });
 
+  test.each<[string, (id: string) => string, string?]>([
+    ["with a comment", (id) => `${id} (sent on Monday)`],
+    [
+      "with an address in the comment",
+      (id) => `${id} (message from Bob <bob@example.com> on Monday)`,
+    ],
+    ["after words", (id) => `Your message of "Mon, 4 Jan 2027" ${id}`],
+    ["one of two", (id) => `${id} <other@x>`, "<other@x>"],
+    ["folded", (id) => `\r\n\t${id}`],
+  ])("an In-Reply-To that isn't one bare id: %s", async (_, written, other) => {
+    const s = await setup({ onInbound: true });
+    const outId = await s.sendMessage();
+    const [out] = await s.messages();
+    const id = out?.rfcMessageId as string;
+    await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: new TextEncoder().encode(
+        [
+          "From: bob@example.com",
+          "Message-ID: <re@example.com>",
+          `In-Reply-To: ${written(id)}`,
+          "",
+          "hi",
+        ].join("\r\n"),
+      ).buffer as ArrayBuffer,
+      source: "router",
+    });
+    await s.drain();
+    expect(last().parent?.messageId).toBe(outId);
+    expect(last().threadId).toBe(out?.threadId);
+    const stored = (await s.messages()).at(-1);
+    expect(stored?.inReplyTo).toBe(other ? `${id} ${other}` : id);
+    expect(stored?.references).toEqual([]);
+    // A retry reads it from what is stored.
+    expect(stored?.truncated).toBeUndefined();
+  });
+
+  test("an In-Reply-To with more ids than are kept is cut to the last", async () => {
+    const s = await setup({ onInbound: true });
+    const ids = Array.from({ length: 12 }, (_, i) => `<p${i}@x>`);
+    s.setMail(mail({ inReplyTo: ids.join(" ") }));
+    await s.notify(note());
+    const [stored] = await s.messages();
+    expect(stored?.inReplyTo).toBe(ids.slice(-10).join(" "));
+    expect(stored?.threadId).toBe("<p11@x>");
+    expect(last().truncated).toBe(true);
+  });
+
   test("an id that is only angle brackets counts as missing", async () => {
     const s = await setup({ onInbound: true });
     s.setMail(mail({ messageId: "<>", inReplyTo: "<>", references: ["<>"] }));

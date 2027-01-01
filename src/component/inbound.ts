@@ -12,6 +12,7 @@ import { mergePages, readPage } from "../shared/creationOrder.js";
 import { htmlToText } from "../shared/htmlToText.js";
 import { parseMime } from "../shared/mime.js";
 import { sanitizeInboundHtml } from "../shared/sanitize.js";
+import { messageIds } from "../shared/threading.js";
 import type {
   Addr,
   InboundForApp,
@@ -83,6 +84,8 @@ const MAX_NAMED_COPIES_BYTES = 4 * 1024 * 1024;
 /** Our own messages read for one Message-ID (more than one only by mistake). */
 const MAX_SAME_ID = 50;
 const MAX_REFERENCES = 50;
+/** Kept of `In-Reply-To`, which has one as a rule. */
+const MAX_ANSWERED = 10;
 const MAX_ID = 512;
 /** Waits before the scheduled fetch re-attempts: 30 s, 2 min, 10 min. */
 const FETCH_RETRY_MS = [30_000, 120_000, 600_000];
@@ -185,11 +188,11 @@ function bound(parsed: ParsedInbound) {
     headerBytes += size;
   }
   // Only the last (nearest) references are kept; the rest are never read.
-  if (parsed.references.length > MAX_REFERENCES) truncated = true;
-  const refs = parsed.references.slice(-MAX_REFERENCES).flatMap((r) => {
-    const x = id(r);
-    return x === undefined ? [] : [x];
-  });
+  const nearest = (ids: string[], max: number) => {
+    if (ids.length > max) truncated = true;
+    return ids.slice(-max).flatMap((r) => id(r) ?? []);
+  };
+  const refs = nearest(parsed.references, MAX_REFERENCES);
   if (parsed.attachments.length > MAX_ATTACHMENTS) truncated = true;
   if (parsed.truncated) truncated = true;
   const attachments = parsed.attachments.slice(0, MAX_ATTACHMENTS).map((a) => ({
@@ -211,7 +214,8 @@ function bound(parsed: ParsedInbound) {
   const replyTo = list(parsed.replyTo);
   const subject = cut(parsed.subject, MAX_SUBJECT);
   const rfcMessageId = id(parsed.messageId);
-  const inReplyTo = id(parsed.inReplyTo);
+  const answered = nearest(messageIds(parsed.inReplyTo ?? ""), MAX_ANSWERED);
+  const inReplyTo = answered.length > 0 ? answered.join(" ") : undefined;
   // `truncated` is read last: every cut above has been counted by now.
   return {
     attachments,
@@ -673,11 +677,11 @@ export const processed = internalMutation({
   },
 });
 
-/** Nearest first: In-Reply-To, then References from the last. */
+/** Nearest first: In-Reply-To, then References, each from the last. */
 const candidateIds = (inReplyTo: string | undefined, references: string[]) =>
   [
     ...new Set([
-      ...(inReplyTo ? [inReplyTo] : []),
+      ...messageIds(inReplyTo ?? "").reverse(),
       ...[...references].reverse(),
     ]),
   ].slice(0, MAX_THREAD_CANDIDATES);
@@ -1221,7 +1225,10 @@ export const commit = internalMutation({
       copyOf ??
       (await findThread(ctx, tenant, args.inReplyTo, args.references));
     const threadId =
-      thread?.threadId ?? args.references[0] ?? args.inReplyTo ?? rfcMessageId;
+      thread?.threadId ??
+      args.references[0] ??
+      candidateIds(args.inReplyTo, [])[0] ??
+      rfcMessageId;
 
     const now = Date.now();
     const messageId = await ctx.db.insert("messages", {
