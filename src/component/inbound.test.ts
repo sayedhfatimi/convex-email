@@ -963,10 +963,16 @@ describe("inbound pipeline", () => {
 });
 
 describe("hardening", () => {
-  /** A row whose run ended without a word, as one that took too much does. */
+  const NO_MEMORY =
+    "JavaScript execution ran out of memory (maximum memory usage: 64 MB)";
+  const NO_TIME = "Function execution timed out (maximum duration: 600s)";
+  const SIGNED = "GET https://cdn.example/a?sig=abc\n    at x";
+
+  /** A row whose run was ended, or threw, with no word of its own. */
   const died = async (
     s: Awaited<ReturnType<typeof setup>>,
-    context: { withoutHtml?: true } = {},
+    error: string,
+    rerun?: "whole" | "withoutHtml",
   ) => {
     await s.notify(); // The component has the app's config from a first call.
     const id = await s.inComponent(async (ctx) =>
@@ -987,11 +993,8 @@ describe("hardening", () => {
           .processed,
         {
           workId: "w",
-          context: { inboundId: id, ...context },
-          result: {
-            kind: "failed",
-            error: "GET https://cdn.example/a?sig=abc\n    at x",
-          },
+          context: { inboundId: id, rerun },
+          result: { kind: "failed", error },
         } as never,
       );
     });
@@ -999,26 +1002,82 @@ describe("hardening", () => {
     return (await s.rows()).find((r) => r._id === id);
   };
 
+  test.each([
+    ["an ordinary run", SIGNED, "whole"],
+    ["one without HTML", SIGNED, "withoutHtml"],
+    ["one without HTML, again for memory", NO_MEMORY, "withoutHtml"],
+  ] as const)(
+    "a run that fails after %s is the last",
+    async (_, error, rerun) => {
+      const s = await setup();
+      const row = await died(s, error, rerun);
+      expect(row).toMatchObject({ state: "failed" });
+      expect(s.fetches).toHaveLength(0);
+    },
+  );
+
   test("a crashed inbound run stores one line with no signed url", async () => {
     const s = await setup();
-    const row = await died(s, { withoutHtml: true });
+    const row = await died(s, SIGNED, "whole");
     expect(row).toMatchObject({ state: "failed", failure: "GET [url]" });
   });
 
-  test("a mail whose run took too much arrives without its HTML, and says so", async () => {
+  test.each([
+    ["for a reason of its own", SIGNED],
+    ["with nothing said of why", "Server Error"],
+    ["when the backend was restarted", "Transient error while running action"],
+  ])("a mail whose run failed %s arrives whole", async (_, error) => {
     const s = await setup({ onInbound: true });
     s.setMail(mail({ html: "<p>hi</p>" }));
-    expect(await died(s)).toMatchObject({ state: "handled" });
-    expect(receivedInbound).toHaveLength(1);
+    expect(await died(s, error)).toMatchObject({ state: "handled" });
+    expect(last()).toMatchObject({ html: "<p>hi</p>" });
+    expect(last()).not.toHaveProperty("truncated");
+  });
+
+  test.each([
+    ["took too much memory", NO_MEMORY, undefined],
+    ["took too much time", NO_TIME, undefined],
+    ["took too much the second time", NO_MEMORY, "whole"],
+    ["ended twice with nothing said of why", "Server Error", "whole"],
+  ] as const)(
+    "a mail whose run %s arrives without its HTML, and says so",
+    async (_, error, rerun) => {
+      const s = await setup({ onInbound: true });
+      s.setMail(mail({ html: "<p>hi</p>" }));
+      expect(await died(s, error, rerun)).toMatchObject({ state: "handled" });
+      expect(receivedInbound).toHaveLength(1);
+      expect(last()).toMatchObject({ text: "hi", truncated: true });
+      expect(last()).not.toHaveProperty("html");
+    },
+  );
+
+  test("one whose next fetch fails for now still arrives without its HTML", async () => {
+    const s = await setup({ onInbound: true });
+    let fails = 1;
+    s.setFetch(async () => {
+      if (fails-- > 0) throw new Error("the provider is away");
+      return mail({ html: "<p>hi</p>" });
+    });
+    const row = await died(s, NO_MEMORY);
+    expect(row).toMatchObject({ state: "handled" });
     expect(last()).toMatchObject({ text: "hi", truncated: true });
     expect(last()).not.toHaveProperty("html");
+  });
+
+  test("a mail with HTML that is too deep says that tags were left out", async () => {
+    const s = await setup({ onInbound: true });
+    const html = `${"<b>".repeat(1024)}<a href="https://x.example">x</a>`;
+    s.setMail(mail({ html }));
+    await s.notify(note());
+    expect(last()).toMatchObject({ truncated: true });
+    expect(last().html).toMatch(/^<b>.*x/);
   });
 
   test("so does one without a text part, with the text of the first of its HTML", async () => {
     const s = await setup({ onInbound: true });
     const html = `<p>hi</p>${" ".repeat(256 * 1024)}more`;
     s.setMail(mail({ text: undefined, html }));
-    expect(await died(s)).toMatchObject({ state: "handled" });
+    expect(await died(s, NO_MEMORY)).toMatchObject({ state: "handled" });
     expect(last()).toMatchObject({
       text: "hi",
       textFromHtml: true,
@@ -1028,7 +1087,7 @@ describe("hardening", () => {
 
   test("a mail without HTML whose run was cut short arrives whole", async () => {
     const s = await setup({ onInbound: true });
-    expect(await died(s)).toMatchObject({ state: "handled" });
+    expect(await died(s, NO_MEMORY)).toMatchObject({ state: "handled" });
     expect(last()).toMatchObject({ text: "hi" });
     expect(last()).not.toHaveProperty("truncated");
   });

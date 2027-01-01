@@ -4,7 +4,7 @@ import {
   Workpool,
 } from "@convex-dev/workpool";
 import type { FunctionReference } from "convex/server";
-import { ConvexError, getConvexSize, v } from "convex/values";
+import { ConvexError, getConvexSize, type Infer, v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
 import { normalizeAddress } from "../shared/address.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
@@ -139,6 +139,20 @@ const isForNow = (e: unknown) =>
   /changed while this mutation was being run|Too many writes per second/.test(
     errorText(e),
   );
+
+/**
+ * What Convex says of a run that it ended because it took more memory or time
+ * than a function has.
+ */
+const TOOK_TOO_MUCH =
+  /out of memory|maximum memory|memory limit|timed out|maximum total syscall duration/i;
+/** And of one where it doesn't say why: that may have been the same. */
+const SAYS_NOTHING =
+  /^$|\b(?:server|internal|transient) error\b|couldn't be completed|scheduled job not found/i;
+
+/** A run of `process` after one that ended with nothing recorded. */
+const vRerun = v.union(v.literal("whole"), v.literal("withoutHtml"));
+type Rerun = Infer<typeof vRerun>;
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -319,13 +333,12 @@ async function contentHash(p: ParsedInbound): Promise<string> {
 /**
  * Queue `process` for a row. A provider fetch first takes a slot from that
  * provider's budget, no earlier than `wait`, and is queued to start at it:
- * deferred, never dropped, and not counted as an attempt. `withoutHtml`: see
- * `process`.
+ * deferred, never dropped, and not counted as an attempt. `rerun`: see `process`.
  */
 async function enqueueProcess(
   ctx: MutationCtx,
   row: Pick<Doc<"inbound">, "_id" | "provider">,
-  { wait, withoutHtml }: { wait?: number; withoutHtml?: true } = {},
+  { wait, rerun }: { wait?: number; rerun?: Rerun } = {},
 ): Promise<unknown> {
   let runAfter = wait;
   if (row.provider !== "raw") {
@@ -345,10 +358,10 @@ async function enqueueProcess(
   return await callbacks.enqueueAction(
     ctx,
     internal.inbound.process,
-    { inboundId: row._id, withoutHtml },
+    { inboundId: row._id, rerun },
     {
       onComplete: internal.inbound.processed,
-      context: { inboundId: row._id, withoutHtml },
+      context: { inboundId: row._id, rerun },
       ...(runAfter === undefined ? {} : { runAfter }),
     },
   );
@@ -544,13 +557,14 @@ function readBodies(parsed: ParsedInbound, withoutHtml: boolean) {
  * A run that takes more memory or time than a function has can record nothing:
  * it just ends. What takes the most is cleaning HTML, so there is one more run
  * then, `withoutHtml`, that leaves the HTML out and marks the mail `truncated`.
+ * One that ended for another reason is followed by one like it, `whole`.
  */
 export const process = internalAction({
   args: {
     inboundId: v.id("inbound"),
-    withoutHtml: v.optional(v.literal(true)),
+    rerun: v.optional(vRerun),
   },
-  handler: async (ctx, { inboundId, withoutHtml }): Promise<null> => {
+  handler: async (ctx, { inboundId, rerun }): Promise<null> => {
     const loaded = await ctx.runQuery(internal.inbound.load, { inboundId });
     if (loaded?.row.state !== "received") return null;
     const { row, config } = loaded;
@@ -614,7 +628,7 @@ export const process = internalAction({
 
       const { html, hasRemoteImages, text, textFromHtml, cut } = readBodies(
         parsed,
-        withoutHtml === true,
+        rerun === "withoutHtml",
       );
 
       const store = async (data: BlobPart, type: string) => {
@@ -674,7 +688,7 @@ export const process = internalAction({
         await ctx.runMutation(internal.inbound.fetchFailed, {
           inboundId,
           failure,
-          withoutHtml,
+          rerun,
         });
       } else {
         await ctx.runMutation(internal.inbound.fail, { inboundId, failure });
@@ -688,9 +702,9 @@ export const fetchFailed = internalMutation({
   args: {
     inboundId: v.id("inbound"),
     failure: v.string(),
-    withoutHtml: v.optional(v.literal(true)),
+    rerun: v.optional(vRerun),
   },
-  handler: async (ctx, { inboundId, failure, withoutHtml }): Promise<null> => {
+  handler: async (ctx, { inboundId, failure, rerun }): Promise<null> => {
     const row = await ctx.db.get(inboundId);
     if (row?.state !== "received") return null;
     const attempts = row.attempts ?? 0;
@@ -701,7 +715,7 @@ export const fetchFailed = internalMutation({
     }
     await ctx.db.patch(inboundId, { attempts: attempts + 1 });
     // Through the pool, so its onComplete covers a run that dies outside try.
-    await enqueueProcess(ctx, row, { wait, withoutHtml });
+    await enqueueProcess(ctx, row, { wait, rerun });
     return null;
   },
 });
@@ -720,22 +734,30 @@ export const fail = internalMutation({
 
 /**
  * Terminal outcome of `process`: catches runs that ended by throwing, or that
- * were ended for taking too much. The first of those is followed by one more.
+ * were ended for taking too much. One more follows, see `process`: without the
+ * HTML only when that is what it takes, so at last when no reason is given.
  */
 export const processed = internalMutation({
   args: vOnCompleteArgs(
     v.object({
       inboundId: v.id("inbound"),
-      withoutHtml: v.optional(v.literal(true)),
+      rerun: v.optional(vRerun),
     }),
   ),
   handler: async (ctx, { context, result }): Promise<null> => {
     if (result.kind === "success") return null;
     const row = await ctx.db.get(context.inboundId);
     if (row?.state !== "received") return null;
-    if (result.kind === "failed" && !context.withoutHtml) {
-      await enqueueProcess(ctx, row, { withoutHtml: true });
-      return null;
+    if (result.kind === "failed" && context.rerun !== "withoutHtml") {
+      const { error } = result;
+      const again = context.rerun === "whole";
+      const tooMuch =
+        TOOK_TOO_MUCH.test(error) || (again && SAYS_NOTHING.test(error));
+      if (tooMuch || !again) {
+        const rerun = tooMuch ? "withoutHtml" : "whole";
+        await enqueueProcess(ctx, row, { rerun });
+        return null;
+      }
     }
     const failure =
       result.kind === "failed"
