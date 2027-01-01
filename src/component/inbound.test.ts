@@ -966,6 +966,8 @@ describe("hardening", () => {
   const NO_MEMORY =
     "JavaScript execution ran out of memory (maximum memory usage: 64 MB)";
   const NO_TIME = "Function execution timed out (maximum duration: 600s)";
+  const NO_WAIT = "Hit maximum total syscall duration (maximum duration: 600s)";
+  const CONVEX_FAILED = "Your request couldn't be completed. Try again later.";
   const SIGNED = "GET https://cdn.example/a?sig=abc\n    at x";
 
   /** A row whose run was ended, or threw, with no word of its own. */
@@ -1026,6 +1028,9 @@ describe("hardening", () => {
     ["for a reason of its own", SIGNED],
     ["with nothing said of why", "Server Error"],
     ["when the backend was restarted", "Transient error while running action"],
+    ["with no message", ""],
+    ["when Convex was at fault", CONVEX_FAILED],
+    ["and was lost", "Scheduled job not found"],
   ])("a mail whose run failed %s arrives whole", async (_, error) => {
     const s = await setup({ onInbound: true });
     s.setMail(mail({ html: "<p>hi</p>" }));
@@ -1037,8 +1042,12 @@ describe("hardening", () => {
   test.each([
     ["took too much memory", NO_MEMORY, undefined],
     ["took too much time", NO_TIME, undefined],
+    ["waited too long for others", NO_WAIT, undefined],
     ["took too much the second time", NO_MEMORY, "whole"],
     ["ended twice with nothing said of why", "Server Error", "whole"],
+    ["ended twice with no message", "", "whole"],
+    ["ended twice when Convex was at fault", CONVEX_FAILED, "whole"],
+    ["was lost twice", "Scheduled job not found", "whole"],
   ] as const)(
     "a mail whose run %s arrives without its HTML, and says so",
     async (_, error, rerun) => {
@@ -1050,6 +1059,18 @@ describe("hardening", () => {
       expect(last()).not.toHaveProperty("html");
     },
   );
+
+  test("one that comes again with its HTML is no copy of it, but has its key", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ html: "<p>hi</p>" }));
+    await died(s, NO_MEMORY);
+    const { mailKey, html } = last();
+    expect(html).toBeUndefined();
+    await s.notify(note("again"));
+    expect(receivedInbound).toHaveLength(2);
+    expect(last()).toMatchObject({ html: "<p>hi</p>", mailKey });
+    expect(last()).not.toHaveProperty("copies");
+  });
 
   test("one whose next fetch fails for now still arrives without its HTML", async () => {
     const s = await setup({ onInbound: true });
