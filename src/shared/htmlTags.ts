@@ -45,7 +45,8 @@ const CLOSES = new Map<string, Set<string>>(
   ),
 );
 
-const VOID = new Set(
+/** Elements that hold nothing. */
+export const VOID = new Set(
   words(
     "area base basefont br col command embed frame hr img input isindex keygen link meta param source track wbr",
   ),
