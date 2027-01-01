@@ -10,7 +10,10 @@ import {
 } from "./threading.js";
 import type { Addr, InboundForApp, ParsedInbound } from "./types.js";
 
-/** The most UTF-8 bytes of an id that are kept: a longer one is left out. */
+/**
+ * The most UTF-8 bytes of an id that are kept, without the white space in it: a
+ * longer one is left out.
+ */
 export const MAX_ID = 512;
 /** A stored header value is cut to this many UTF-8 bytes. */
 export const MAX_HEADER_VALUE = 8 * 1024;
@@ -20,12 +23,16 @@ const MAX_ANSWERED = 10;
 
 const encoder = new TextEncoder();
 
+const size = (s: string): number => encoder.encode(s).byteLength;
+
 /**
  * Whether a header value may have been cut to be stored. A cut ends at most 3
  * bytes short, as it never splits a character.
  */
 export const mayBeCut = (value: string): boolean =>
-  encoder.encode(value).byteLength > MAX_HEADER_VALUE - 4;
+  size(value) > MAX_HEADER_VALUE - 4;
+
+export const withoutSpace = (s: string): string => s.replace(/\s+/g, "");
 
 /** The ids of a mail as they are stored, each in `<…>` form. */
 type StoredIds = {
@@ -50,14 +57,17 @@ export function readIds(
 ): StoredIds & { cut: boolean } {
   let cut = false;
   const fits = (s: string, max: number) => {
-    if (encoder.encode(s).byteLength <= max) return true;
+    if (size(s) <= max) return true;
     cut = true;
     return false;
   };
+  // Measured without white space: each server folds a long id where it likes.
   const stored = (raw: string) => {
-    if (!fits(raw, MAX_ID + 2)) return undefined;
+    if (!fits(withoutSpace(raw), MAX_ID + 2)) return undefined;
     const id = bracketed(raw);
-    return id !== undefined && fits(id, MAX_ID) ? id : undefined;
+    const plain = withoutSpace(id ?? "");
+    if (id === undefined || !fits(plain, MAX_ID)) return undefined;
+    return size(id) <= MAX_ID ? id : plain;
   };
   // Only the last (nearest) ones are kept; the rest are never read.
   const nearest = (ids: string[], max: number) => {
@@ -100,8 +110,6 @@ export const nearestFirst = (
     ...[...references].reverse(),
   ]),
 ];
-
-export const withoutSpace = (s: string): string => s.replace(/\s+/g, "");
 
 /**
  * The one form of an id, for an app to compare: two ids that the lookups take

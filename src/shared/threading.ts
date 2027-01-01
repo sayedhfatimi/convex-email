@@ -59,25 +59,33 @@ function endOfAside(raw: string, start: number): number {
  * server may also have folded a long one, so look for it without as well.
  *
  * Takes linear time for any input: only one comment and one quoted string can
- * be read to the end in vain.
+ * be read to the end in vain. And little memory: a word is cut out whole, as
+ * one put together by the character takes some 60 times its size.
  */
 export function messageIds(raw: string): string[] {
   const found: { id: string; bare: boolean }[] = [];
   const asides = new Set(["(", '"']);
-  let word = "";
-  const endWord = () => {
-    if (word) found.push({ id: word, bare: true });
-    word = "";
-  };
   let at = 0;
+  /** Where the word began that goes on up to `at`; -1: there is none. */
+  let word = -1;
+  const endWord = (end: number) => {
+    const id = word === -1 ? "" : raw.slice(word, end).replaceAll(">", "");
+    if (id) found.push({ id, bare: true });
+    word = -1;
+  };
   while (at < raw.length) {
     const ch = raw[at] as string;
     if (asides.has(ch)) {
       const end = endOfAside(raw, at);
       if (end !== -1) {
-        endWord();
-        const aside = raw.slice(at, end);
-        if (ch === '"' && raw[end] === "@" && !/[<>]/.test(aside)) word = aside;
+        endWord(at);
+        if (
+          ch === '"' &&
+          raw[end] === "@" &&
+          !/[<>]/.test(raw.slice(at, end))
+        ) {
+          word = at;
+        }
         at = end;
         continue;
       }
@@ -86,7 +94,7 @@ export function messageIds(raw: string): string[] {
     }
     at++;
     if (ch === "<") {
-      endWord();
+      endWord(at - 1);
       let end = at;
       while (end < raw.length && raw[end] !== "<" && raw[end] !== ">") end++;
       if (raw[end] !== ">") continue;
@@ -96,10 +104,10 @@ export function messageIds(raw: string): string[] {
         .trim();
       if (id) found.push({ id, bare: false });
       at = end + 1;
-    } else if (/[\s,;]/.test(ch)) endWord();
-    else if (ch !== ">") word += ch;
+    } else if (/[\s,;]/.test(ch)) endWord(at - 1);
+    else if (word === -1) word = at - 1;
   }
-  endWord();
+  endWord(raw.length);
   const onlyIds =
     found.length === 1 || found.every((f) => !f.bare || f.id.includes("@"));
   return found.flatMap((f) => (f.bare && !onlyIds ? [] : [`<${f.id}>`]));
