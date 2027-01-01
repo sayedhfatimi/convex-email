@@ -341,8 +341,9 @@ export async function enqueueMessage(
       inReplyTo = buildReferences({ ...parent, references: [] })[0];
       threadId = parent.threadId;
     } else {
-      inReplyTo = message.inReplyTo;
-      references = [message.inReplyTo];
+      const cited = { rfcMessageId: message.inReplyTo, references: [] };
+      references = buildReferences(cited);
+      inReplyTo = references[0];
       threadId = message.inReplyTo;
     }
   }

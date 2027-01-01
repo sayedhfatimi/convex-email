@@ -3313,6 +3313,31 @@ describe("one mail delivered more than once", () => {
         expect(last().threadId).toBe("<m1@example.com>");
       });
 
+      test.each(["<m1@exam ple.com>", "<m1@example.com>"])(
+        "find the genuine one however large the forged ones are: %s",
+        async (forged) => {
+          const s = await judging({ transactionLimits: true });
+          const headers = Array.from({ length: 200 }, (_, i) => ({
+            name: `X-${i}`,
+            value: "x".repeat(320),
+          }));
+          const to = Array.from({ length: 330 }, (_, i) => ({
+            address: `${"a".repeat(180)}${i}@example.com`,
+          }));
+          s.setMail(mail({ ...evil, headers, to, messageId: forged }));
+          await s.judged("ses1", { dmarc: "fail" }, A);
+          const [message] = await s.messages();
+          const [row] = await s.rows();
+          if (!message || !row) throw new Error("not stored");
+          await store(s, message, row, 20);
+          s.setMail(mail());
+          await s.judged("ses2", PASS, A);
+          s.setMail(answer({ inReplyTo: "<m1@exam ple.com>", references: [] }));
+          await s.judged("ses3", PASS, A);
+          expect(last().threadId).toBe("<m1@example.com>");
+        },
+      );
+
       test("find ours behind a forged one with a space in the id", async () => {
         const s = await judging();
         const id = await s.sendMessage();
