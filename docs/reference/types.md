@@ -154,7 +154,7 @@ A message with its attachments and delivery events, as returned by [`get`](sendi
 - `category` (`string`), optional: the unsubscribe category.
 - `tags` (`Record<string, string>`).
 - `rfcMessageId` (`string`): the RFC `Message-ID`.
-- `inReplyTo` (`string`), optional.
+- `inReplyTo` (`string`), optional: the Message-ID in `In-Reply-To`. On received mail it can be several, with a space between them, when the header has more than one.
 - `threadId` (`string`).
 - `error` (`string`), optional: the stored error of a message with the status `failed`.
 - `suppressedRecipients` (`string[]`): recipients dropped when the message was stored.
@@ -246,9 +246,10 @@ export type InboundForApp = {
   /**
    * The `messageId`s of the other stored messages that are this same mail,
    * delivered in deliveries of their own, oldest first, at most 50. One that
-   * is verified worse than this message, or differs in anything an app goes
-   * by (its Reply-To, say), isn't listed. Absent when there are none. Read in
-   * the transaction of the `onInbound` call.
+   * differs in anything an app goes by (its Reply-To, say) isn't listed, nor
+   * one that is verified worse than this message, unless it passed DMARC.
+   * Absent when there are none. Read in the transaction of the `onInbound`
+   * call.
    */
   copies?: string[];
   subject: string;
