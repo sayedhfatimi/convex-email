@@ -1,7 +1,12 @@
 import { parseAddressList } from "../../shared/address.js";
 import { toVerdict } from "../../shared/authResults.js";
+import type { Keep } from "../../shared/largeMime.js";
 import { addressesFromHeaders } from "../../shared/mime.js";
-import { discardBody, readCapped } from "../../shared/readCapped.js";
+import {
+  discardBody,
+  readCapped,
+  readCappedBlob,
+} from "../../shared/readCapped.js";
 import { citedIn, decodedHeader } from "../../shared/threading.js";
 import type {
   Addr,
@@ -12,6 +17,8 @@ import type {
 import { RESEND_API, RESEND_MAX_BYTES } from "./send.js";
 
 const MAX_ATTACHMENTS = 100;
+/** Of all the attachments together, as much as a mail of 40 MB can have. */
+const MAX_TOTAL_BYTES = 42 * 1024 * 1024;
 
 type Json = Record<string, unknown>;
 
@@ -137,6 +144,7 @@ async function fetchAttachment(
   emailId: string,
   meta: Json,
   limit: number,
+  take: (file: Blob) => Promise<Pick<ParsedAttachment, "content" | "stored">>,
 ): Promise<ParsedAttachment | null> {
   const id = str(meta.id);
   if (!id) return null;
@@ -181,14 +189,15 @@ async function fetchAttachment(
     await discardBody(res);
     throw new Error(`Resend attachment download failed (${res.status})`);
   }
-  let content: ArrayBuffer | null;
+  const source = { ...detail, ...meta };
+  const contentType = str(source.content_type) || "application/octet-stream";
+  let file: Blob | null;
   try {
-    content = await readCapped(res, limit);
+    file = await readCappedBlob(res, limit, contentType.slice(0, 255));
   } catch {
     throw new Error("Resend attachment download failed");
   }
-  if (!content) return null;
-  const source = { ...detail, ...meta };
+  if (!file) return null;
   const contentId = stripAngles(str(source.content_id));
   const disposition =
     str(source.content_disposition).toLowerCase() === "inline" ||
@@ -197,17 +206,18 @@ async function fetchAttachment(
       : "attachment";
   return {
     filename: str(source.filename) || "attachment",
-    contentType: str(source.content_type) || "application/octet-stream",
-    size: content.byteLength,
+    contentType,
+    size: file.size,
     ...(contentId ? { contentId } : {}),
     disposition,
-    content,
+    ...(await take(file)),
   };
 }
 
 export async function fetchResendInbound(
   creds: { apiKey: string },
   n: InboundNotification,
+  keep: Keep,
 ): Promise<ParsedInbound> {
   if (n.location.kind !== "resend") {
     throw new Error("not a Resend inbound notification");
@@ -247,10 +257,27 @@ export async function fetchResendInbound(
   const listed = Array.isArray(full.attachments) ? full.attachments : [];
   let truncated = listed.length > MAX_ATTACHMENTS;
   let total = 0;
+  /** As many as one message can have in memory; the others are stored at once. */
+  let inMemory = 0;
   for (const meta of listed.slice(0, MAX_ATTACHMENTS)) {
     if (!isObject(meta)) continue;
-    const limit = RESEND_MAX_BYTES - total;
-    const a = await fetchAttachment(creds.apiKey, emailId, meta, limit);
+    const limit = Math.min(keep.maxFile, MAX_TOTAL_BYTES - total);
+    const a = await fetchAttachment(
+      creds.apiKey,
+      emailId,
+      meta,
+      limit,
+      async (file) => {
+        if (inMemory + file.size > RESEND_MAX_BYTES) {
+          return {
+            content: new ArrayBuffer(0),
+            stored: await keep.store(file),
+          };
+        }
+        inMemory += file.size;
+        return { content: await file.arrayBuffer() };
+      },
+    );
     if (!a) {
       truncated = true;
       continue;

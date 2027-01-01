@@ -1,3 +1,4 @@
+import type { Keep } from "../shared/largeMime.js";
 import type {
   AdapterOptions,
   Capabilities,
@@ -23,5 +24,10 @@ export interface ProviderAdapter<C> {
     deliveryId: string,
     options: AdapterOptions,
   ): ParsedWebhook;
-  fetchInbound(creds: C, n: InboundNotification): Promise<ParsedInbound>;
+  /** `keep` is for what is too large to be in memory with the rest of a mail. */
+  fetchInbound(
+    creds: C,
+    n: InboundNotification,
+    keep: Keep,
+  ): Promise<ParsedInbound>;
 }

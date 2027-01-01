@@ -10,6 +10,12 @@ import { normalizeAddress } from "../shared/address.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
 import { mergePages, readPage } from "../shared/creationOrder.js";
 import { htmlToText, showsText } from "../shared/htmlToText.js";
+import {
+  type Keep,
+  MAX_BODIES,
+  MAX_WHOLE_MAIL,
+  parseMail,
+} from "../shared/largeMime.js";
 import { readDate } from "../shared/mailDate.js";
 import {
   idsForApp,
@@ -21,7 +27,6 @@ import {
   readIds,
   withoutSpace,
 } from "../shared/mailIds.js";
-import { parseMime } from "../shared/mime.js";
 import { sanitizeInboundHtml } from "../shared/sanitize.js";
 import {
   bracketed,
@@ -59,6 +64,7 @@ import {
 import { findCited, isProved, Room, sameId, within } from "./byMessageId.js";
 import { getConfig } from "./config.js";
 import { cleanError, fetchCredentials, secretStrings } from "./credentials.js";
+import { dropHeld } from "./held.js";
 import { fetchRate, reserve } from "./rateLimit.js";
 import { vInboundProvider, vInboundState } from "./schema.js";
 
@@ -114,6 +120,14 @@ const MAX_OWN = 50;
  * in one document, which can have 1 MiB, and tags alone can have 16 KB.
  */
 const MAX_CITED_SENT_BYTES = 64 * 1024;
+/** What is kept of a mail that is too large to be read as a whole. */
+const LIMITS = {
+  maxWhole: MAX_WHOLE_MAIL,
+  maxBodies: MAX_BODIES,
+  maxFile: 42 * 1024 * 1024,
+};
+/** And after a run that took more memory or time than there is. */
+const LATER_LIMITS = { ...LIMITS, maxBodies: 1024 * 1024, maxFile: 10_000_000 };
 /** Waits before the scheduled fetch re-attempts: 30 s, 2 min, 10 min. */
 const FETCH_RETRY_MS = [30_000, 120_000, 600_000];
 const REUSED_NOTE = "Message-ID reused by a different message";
@@ -307,8 +321,9 @@ async function contentHash(p: ParsedInbound): Promise<string> {
       async (a) =>
         [
           a.filename,
-          a.content.byteLength,
-          hex(await crypto.subtle.digest("SHA-256", a.content)),
+          a.size,
+          a.stored?.sha256 ??
+            hex(await crypto.subtle.digest("SHA-256", a.content)),
         ] as const,
     ),
   );
@@ -484,12 +499,13 @@ async function obtain(
   row: Doc<"inbound">,
   config: Doc<"config">,
   secrets: string[],
+  keep: Keep,
 ): Promise<ParsedInbound> {
   if (row.provider === "raw") {
     if (!row.rawStorageId) throw new Error("raw message is missing");
     const blob = await ctx.storage.get(row.rawStorageId);
     if (!blob) throw new Error("raw message is missing from storage");
-    return await parseMime(await blob.arrayBuffer());
+    return await parseMail(blob.stream(), keep);
   }
   const provider: ProviderName = row.provider;
   if (!row.notification) throw new Error("inbound notification is missing");
@@ -502,7 +518,7 @@ async function obtain(
     throw new Error(`credentials provider mismatch: expected ${provider}`);
   }
   secrets.push(...secretStrings(creds));
-  return await getAdapter(provider).fetchInbound(creds, row.notification);
+  return await getAdapter(provider).fetchInbound(creds, row.notification, keep);
 }
 
 type Stored = {
@@ -572,16 +588,39 @@ export const process = internalAction({
     const { row, config } = loaded;
     const secrets: string[] = [];
     const storedIds: Id<"_storage">[] = [];
-    // Stored by this same run; no attachment row references them yet, so
-    // they cannot be shared.
     const discard = async () => {
-      for (const id of storedIds) {
-        try {
-          await ctx.storage.delete(id);
-        } catch {
-          // Already gone.
-        }
+      if (storedIds.length === 0) return;
+      try {
+        await ctx.runMutation(internal.held.discard, {
+          inboundId,
+          files: storedIds,
+        });
+      } catch (e) {
+        // How the run ended still has to be recorded.
+        console.error(
+          `[convex-email] files of inbound mail ${inboundId} were not removed: ${errorText(e)}`,
+        );
       }
+    };
+    const store = async (data: BlobPart, type: string) => {
+      const id = await ctx.storage.store(new Blob([data], { type }));
+      storedIds.push(id);
+      return id;
+    };
+    const held: Id<"_storage">[] = [];
+    const keep: Keep = {
+      ...(rerun === "withoutHtml" ? LATER_LIMITS : LIMITS),
+      store: async (file) => {
+        const storageId = await ctx.storage.store(file);
+        storedIds.push(storageId);
+        const stored = await ctx.runMutation(internal.held.hold, {
+          inboundId,
+          storageId,
+        });
+        if (!stored) throw new Error("the message is no longer waited for");
+        held.push(storageId);
+        return { storageId, ...stored };
+      },
     };
     let fetching = false;
     try {
@@ -590,7 +629,7 @@ export const process = internalAction({
         throw new Error("inbound notification is missing");
       }
       fetching = row.provider !== "raw";
-      const parsed = await obtain(ctx, row, config, secrets);
+      const parsed = await obtain(ctx, row, config, secrets, keep);
       fetching = false;
 
       // Notification (or caller) verdicts win, then verdicts the provider
@@ -633,11 +672,6 @@ export const process = internalAction({
         rerun === "withoutHtml",
       );
 
-      const store = async (data: BlobPart, type: string) => {
-        const id = await ctx.storage.store(new Blob([data], { type }));
-        storedIds.push(id);
-        return id;
-      };
       const textStorageId =
         text === undefined ? undefined : await store(text, "text/plain");
       const htmlStorageId =
@@ -645,10 +679,12 @@ export const process = internalAction({
       const attachments: Stored[] = [];
       for (const a of b.attachments) {
         attachments.push({
-          storageId: await store(a.content, a.contentType),
+          storageId:
+            (a.stored?.storageId as Id<"_storage"> | undefined) ??
+            (await store(a.content, a.contentType)),
           filename: a.filename,
           contentType: a.contentType,
-          size: a.content.byteLength,
+          size: a.size,
           contentId: a.contentId,
           disposition: a.disposition,
         });
@@ -677,6 +713,7 @@ export const process = internalAction({
         verdicts,
         verdictsSource,
         attachments,
+        held,
         inline: bodyByReference ? undefined : { text, html },
       });
       // Another run took the row, or it was purged mid-fetch.
@@ -700,6 +737,16 @@ export const process = internalAction({
   },
 });
 
+/** Ends a row `failed`, and deletes what was stored for it. */
+async function endFailed(
+  ctx: MutationCtx,
+  row: Doc<"inbound">,
+  failure: string,
+): Promise<void> {
+  await dropHeld(ctx, row);
+  await ctx.db.patch(row._id, { state: "failed", failure });
+}
+
 export const fetchFailed = internalMutation({
   args: {
     inboundId: v.id("inbound"),
@@ -712,9 +759,10 @@ export const fetchFailed = internalMutation({
     const attempts = row.attempts ?? 0;
     const wait = FETCH_RETRY_MS[attempts];
     if (wait === undefined) {
-      await ctx.db.patch(inboundId, { state: "failed", failure });
+      await endFailed(ctx, row, failure);
       return null;
     }
+    await dropHeld(ctx, row);
     await ctx.db.patch(inboundId, { attempts: attempts + 1 });
     // Through the pool, so its onComplete covers a run that dies outside try.
     await enqueueProcess(ctx, row, { wait, rerun });
@@ -729,7 +777,7 @@ export const fail = internalMutation({
     if (!row || (row.state !== "received" && row.state !== "fetched")) {
       return null;
     }
-    await ctx.db.patch(inboundId, { state: "failed", failure });
+    await endFailed(ctx, row, failure);
     return null;
   },
 });
@@ -757,6 +805,7 @@ export const processed = internalMutation({
         TOOK_TOO_MUCH.test(error) || (again && SAYS_NOTHING.test(error));
       if (tooMuch || !again) {
         const rerun = tooMuch ? "withoutHtml" : "whole";
+        await dropHeld(ctx, row);
         await enqueueProcess(ctx, row, { rerun });
         return null;
       }
@@ -765,7 +814,7 @@ export const processed = internalMutation({
       result.kind === "failed"
         ? truncate(cleanError(result.error, []), MAX_FAILURE)
         : "processing was canceled";
-    await ctx.db.patch(context.inboundId, { state: "failed", failure });
+    await endFailed(ctx, row, failure);
     return null;
   },
 });
@@ -1454,6 +1503,8 @@ export const commit = internalMutation({
     verdicts: vVerdicts,
     verdictsSource: v.optional(v.string()),
     attachments: v.array(vStored),
+    /** Files that the row holds already for this message. */
+    held: v.optional(v.array(v.id("_storage"))),
     /** Present only when the bodies are small enough to pass inline. */
     inline: v.optional(
       v.object({ text: v.optional(v.string()), html: v.optional(v.string()) }),
@@ -1462,6 +1513,13 @@ export const commit = internalMutation({
   handler: async (ctx, args): Promise<boolean> => {
     const row = await ctx.db.get(args.inboundId);
     if (row?.state !== "received") return false;
+    // Another run of it ended, and what the two had stored went with it.
+    if (args.held?.some((id) => !row.heldFiles?.includes(id))) return false;
+    await dropHeld(
+      ctx,
+      row,
+      args.attachments.map((a) => a.storageId),
+    );
     const config = await getConfig(ctx);
     const room = new Room(LOOKUP_BYTES);
     const adopted =

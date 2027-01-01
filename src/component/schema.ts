@@ -276,6 +276,8 @@ export default defineSchema({
     failure: v.optional(v.string()),
     /** Scheduled fetch re-attempts used so far. */
     attempts: v.optional(v.number()),
+    /** Files that are stored already for the message that isn't yet. */
+    heldFiles: v.optional(v.array(v.id("_storage"))),
     appNote: v.optional(v.string()),
     /**
      * Set by `cleanup` once the message bodies and raw MIME are gone, and by

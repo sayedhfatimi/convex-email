@@ -16,6 +16,7 @@ import type * as credentials from "../credentials.js";
 import type * as deliver from "../deliver.js";
 import type * as events from "../events.js";
 import type * as forward from "../forward.js";
+import type * as held from "../held.js";
 import type * as inbound from "../inbound.js";
 import type * as purge from "../purge.js";
 import type * as queries from "../queries.js";
@@ -42,6 +43,7 @@ const fullApi: ApiFromModules<{
   deliver: typeof deliver;
   events: typeof events;
   forward: typeof forward;
+  held: typeof held;
   inbound: typeof inbound;
   purge: typeof purge;
   queries: typeof queries;

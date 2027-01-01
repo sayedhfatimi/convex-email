@@ -13,13 +13,14 @@ import appSchema from "../../test/app/schema.js";
 import { receivedInbound, resetScript, script } from "../../test/app/script.js";
 import receivingEmail from "../../test/fixtures/resend/receiving-email.json";
 import sesReceived from "../../test/fixtures/ses/received.json";
-import { createFakeAdapter } from "../adapters/fake.js";
+import { createFakeAdapter, createFakeKeep } from "../adapters/fake.js";
 import {
   resetAdaptersForTesting,
   setAdapterForTesting,
 } from "../adapters/registry.js";
 import { resendAdapter } from "../adapters/resend/index.js";
 import { sesAdapter } from "../adapters/ses/index.js";
+import { type Keep, parseMail } from "../shared/largeMime.js";
 import { readMessageIds } from "../shared/mailIds.js";
 import { parseMime } from "../shared/mime.js";
 import { sanitizeInboundHtml } from "../shared/sanitize.js";
@@ -33,10 +34,12 @@ import type {
   Verdicts,
 } from "../shared/types.js";
 import { register } from "../test.js";
+import { api, internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 
 // As it is, unless a test has it fail.
 vi.mock("../shared/sanitize.js", { spy: true });
+vi.mock("../shared/largeMime.js", { spy: true });
 
 const appModules = import.meta.glob("../../test/app/**/*.*s");
 
@@ -857,8 +860,12 @@ describe("inbound pipeline", () => {
         return new Response(body, { status: 200 });
       }),
     );
-    s.setFetch((creds, n) =>
-      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n),
+    s.setFetch((creds, n, keep) =>
+      resendAdapter.fetchInbound(
+        creds as unknown as ResendCredentials,
+        n,
+        keep,
+      ),
     );
     await s.notify(note());
     const [row] = await s.rows();
@@ -2118,8 +2125,12 @@ describe("Message-ID form", () => {
       }),
     );
     // The creds are whatever the app's callback returned: Resend's here.
-    s.setFetch((creds, n) =>
-      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n),
+    s.setFetch((creds, n, keep) =>
+      resendAdapter.fetchInbound(
+        creds as unknown as ResendCredentials,
+        n,
+        keep,
+      ),
     );
     await s.notify(note());
 
@@ -2154,8 +2165,12 @@ describe("Message-ID form", () => {
         );
       }),
     );
-    s.setFetch((creds, n) =>
-      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n),
+    s.setFetch((creds, n, keep) =>
+      resendAdapter.fetchInbound(
+        creds as unknown as ResendCredentials,
+        n,
+        keep,
+      ),
     );
     await s.notify(note());
     expect(last().verdicts).toEqual({
@@ -2494,6 +2509,7 @@ describe("what a mail answers", () => {
           return await resendAdapter.fetchInbound(
             { apiKey: "re_x" } as ResendCredentials,
             note(),
+            createFakeKeep(),
           );
         } finally {
           vi.unstubAllGlobals();
@@ -3082,8 +3098,12 @@ describe("text derived from HTML-only mail", () => {
       "fetch",
       vi.fn(async () => new Response(JSON.stringify(api), { status: 200 })),
     );
-    s.setFetch((creds, n) =>
-      resendAdapter.fetchInbound(creds as unknown as ResendCredentials, n),
+    s.setFetch((creds, n, keep) =>
+      resendAdapter.fetchInbound(
+        creds as unknown as ResendCredentials,
+        n,
+        keep,
+      ),
     );
     await s.notify(note());
     expectDerivedAwsText(last());
@@ -3119,7 +3139,7 @@ describe("text derived from HTML-only mail", () => {
     );
     // The row is routed by this suite's fake Resend webhook; the fetch itself
     // is the real SES adapter (signed S3 GET, then the MIME parse).
-    s.setFetch((_creds, n) => sesAdapter.fetchInbound(ses, n));
+    s.setFetch((_creds, n, keep) => sesAdapter.fetchInbound(ses, n, keep));
     await s.notify(
       note("ses1", {
         location: { kind: "s3", bucket: "my-inbound-bucket", key: "mail/ses1" },
@@ -4824,5 +4844,337 @@ describe("one mail delivered more than once", () => {
     await s.deliver("re", A);
     expect((await s.rows()).filter((r) => r.state !== "handled")).toEqual([]);
     expect(last().threadId).toBe(messages.at(-1)?.threadId);
+  });
+});
+
+describe("mail that is too large to be read as a whole", () => {
+  const PHOTO = "QUJD\r\n";
+  const multipart = (files: number, photo = PHOTO) =>
+    [
+      "From: Bob <bob@example.com>",
+      "To: support@example.com",
+      "Subject: Photos",
+      "Message-ID: <photos@example.com>",
+      "Date: Fri, 1 Jan 2027 10:00:00 +0000",
+      "Content-Type: multipart/mixed; boundary=b",
+      "",
+      "--b",
+      "",
+      "Here they are",
+      ...Array.from({ length: files }, (_, i) =>
+        [
+          "--b",
+          `Content-Type: image/png; name=${i}.png`,
+          `Content-Disposition: attachment; filename=${i}.png`,
+          "Content-Transfer-Encoding: base64",
+          "",
+          btoa(`photo ${i}`),
+          photo,
+        ].join("\r\n"),
+      ),
+      "--b--",
+      "",
+    ].join("\r\n");
+
+  const streamOf = (mail: string) =>
+    new Blob([mail]).stream() as ReadableStream<Uint8Array>;
+  /** As it is fetched, but any mail is a large one. */
+  const large = (mail: string, keep: Keep) =>
+    parseMail(streamOf(mail), { ...keep, maxWhole: 1 });
+
+  const setupLarge = async (
+    files: number,
+    opts: Parameters<typeof setup>[0] = {},
+  ) => {
+    const s = await setup({ onInbound: true, ...opts });
+    s.setFetch((_creds, _n, keep) => large(multipart(files), keep));
+    const stored = async () =>
+      (
+        (await s.inComponent((ctx) =>
+          ctx.db.system.query("_storage").collect(),
+        )) as { _id: string }[]
+      )
+        .map((f) => f._id)
+        .sort();
+    /** The files of all messages, as the component has them on record. */
+    const used = async () =>
+      [
+        ...(
+          (await s.inComponent((ctx) =>
+            ctx.db.query("attachments").collect(),
+          )) as Doc<"attachments">[]
+        ).map((a) => a.storageId),
+        ...(await s.messages()).flatMap((m) =>
+          [m.textStorageId, m.htmlStorageId].filter((id) => id !== undefined),
+        ),
+      ].sort();
+    /** No file is left over, and none is missing. */
+    const expectOnlyUsed = async (count: number) => {
+      const ids = await used();
+      expect(ids).toHaveLength(count);
+      expect(await stored()).toEqual(ids);
+      const held = (await s.rows()).flatMap((r) => r.heldFiles ?? []);
+      expect(held).toEqual([]);
+    };
+    const run = (f: unknown, args: unknown) =>
+      s.inComponent(async (ctx) => {
+        const { runMutation } = ctx as unknown as {
+          runMutation: (f: unknown, args: unknown) => Promise<unknown>;
+        };
+        return await runMutation(f, args);
+      });
+    /** In a fetch what goes wrong is taken for a failed one, and tried again. */
+    const wrong: unknown[] = [];
+    const meanwhile = async (work: () => Promise<unknown>) => {
+      try {
+        await work();
+      } catch (e) {
+        wrong.push(e);
+      }
+    };
+    return { ...s, stored, used, expectOnlyUsed, run, meanwhile, wrong };
+  };
+
+  test("arrives with its files, and is the same mail in either way", async () => {
+    const s = await setupLarge(3);
+    await s.notify(note("in1", { recipients: ["a@example.com"] }));
+    const first = last();
+    expect(first).toMatchObject({ subject: "Photos", text: "Here they are" });
+    expect(first.truncated).toBeUndefined();
+    expect(first.attachments.map((a) => [a.filename, a.size])).toEqual([
+      ["0.png", 10],
+      ["1.png", 10],
+      ["2.png", 10],
+    ]);
+    await s.expectOnlyUsed(4);
+
+    s.setFetch((_creds, _n, keep) => parseMail(streamOf(multipart(3)), keep));
+    await s.notify(note("in2", { recipients: ["b@example.com"] }));
+    expect(last().mailKey).toBe(first.mailKey);
+    expect(last().copies).toEqual([first.messageId]);
+    expect(last().attachments.map(({ id: _, ...a }) => a)).toEqual(
+      first.attachments.map(({ id: _, ...a }) => a),
+    );
+    const [one, two] = await s.messages();
+    expect(two?.contentHash).toBe(one?.contentHash);
+    await s.expectOnlyUsed(8);
+  });
+
+  test("a second delivery of it is a repeat, and leaves no files", async () => {
+    const s = await setupLarge(3);
+    await s.notify(note("in1"));
+    await s.notify(note("in2"));
+    expect(receivedInbound).toHaveLength(1);
+    expect((await s.rows()).at(-1)?.appNote).toMatch(/^duplicate/);
+    await s.expectOnlyUsed(4);
+  });
+
+  test("handed in raw, its original is removed as any other", async () => {
+    const s = await setupLarge(0);
+    const actual = await vi.importActual<
+      typeof import("../shared/largeMime.js")
+    >("../shared/largeMime.js");
+    vi.mocked(parseMail).mockImplementationOnce((body, keep) =>
+      actual.parseMail(body, { ...keep, maxWhole: 1 }),
+    );
+    await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: new TextEncoder().encode(multipart(2)).buffer as ArrayBuffer,
+      source: "test",
+    });
+    await s.drain();
+    expect(last().attachments).toHaveLength(2);
+    await s.expectOnlyUsed(3);
+  });
+
+  test("files of a run that fails are removed, and the next has its own", async () => {
+    const s = await setupLarge(3);
+    let turn = 0;
+    s.setFetch(async (_creds, _n, keep) => {
+      turn += 1;
+      const parsed = await large(multipart(3), keep);
+      if (turn < 3) throw new Error("the line went down");
+      return parsed;
+    });
+    await s.notify(note());
+    expect(turn).toBe(3);
+    expect(receivedInbound).toHaveLength(1);
+    expect((await s.rows())[0]).not.toHaveProperty("tries");
+    await s.expectOnlyUsed(4);
+  });
+
+  test("nor does a mail that ends failed leave any", async () => {
+    const s = await setupLarge(3);
+    s.setFetch(async (_creds, _n, keep) => {
+      await large(multipart(3), keep);
+      throw new Error("the line went down");
+    });
+    await s.notify(note());
+    expect((await s.rows())[0]?.state).toBe("failed");
+    await s.expectOnlyUsed(0);
+  });
+
+  test("files of a run that died are removed when it is run again", async () => {
+    const s = await setupLarge(3);
+    const died: string[] = [];
+    let turn = 0;
+    s.setFetch(async (_creds, _n, keep) => {
+      turn += 1;
+      const parsed = await large(multipart(3), keep);
+      if (turn > 1) return parsed;
+      died.push(...(await s.stored()));
+      // Convex says that the run is over. But it goes on, to its end.
+      await s.meanwhile(async () => {
+        const [row] = await s.rows();
+        expect(row?.heldFiles).toHaveLength(3);
+        await s.run(internal.inbound.processed, {
+          workId: "w",
+          context: { inboundId: row?._id },
+          result: { kind: "failed", error: "timed out" },
+        });
+        expect(await s.stored()).toEqual([]);
+      });
+      return parsed;
+    });
+    await s.notify(note());
+    await s.drain();
+    expect(turn).toBe(2);
+    expect(s.wrong).toEqual([]);
+    expect(died).toHaveLength(3);
+    expect(receivedInbound).toHaveLength(1);
+    expect(last().attachments).toHaveLength(3);
+    await s.expectOnlyUsed(4);
+  });
+
+  test("nor are those of the last run that died left", async () => {
+    const s = await setupLarge(3);
+    s.setFetch(async (_creds, _n, keep) => {
+      const parsed = await large(multipart(3), keep);
+      await s.meanwhile(async () => {
+        const [row] = await s.rows();
+        await s.run(internal.inbound.processed, {
+          workId: "w",
+          context: { inboundId: row?._id, rerun: "withoutHtml" },
+          result: { kind: "failed", error: "timed out" },
+        });
+        expect(await s.stored()).toEqual([]);
+      });
+      return parsed;
+    });
+    await s.notify(note());
+    expect(s.wrong).toEqual([]);
+    expect((await s.rows())[0]?.state).toBe("failed");
+    expect(receivedInbound).toEqual([]);
+    await s.expectOnlyUsed(0);
+  });
+
+  test("of two runs at once, the first to end has the mail, with its files", async () => {
+    const s = await setupLarge(3);
+    let turn = 0;
+    s.setFetch(async (_creds, _n, keep) => {
+      turn += 1;
+      const isFirst = turn === 1;
+      const parsed = await large(multipart(3), keep);
+      if (isFirst) {
+        // Another one does all of it in the meantime.
+        await s.meanwhile(async () => {
+          const [row] = await s.rows();
+          // Called from the component, so it is one of its own functions.
+          await s.t.action(
+            internal.inbound.process as unknown as FunctionReference<"action">,
+            { inboundId: row?._id },
+          );
+          expect(await s.messages()).toHaveLength(1);
+        });
+      }
+      return parsed;
+    });
+    await s.notify(note());
+    expect(s.wrong).toEqual([]);
+    expect(turn).toBe(2);
+    expect(receivedInbound).toHaveLength(1);
+    await s.expectOnlyUsed(4);
+  });
+
+  test("one that is purged while it is read leaves nothing", async () => {
+    const s = await setupLarge(3);
+    s.setFetch(async (_creds, _n, keep) => {
+      let count = 0;
+      return await large(multipart(3), {
+        ...keep,
+        store: async (file) => {
+          const stored = await keep.store(file);
+          count += 1;
+          if (count === 2) {
+            await s.meanwhile(async () => {
+              const [row] = await s.rows();
+              await s.run(api.purge.inbound, { id: row?._id });
+              expect(await s.stored()).toEqual([]);
+            });
+          }
+          return stored;
+        },
+      });
+    });
+    await s.notify(note());
+    expect(s.wrong).toEqual([]);
+    expect(receivedInbound).toEqual([]);
+    await s.expectOnlyUsed(0);
+  });
+
+  test("files of a stored message are never removed for its run", async () => {
+    const s = await setupLarge(3);
+    await s.notify(note());
+    const [row] = await s.rows();
+    const files = await s.used();
+    await s.run(internal.held.discard, { inboundId: row?._id, files });
+    await s.expectOnlyUsed(4);
+  });
+
+  test("with more files than a message has, the others are removed", async () => {
+    const s = await setupLarge(0, { transactionLimits: true });
+    const html = [
+      "Content-Type: text/html",
+      "",
+      `<p>${"word ".repeat(1000)}</p>`,
+    ].join("\r\n");
+    const mail = multipart(130).replace(
+      "--b\r\n\r\nHere",
+      `--b\r\n${html}\r\n--b\r\n\r\nHere`,
+    );
+    s.setFetch((_creds, _n, keep) => large(mail, keep));
+    await s.notify(note());
+    expect((await s.rows())[0]).toMatchObject({ state: "handled" });
+    expect(last().attachments).toHaveLength(100);
+    expect(last().truncated).toBe(true);
+    await s.expectOnlyUsed(102);
+  });
+
+  test("after a run that took too much, less of it is kept", async () => {
+    const s = await setupLarge(0);
+    const limits: number[][] = [];
+    s.setFetch(async (_creds, _n, keep) => {
+      limits.push([keep.maxFile, keep.maxBodies]);
+      if (limits.length === 1) {
+        await s.meanwhile(async () => {
+          const [row] = await s.rows();
+          await s.run(internal.inbound.processed, {
+            workId: "w",
+            context: { inboundId: row?._id },
+            result: {
+              kind: "failed",
+              error: "JavaScript execution ran out of memory",
+            },
+          });
+        });
+      }
+      return await large(multipart(1), keep);
+    });
+    await s.notify(note());
+    await s.drain();
+    const [first, second] = limits;
+    expect(second?.[0]).toBeLessThan(first?.[0] ?? 0);
+    expect(second?.[1]).toBeLessThan(first?.[1] ?? 0);
+    expect(s.wrong).toEqual([]);
   });
 });
