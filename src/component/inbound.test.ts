@@ -49,7 +49,10 @@ import type { Doc, Id } from "./_generated/dataModel.js";
 vi.mock("../shared/sanitize.js", { spy: true });
 vi.mock("../shared/largeMime.js", { spy: true });
 
-type RunMutation = (f: FunctionReference<"mutation">, args: object) => unknown;
+type RunMutation = (
+  f: FunctionReference<"mutation", "public" | "internal">,
+  args: object,
+) => unknown;
 const mutations = vi.hoisted(() => ({
   /** Called for each mutation an action calls: `run` does what was asked for. */
   around: undefined as
@@ -5187,6 +5190,72 @@ describe("mail that is too large to be read as a whole", () => {
     await s.expectOnlyUsed(4);
   });
 
+  test("a file that the message turns out not to have is removed", async () => {
+    const s = await setupLarge(3);
+    s.setFetch(async (_creds, _n, keep) => {
+      await keep.store(new Blob(["of a mail that is a file itself"]));
+      return await large(multipart(3), keep);
+    });
+    await s.notify(note());
+    expect(last().attachments).toHaveLength(3);
+    await s.expectOnlyUsed(4);
+  });
+
+  test("once its row is ended, a run stores no more, and leaves nothing", async () => {
+    const s = await setupLarge(3);
+    const kept: string[] = [];
+    s.setFetch(async (_creds, _n, keep) => {
+      const store: Keep["store"] = async (file) => {
+        const stored = await keep.store(file);
+        kept.push(String(stored?.storageId));
+        if (kept.length > 1) return stored;
+        const [row] = await s.rows();
+        await s.meanwhile(() =>
+          s.run(internal.inbound.processed, {
+            workId: "w",
+            context: { inboundId: row?._id },
+            result: { kind: "canceled" },
+          }),
+        );
+        return stored;
+      };
+      return await large(multipart(3), { ...keep, store });
+    });
+    await s.notify(note());
+    expect(s.wrong).toEqual([]);
+    expect(kept).toHaveLength(1);
+    expect((await s.rows())[0]).toMatchObject({
+      state: "failed",
+      failure: "processing was canceled",
+    });
+    await s.expectOnlyUsed(0);
+  });
+
+  test("when its files can't be removed, how a run ended is recorded all the same", async () => {
+    const s = await setupLarge(1);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    let turn = 0;
+    s.setFetch(async (_creds, _n, keep) => {
+      turn += 1;
+      const parsed = await large(multipart(1), keep);
+      if (turn === 1) throw new Error("the line went down");
+      return parsed;
+    });
+    mutations.around = async (name, run) => {
+      if (name === "held:discard") throw new Error("storage is down");
+      return await run();
+    };
+    await s.notify(note());
+    expect(turn).toBe(2);
+    expect(receivedInbound).toHaveLength(1);
+    expect(logged).toHaveBeenCalledWith(
+      expect.stringMatching(/were not removed: storage is down/),
+    );
+    logged.mockRestore();
+    // The row still held it, so it is gone.
+    await s.expectOnlyUsed(2);
+  });
+
   test("with more files than a message has, the others are removed", async () => {
     const s = await setupLarge(0, { transactionLimits: true });
     const html = [
@@ -5283,6 +5352,7 @@ describe("a file that can't be stored as it comes", () => {
     "with a type that is none, in a mail read %s, it arrives all the same",
     async (_, maxWhole) => {
       const s = await setup({ onInbound: true });
+      const logged = vi.spyOn(console, "warn");
       refuseFiles();
       s.setFetch((_creds, _n, keep) =>
         parseMail(streamOf(MIME), { ...keep, maxWhole }),
@@ -5290,6 +5360,9 @@ describe("a file that can't be stored as it comes", () => {
       await s.notify(note());
       expect(last()).toMatchObject({ subject: "Files", text: "Here they are" });
       expect(last().truncated).toBeUndefined();
+      // None was even tried with a type that is none.
+      expect(logged).not.toHaveBeenCalled();
+      logged.mockRestore();
       // The message says what the mail did.
       const parsed = await parseMime(
         new TextEncoder().encode(MIME).buffer as ArrayBuffer,
@@ -5308,6 +5381,8 @@ describe("a file that can't be stored as it comes", () => {
       ]);
     },
   );
+
+  const NO_ROOM = "no room for this file";
 
   /** Two files, in memory or stored at once, of which one is too much. */
   const twoFiles = (isLarge: boolean) => async (keep: Keep) => {
@@ -5338,15 +5413,18 @@ describe("a file that can't be stored as it comes", () => {
     async (isLarge) => {
       const s = await setup({ onInbound: true, onInboundFailed: true });
       const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
       let tries = 0;
       s.setFetch(async (_creds, _n, keep) => {
         tries += 1;
         return await twoFiles(isLarge)(keep);
       });
-      refuseFiles((file) => file.size === 8);
+      refuseFiles((file) => file.size === 8 && NO_ROOM);
       await s.notify(note());
       // It may have been so for a moment only.
       expect(tries).toBe(4);
+      expect(warned).toHaveBeenCalledTimes(1);
+      warned.mockRestore();
       expect(receivedFailures).toEqual([]);
       expect(receivedInbound).toHaveLength(1);
       expect(last()).toMatchObject({ text: "hi", truncated: true });
@@ -5393,6 +5471,57 @@ describe("a file that can't be stored as it comes", () => {
     expect((await s.rows())[0]).not.toHaveProperty("heldFiles");
   });
 
+  test("the same mail with it is no repeat of the one without", async () => {
+    const s = await setup({ onInbound: true });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    // It isn't all there either way.
+    s.setFetch(async (_creds, _n, keep) => ({
+      ...(await twoFiles(false)(keep)),
+      truncated: true,
+    }));
+    refuseFiles((file) => file.size === 8 && NO_ROOM);
+    await s.notify(note("in1"));
+    refuseFiles();
+    await s.notify(note("in2"));
+    await s.notify(note("in3"));
+    logged.mockRestore();
+    const counts = (receivedInbound as InboundForApp[]).map(
+      (m) => m.attachments.length,
+    );
+    expect(counts).toEqual([1, 2]);
+    expect((await s.rows()).at(-1)?.appNote).toMatch(/^duplicate/);
+  });
+
+  test.each([
+    ["mime parse error: text/plain", 1],
+    // Nothing says that it is the type: so at last it is stored without.
+    ["it just can't", 4],
+  ])(
+    "one whose type Convex refuses, though it looks like one, has none (%s)",
+    async (reason, count) => {
+      const s = await setup({ onInbound: true });
+      const logged = vi.spyOn(console, "warn").mockImplementation(() => {});
+      let tries = 0;
+      s.setFetch(async (_creds, _n, keep) => {
+        tries += 1;
+        return await twoFiles(true)(keep);
+      });
+      refuseFiles((file) => file.type !== "" && reason);
+      await s.notify(note());
+      expect(tries).toBe(count);
+      expect(last().attachments.map((a) => a.contentType)).toEqual([
+        "text/plain",
+        "text/plain",
+      ]);
+      expect(last().truncated).toBeUndefined();
+      const types = (await storedFiles(s)).map((f) => f.contentType);
+      expect(types).toEqual([undefined, undefined, undefined]);
+      // So that the next such type is found.
+      expect(logged).toHaveBeenCalledTimes(3);
+      logged.mockRestore();
+    },
+  );
+
   test.each([false, true])(
     "one that is refused once is there after the next try (%s)",
     async (isLarge) => {
@@ -5402,7 +5531,7 @@ describe("a file that can't be stored as it comes", () => {
         tries += 1;
         return await twoFiles(isLarge)(keep);
       });
-      refuseFiles((file) => tries === 1 && file.size === 8);
+      refuseFiles((file) => tries === 1 && file.size === 8 && NO_ROOM);
       await s.notify(note());
       expect(tries).toBe(2);
       expect(last().truncated).toBeUndefined();
@@ -5419,7 +5548,7 @@ describe("a file that can't be stored as it comes", () => {
         ...(await twoFiles(isLarge)(keep)),
         text: undefined,
       }));
-      refuseFiles(() => true);
+      refuseFiles(() => NO_ROOM);
       await s.notify(note());
       expect(receivedInbound).toEqual([]);
       expect(receivedFailures).toMatchObject([
@@ -5441,6 +5570,20 @@ describe("onInboundFailed", () => {
   const broken = async () => {
     throw new Error("provider said no to re_secret_key");
   };
+  /** Convex says that a run is over. But it may go on, to its end. */
+  const over = async (
+    s: Awaited<ReturnType<typeof setup>>,
+    inboundId: string | undefined,
+    result: object,
+  ) =>
+    await s.inComponent((ctx) =>
+      (ctx as unknown as { runMutation: RunMutation }).runMutation(
+        internal.inbound.processed,
+        { workId: "w", context: { inboundId }, result },
+      ),
+    );
+  const BUSY =
+    'Documents read from or written to the "contacts" table changed while this mutation was being run and on every subsequent retry.';
 
   test("is told once of a mail that ends failed, and again after a retry", async () => {
     const s = await setup({ onInbound: true, onInboundFailed: true });
@@ -5598,6 +5741,189 @@ describe("onInboundFailed", () => {
       { tries: 2, failure: "processing was canceled" },
     ]);
   });
+
+  test("a repeat that failed at first has no more on its row than another", async () => {
+    const s = await setup({ onInbound: true, onInboundFailed: true });
+    await s.notify(note("in1", { rfcMessageId: "<m1@example.com>" }));
+    let turn = 0;
+    s.setFetch(async () => {
+      turn += 1;
+      return turn === 1 ? await broken() : mail();
+    });
+    await s.notify(note("in2", { rfcMessageId: "<m1@example.com>" }));
+    expect(turn).toBe(2);
+    const row = (await s.rows()).at(-1);
+    expect(row?.appNote).toMatch(/^duplicate/);
+    // 0.2.0 knows neither.
+    expect(row).not.toHaveProperty("tries");
+    expect(row?.notification).not.toHaveProperty("rfcMessageId");
+  });
+
+  test("counts a run that ended with nothing recorded, and those of 0.2.0", async () => {
+    const s = await setup({ onInboundFailed: true });
+    let turn = 0;
+    s.setFetch(async () => {
+      turn += 1;
+      const [row] = await s.rows();
+      if (turn === 1) {
+        await over(s, row?._id, { kind: "failed", error: "timed out" });
+      }
+      return await broken();
+    });
+    await s.notify(note());
+    await s.drain();
+    expect(failures()).toMatchObject([{ tries: 5 }]);
+
+    const inboundId = await s.inComponent((ctx) =>
+      (
+        ctx.db as unknown as {
+          insert: (t: string, d: object) => Promise<string>;
+        }
+      ).insert("inbound", {
+        provider: "resend",
+        state: "received",
+        attempts: 2,
+      }),
+    );
+    await over(s, inboundId, { kind: "canceled" });
+    expect(failures()[1]).toMatchObject({ id: inboundId, tries: 3 });
+  });
+
+  test("has the Message-ID of a mail that was read, but could never be stored", async () => {
+    const s = await setup({ onInboundFailed: true });
+    s.setMail(mail({ messageId: "<read@example.com>" }));
+    mutations.around = async (name, run) => {
+      if (name === "inbound:commit") throw new Error(BUSY);
+      return await run();
+    };
+    await s.notify(note());
+    expect(failures()).toMatchObject([
+      { mailId: "<read@example.com>", tries: 4 },
+    ]);
+  });
+
+  test.each([
+    ["a fetched mail", false],
+    ["a raw mail", true],
+  ])(
+    "isn't called for %s that was stored, though Convex said it wasn't",
+    async (_, isRaw) => {
+      const s = await setup({ onInbound: true, onInboundFailed: true });
+      mutations.around = async (name, run) => {
+        const result = await run();
+        if (name === "inbound:commit") throw new Error("something went wrong");
+        return result;
+      };
+      if (isRaw) {
+        await s.t.action(s.email.inbound.receiveRaw, {
+          config: s.config,
+          mime: new TextEncoder().encode("Subject: x\r\n\r\nhi\r\n")
+            .buffer as ArrayBuffer,
+          source: "router",
+        });
+        await s.drain();
+      } else await s.notify(note());
+      expect(receivedInbound).toHaveLength(1);
+      expect(failures()).toEqual([]);
+      const [row] = await s.rows();
+      expect(row?.state).toBe("handled");
+      expect(row).not.toHaveProperty("failure");
+      expect(await s.text((await s.messages())[0]?.textStorageId)).toContain(
+        "hi",
+      );
+    },
+  );
+
+  test.each([
+    ["the other is still to come", false],
+    ["the other has stored it", true],
+  ])(
+    "nor for a raw mail of two runs, of which one failed: %s",
+    async (_, isStored) => {
+      const s = await setup({ onInbound: true, onInboundFailed: true });
+      let turn = 0;
+      vi.mocked(parseMail).mockImplementation(async () => {
+        turn += 1;
+        if (turn > 1) return mail();
+        const [row] = await s.rows();
+        await over(s, row?._id, { kind: "failed", error: "timed out" });
+        if (isStored) {
+          await s.t.action(
+            internal.inbound.process as unknown as FunctionReference<"action">,
+            { inboundId: row?._id },
+          );
+          expect(receivedInbound).toHaveLength(0);
+          expect((await s.rows())[0]?.state).toBe("fetched");
+        }
+        throw new Error("can't be read");
+      });
+      await s.t.action(s.email.inbound.receiveRaw, {
+        config: s.config,
+        mime: new ArrayBuffer(1),
+        source: "router",
+      });
+      await s.drain();
+      vi.mocked(parseMail).mockReset();
+      expect(failures()).toEqual([]);
+      expect(receivedInbound).toHaveLength(1);
+      expect((await s.rows())[0]?.state).toBe("handled");
+    },
+  );
+
+  test("nor does a run whose turn is over have the mail fetched again", async () => {
+    const s = await setup({ onInbound: true, onInboundFailed: true });
+    let turn = 0;
+    s.setFetch(async () => {
+      turn += 1;
+      if (turn > 1) return mail();
+      const [row] = await s.rows();
+      await over(s, row?._id, { kind: "failed", error: "timed out" });
+      throw new Error("the line went down");
+    });
+    await s.notify(note());
+    await s.drain();
+    expect(turn).toBe(2);
+    expect(receivedInbound).toHaveLength(1);
+  });
+
+  test.each([
+    ["inbound:fetchFailed", 4, "provider said no"],
+    ["inbound:fail", 1, "can't be read"],
+  ])(
+    "a hook that others are too busy for is called later, with the first reason (%s)",
+    async (name, tries, reason) => {
+      const s = await setup({ onInbound: true, onInboundFailed: true });
+      let fetches = 0;
+      s.setFetch(async () => {
+        fetches += 1;
+        return await broken();
+      });
+      mutations.around = async (called, run) => {
+        const [row] = await s.rows();
+        const isLast = (row?.attempts ?? 0) === tries - 1;
+        // Convex undoes it all, and says so to the action.
+        if (called === name && isLast) throw new Error(BUSY);
+        return await run();
+      };
+      if (tries === 1) {
+        vi.mocked(parseMail).mockRejectedValueOnce(new Error("can't be read"));
+        await s.t.action(s.email.inbound.receiveRaw, {
+          config: s.config,
+          mime: new ArrayBuffer(1),
+          source: "router",
+        });
+        await s.drain();
+      } else await s.notify(note());
+      expect(failures()).toMatchObject([
+        { tries, failure: expect.stringContaining(reason) },
+      ]);
+      expect((await s.rows())[0]).toMatchObject({
+        state: "failed",
+        failure: expect.stringContaining(reason),
+      });
+      expect(fetches).toBe(tries === 1 ? 0 : 4);
+    },
+  );
 
   test("isn't called for a mail that arrives or is left unhandled", async () => {
     const s = await setup({ onInbound: true, onInboundFailed: true });

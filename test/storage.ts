@@ -9,10 +9,11 @@ const READABLE = new RegExp(
  * From now on a file is refused as Convex refuses it. convex-test stores one of
  * any type, where Convex answers `mime parse error` to one that it can't read.
  * So this check stands in for Convex's: it was written after what a backend
- * answered to some 70 types. `also` is for files refused for another reason.
+ * answered to some 70 types. `also` has the reason why a file is refused all the
+ * same, if there is one.
  */
 export function refuseFilesAsConvexDoes(
-  also: (file: Blob) => boolean = () => false,
+  also: (file: Blob) => string | false = () => false,
 ) {
   type Call = (op: string, args: { blob: Blob }) => unknown;
   const { Convex: convex } = globalThis as unknown as {
@@ -27,7 +28,8 @@ export function refuseFilesAsConvexDoes(
         if (type !== "" && !READABLE.test(type)) {
           throw new Error(`mime parse error: ${type.slice(0, 50)}`);
         }
-        if (also(args.blob)) throw new Error("no room for this file");
+        const reason = also(args.blob);
+        if (reason) throw new Error(reason);
       }
       return await call(op, args);
     };

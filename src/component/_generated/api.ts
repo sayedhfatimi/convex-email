@@ -21,6 +21,7 @@ import type * as inbound from "../inbound.js";
 import type * as purge from "../purge.js";
 import type * as queries from "../queries.js";
 import type * as rateLimit from "../rateLimit.js";
+import type * as runOrSchedule from "../runOrSchedule.js";
 import type * as send from "../send.js";
 import type * as status from "../status.js";
 import type * as suppression from "../suppression.js";
@@ -48,6 +49,7 @@ const fullApi: ApiFromModules<{
   purge: typeof purge;
   queries: typeof queries;
   rateLimit: typeof rateLimit;
+  runOrSchedule: typeof runOrSchedule;
   send: typeof send;
   status: typeof status;
   suppression: typeof suppression;
