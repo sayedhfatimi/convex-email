@@ -183,6 +183,11 @@ export type ParsedAttachment = {
   contentId?: string;
   disposition: "attachment" | "inline";
   content: ArrayBuffer;
+  /**
+   * Set when the bytes are in file storage already, as those of a large mail
+   * are: `content` is empty then. `sha256` is in hexadecimal digits.
+   */
+  stored?: { storageId: string; size: number; sha256: string };
 };
 
 export type ParsedInbound = {

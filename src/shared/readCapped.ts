@@ -1,3 +1,5 @@
+import { BlobWriter } from "./blobWriter.js";
+
 /**
  * Content-Length as a byte count; undefined unless it is plain decimal digits.
  * Digits beyond the safe integer range are infinitely over any cap.
@@ -65,6 +67,34 @@ export async function readCapped(
     at += c.byteLength;
   }
   return out.buffer;
+}
+
+/**
+ * Like `readCapped`, for what goes to file storage: the body is never in one
+ * buffer, which would be a second copy of it while it is stored.
+ */
+export async function readCappedBlob(
+  res: Response,
+  limit: number,
+  type: string,
+): Promise<Blob | null> {
+  if ((declaredLength(res) ?? 0) > limit) {
+    await discardBody(res);
+    return null;
+  }
+  const file = new BlobWriter();
+  let total = 0;
+  const reader = res.body?.getReader();
+  for (;;) {
+    const next = await reader?.read();
+    if (!next || next.done) return file.toBlob(type);
+    total += next.value.byteLength;
+    if (reader && total > limit) {
+      await cancelReader(reader);
+      return null;
+    }
+    file.add(next.value as Uint8Array<ArrayBuffer>);
+  }
 }
 
 async function cancelReader(

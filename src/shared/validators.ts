@@ -172,6 +172,13 @@ export const vParsedInbound = v.object({
       contentId: v.optional(v.string()),
       disposition: vDisposition,
       content: v.bytes(),
+      stored: v.optional(
+        v.object({
+          storageId: v.string(),
+          size: v.number(),
+          sha256: v.string(),
+        }),
+      ),
     }),
   ),
   truncated: v.optional(v.boolean()),

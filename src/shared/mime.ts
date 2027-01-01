@@ -1,4 +1,4 @@
-import PostalMime, { addressParser } from "postal-mime";
+import PostalMime, { addressParser, type PostalMimeOptions } from "postal-mime";
 import { parseAddressList } from "./address.js";
 import { hasMalformedHeaders } from "./headerBlock.js";
 import { citedIn, decodedHeader } from "./threading.js";
@@ -55,8 +55,11 @@ export function addressesFromHeaders(
 }
 
 /** Parse raw RFC 822 bytes. HTML is returned raw; callers sanitize separately. */
-export async function parseMime(bytes: ArrayBuffer): Promise<ParsedInbound> {
-  const email = await PostalMime.parse(bytes);
+export async function parseMime(
+  bytes: ArrayBuffer,
+  options: Pick<PostalMimeOptions, "maxRfc822NestingDepth"> = {},
+): Promise<ParsedInbound> {
+  const email = await PostalMime.parse(bytes, options);
 
   const all = (name: string) =>
     email.headers

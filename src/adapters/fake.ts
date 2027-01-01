@@ -1,3 +1,4 @@
+import type { Keep } from "../shared/largeMime.js";
 import type {
   Capabilities,
   OutboundPayload,
@@ -80,5 +81,33 @@ export function createFakeAdapter(
     async fetchInbound() {
       return script.inbound ?? emptyInbound();
     },
+  };
+}
+
+/** Keeps the files of a large mail in memory; `over` is for lower limits. */
+export function createFakeKeep(
+  over: Partial<Keep> = {},
+): Keep & { files: Blob[] } {
+  const files: Blob[] = [];
+  return {
+    maxWhole: 1_000_000_000,
+    maxBodies: 1_000_000_000,
+    maxFile: 1_000_000_000,
+    files,
+    store: async (file) => {
+      const hash = await crypto.subtle.digest(
+        "SHA-256",
+        await file.arrayBuffer(),
+      );
+      files.push(file);
+      return {
+        storageId: `${files.length - 1}`,
+        size: file.size,
+        sha256: Array.from(new Uint8Array(hash), (b) =>
+          b.toString(16).padStart(2, "0"),
+        ).join(""),
+      };
+    },
+    ...over,
   };
 }

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { readCapped } from "./readCapped";
+import { BlobWriter } from "./blobWriter";
+import { readCapped, readCappedBlob } from "./readCapped";
 
-function bytes(n: number, fill: number): Uint8Array {
+function bytes(n: number, fill: number): Uint8Array<ArrayBuffer> {
   return new Uint8Array(n).fill(fill);
 }
 
@@ -118,5 +119,45 @@ describe("readCapped", () => {
   it("a response without a body reads as empty", async () => {
     const out = await readCapped(new Response(null), 100);
     expect(out?.byteLength).toBe(0);
+  });
+});
+
+describe("readCappedBlob", () => {
+  it("gives the body with its type", async () => {
+    const { res } = respond(three(), "12");
+    const file = await readCappedBlob(res, 12, "image/png");
+    expect(file?.type).toBe("image/png");
+    expect(new Uint8Array((await file?.arrayBuffer()) as ArrayBuffer)).toEqual(
+      joined(),
+    );
+  });
+
+  it.each([
+    ["declared", "13"],
+    ["sent", undefined],
+  ])("gives null for more than the limit, as %s", async (_, length) => {
+    const { res, state } = respond(three(), length);
+    expect(await readCappedBlob(res, 11, "image/png")).toBeNull();
+    expect(state.cancelled).toBe(true);
+  });
+
+  it("an empty body is an empty file", async () => {
+    const file = await readCappedBlob(new Response(null), 10, "a/b");
+    expect(file?.size).toBe(0);
+  });
+});
+
+describe("BlobWriter", () => {
+  it("keeps all bytes in order, past what it holds at once", async () => {
+    const file = new BlobWriter();
+    for (let i = 1; i <= 7; i++) file.add(bytes(400_000, i), bytes(1, 0));
+    const all = new Uint8Array(await file.toBlob("a/b").arrayBuffer());
+    expect(all.length).toBe(7 * 400_001);
+    const seen = [1, 2, 3, 4, 5, 6, 7].map((i) => [
+      all[(i - 1) * 400_001],
+      all[i * 400_001 - 2],
+      all[i * 400_001 - 1],
+    ]);
+    expect(seen).toEqual([1, 2, 3, 4, 5, 6, 7].map((i) => [i, i, 0]));
   });
 });
