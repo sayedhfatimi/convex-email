@@ -20,13 +20,17 @@ const PIECE = 256 * 1024;
 const LF = 0x0a;
 const CR = 0x0d;
 const DASH = 0x2d;
+const EQUALS = 0x3d;
+const SPACE = 0x20;
+const TAB = 0x09;
 
 type Bytes = Uint8Array<ArrayBuffer>;
 
 const NONE: Bytes = new Uint8Array(0);
 const LINE_FEED: Bytes = new Uint8Array([LF]);
 const CRLF: Bytes = new Uint8Array([CR, LF]);
-const EQUALS: Bytes = new Uint8Array([0x3d]);
+const DASHES: Bytes = new Uint8Array([DASH, DASH]);
+const PADDING: Bytes = new Uint8Array([EQUALS]);
 const encoder = new TextEncoder();
 const latin1 = new TextDecoder("latin1");
 
@@ -51,6 +55,13 @@ type Sink = {
   update(bytes: Bytes, lineBreak: Bytes): void;
   /** `isBounded`: the last line break belongs to the line that ended the part. */
   finalize(isBounded?: boolean): Promise<ArrayBuffer>;
+  /** The mail is read no further, in the middle of this part. */
+  breakOff?(): void;
+  /**
+   * What follows is more CR than are kept until something is behind them. Only
+   * that tells whether they are the part's own.
+   */
+  takeEndlessBreak?(): void;
 };
 
 /** What the parser keeps to itself, and its types leave out. */
@@ -65,7 +76,7 @@ type Node = {
 type Parser = {
   root: Node;
   currentNode: Node;
-  boundaries: { match(line: Bytes): unknown };
+  boundaries: { match(line: Bytes): unknown; byValue: Map<string, unknown> };
   limits: { maxRfc822NestingDepth: number };
   rfc822NestingDepth: number;
   forceRfc822Attachments: boolean;
@@ -116,6 +127,8 @@ class Rest {
   fileCount = 0;
   truncated = false;
   malformedHeaders = false;
+  /** Set when not even the mail's own headers were read to their end. */
+  isHeadCut = false;
   /** Set when a mail in the text of another lost some of its own text. */
   isInnerCut = false;
   private full: Bytes[] = [];
@@ -124,6 +137,8 @@ class Rest {
   private bodies: number;
   private boundaries = MAX_BOUNDARIES;
   private marks = 0;
+  /** Where the headers being read begin, and the boundary before them, if any. */
+  private head?: { at: number; boundary?: Bytes };
 
   constructor(readonly keep: Keep) {
     this.bodies = keep.maxBodies;
@@ -145,10 +160,38 @@ class Rest {
     }
   }
 
-  addBoundary(line: Bytes, lineBreak: Bytes): void {
+  addBoundary(line: Bytes, lineBreak: Bytes, startsPart: boolean): void {
+    if (startsPart) this.head = { at: this.size, boundary: line };
+    this.add(line, lineBreak);
     this.boundaries -= line.length + lineBreak.length;
     if (this.boundaries < 0) throw new Enough();
+  }
+
+  addHeader(line: Bytes, lineBreak: Bytes): void {
+    this.head ??= { at: this.size };
     this.add(line, lineBreak);
+  }
+
+  endHead(): void {
+    this.head = undefined;
+  }
+
+  /** What has no whole headers is nothing: nobody knows what it would have been. */
+  dropHead(): void {
+    if (!this.head) return;
+    const { at, boundary } = this.head;
+    const all = this.copy().subarray(0, at);
+    this.full = [];
+    this.used = 0;
+    this.add(all);
+    if (boundary) this.addLastBoundary(boundary);
+  }
+
+  /** The part before it is whole, which one without a boundary behind it isn't. */
+  addLastBoundary(line: Bytes): void {
+    let end = line.length;
+    while (line[end - 1] === SPACE || line[end - 1] === TAB) end--;
+    this.add(line.subarray(0, end), DASHES, CRLF);
   }
 
   /** False: not all of it fitted. */
@@ -160,11 +203,9 @@ class Rest {
       this.add(bytes, lineBreak);
       return true;
     }
-    this.truncated = true;
     this.bodies = 0;
     const end = wholeUpTo(bytes, room);
     this.add(bytes.subarray(0, end));
-    // What comes next has a line of its own, or no boundary would be seen there.
     if (bytes[end - 1] !== LF) this.add(CRLF);
     return false;
   }
@@ -177,9 +218,13 @@ class Rest {
     this.add(encoder.encode(encoding === "base64" ? btoa(mark) : mark), CRLF);
   }
 
+  private get size(): number {
+    return this.full.length * PIECE + this.used;
+  }
+
   /** All that was added so far. */
   copy(): Bytes {
-    const all = new Uint8Array(this.full.length * PIECE + this.used);
+    const all = new Uint8Array(this.size);
     for (const [i, block] of this.full.entries()) all.set(block, i * PIECE);
     all.set(this.block.subarray(0, this.used), this.full.length * PIECE);
     return all;
@@ -208,6 +253,7 @@ const NOTHING: Sink = {
 /** A part that stays where it is, as it was written, if there is room for it. */
 class KeptPart implements Sink {
   private isCut = false;
+  private endsLine = true;
 
   constructor(
     private readonly rest: Rest,
@@ -217,13 +263,28 @@ class KeptPart implements Sink {
   ) {}
 
   update(bytes: Bytes, lineBreak: Bytes): void {
-    if (this.isCut || this.rest.addBody(bytes, lineBreak)) return;
+    if (this.isCut) return;
+    this.endsLine = lineBreak.length > 0;
+    if (this.rest.addBody(bytes, lineBreak)) return;
+    this.endsLine = true;
+    this.breakOff();
+  }
+
+  breakOff(): void {
+    if (this.isCut) return;
     this.isCut = true;
+    this.rest.truncated = true;
     if (this.isInner) this.rest.isInnerCut = true;
+    // What comes next has a line of its own, or no boundary would be seen there.
+    if (!this.endsLine) this.rest.add(CRLF);
     if (this.encoding === undefined) return;
     // The `=` ends what was cut, or the mark would be read with it.
-    if (this.encoding === "base64") this.rest.add(EQUALS, CRLF);
+    if (this.encoding === "base64") this.rest.add(PADDING, CRLF);
     this.rest.mark(this.encoding);
+  }
+
+  takeEndlessBreak(): void {
+    this.breakOff();
   }
 
   async finalize(): Promise<ArrayBuffer> {
@@ -233,11 +294,11 @@ class KeptPart implements Sink {
 
 /** An attachment that is decoded as it comes, and stored by itself. */
 class FilePart implements Sink {
-  /** In this encoding a piece of a line can't be read. */
-  readonly needsLines: boolean;
   /** About how many bytes the file has. */
   private size = 0;
   private file = new BlobWriter();
+  /** What can't be read yet of a quoted-printable line whose end isn't there. */
+  private tail = NONE;
   private atStart = true;
   private endsEmpty = false;
 
@@ -246,9 +307,7 @@ class FilePart implements Sink {
     private decoder: Decoder | undefined,
     private readonly encoding: string,
     private readonly type: string,
-  ) {
-    this.needsLines = encoding === "quoted-printable";
-  }
+  ) {}
 
   update(bytes: Bytes, lineBreak: Bytes): void {
     this.endsEmpty = bytes.length
@@ -261,6 +320,10 @@ class FilePart implements Sink {
       this.leaveOut();
       return;
     }
+    if (this.encoding === "quoted-printable") {
+      this.updateLines(this.decoder, bytes, lineBreak);
+      return;
+    }
     let at = 0;
     for (; at + PIECE < bytes.length; at += PIECE) {
       this.decoder.update(bytes.subarray(at, at + PIECE), NONE);
@@ -270,6 +333,39 @@ class FilePart implements Sink {
     this.takeDecoded(this.decoder);
   }
 
+  /**
+   * The decoder takes what it gets for one line, and reads it as it would line by
+   * line, but for what has a white space or an `=` at its end: that may go, and
+   * the line break with it. So only after a line with such an end it gets a new
+   * one, and of a line that isn't all there what is before such an end.
+   */
+  private updateLines(decoder: Decoder, bytes: Bytes, lineBreak: Bytes): void {
+    const all = this.tail.length > 0 ? joined(this.tail, bytes) : bytes;
+    this.tail = NONE;
+    let from = 0;
+    for (let at = all.indexOf(LF); at >= 0; at = all.indexOf(LF, at + 1)) {
+      const end = breakBefore(all, from, at + 1);
+      if (end > from && mayGo(all[end - 1])) {
+        decoder.update(all.subarray(from, end), all.subarray(end, at + 1));
+        from = at + 1;
+      }
+    }
+    let to = all.length;
+    if (lineBreak.length === 0) {
+      // An escape is an `=` and two more: it stays in one piece.
+      while (to > from && (mayGo(all[to - 1]) || all[to - 2] === EQUALS)) to--;
+      this.tail = all.slice(to);
+      if (this.tail.length > MAX_LINE) {
+        this.leaveOut();
+        return;
+      }
+    }
+    if (to > from || lineBreak.length > 0) {
+      decoder.update(all.subarray(from, to), lineBreak);
+    }
+    this.takeDecoded(decoder);
+  }
+
   private takeDecoded({ output, chunks }: Decoder): void {
     this.file.add(...(output?.chunks ?? chunks ?? []).splice(0));
   }
@@ -277,6 +373,16 @@ class FilePart implements Sink {
   leaveOut(): void {
     this.decoder = undefined;
     this.file = new BlobWriter();
+    this.tail = NONE;
+  }
+
+  takeEndlessBreak(): void {
+    if (this.encoding !== "base64") this.leaveOut();
+  }
+
+  breakOff(): void {
+    this.leaveOut();
+    this.rest.mark(this.encoding);
   }
 
   /**
@@ -311,6 +417,17 @@ class FilePart implements Sink {
     return this.file.toBlob(this.type);
   }
 }
+
+const joined = (a: Bytes, b: Bytes): Bytes => {
+  const both = new Uint8Array(a.length + b.length);
+  both.set(a);
+  both.set(b, a.length);
+  return both;
+};
+
+/** At the end of a quoted-printable line it isn't a part of the file. */
+const mayGo = (byte: number | undefined) =>
+  byte === EQUALS || byte === SPACE || byte === TAB;
 
 /** A mail in the text of another one. */
 class InnerMail implements Sink {
@@ -371,9 +488,17 @@ class Reader {
     return this.inner?.innermost() ?? this;
   }
 
-  /** Whether the line ends a part of this mail or of one in it. */
-  endsPart(line: Bytes): boolean {
-    return !!this.parser.boundaries.match(line) || !!this.inner?.endsPart(line);
+  /**
+   * Whether a line of two dashes and `text` ends a part of this mail or of one in
+   * it. The parser would say so too, but makes a text of the line each time.
+   */
+  endsPart(text: string): boolean {
+    const last = text.endsWith("--") ? text.slice(0, -2) : text;
+    for (let reader: Reader | undefined = this; reader; reader = reader.inner) {
+      const { byValue } = reader.parser.boundaries;
+      if (byValue.has(text) || byValue.has(last)) return true;
+    }
+    return false;
   }
 
   /** Takes a whole line. */
@@ -381,17 +506,24 @@ class Reader {
     const node = this.parser.currentNode;
     const { state } = node;
     this.line = [line, lineBreak];
-    await this.parser.processLine(line, lineBreak, false);
+    try {
+      await this.parser.processLine(line, lineBreak, false);
+    } catch (e) {
+      if (this.parser.boundaries.match(line)) this.rest.addLastBoundary(line);
+      throw e;
+    }
     this.line = undefined;
     const now = this.parser.currentNode;
     if (now.state === "header" && now !== node) this.watch(now);
     if (now !== node || (node.state === "finished" && state !== "finished")) {
-      this.rest.addBoundary(line, lineBreak);
+      this.rest.addBoundary(line, lineBreak, now.state === "header");
     } else if (
       state === "header" &&
       (node.state === "header" || line.length === 0)
     ) {
-      this.rest.add(line, lineBreak);
+      if (node.state === "body" || this.isRoot(node)) {
+        this.rest.add(line, lineBreak);
+      } else this.rest.addHeader(line, lineBreak);
     } else if (node.contentDecoder instanceof InnerMail) {
       await node.contentDecoder.settle();
     }
@@ -406,10 +538,16 @@ class Reader {
     return this.parser.root.state === "header";
   }
 
+  /** Whether it is the whole mail, and no other's part. */
+  private isRoot(node: Node): boolean {
+    return this.isOuter && node === this.parser.root;
+  }
+
   private watch(node: Node): void {
     const setup = node.setupContentDecoder.bind(node);
     node.setupContentDecoder = (encoding) => {
-      if (this.isOuter && node === this.parser.root) this.checkHead();
+      if (this.isRoot(node)) this.checkHead();
+      this.rest.endHead();
       setup(encoding);
       const sink = this.sinkFor(node, encoding);
       node.contentDecoder = sink;
@@ -455,6 +593,16 @@ class Reader {
   }
 }
 
+/** What is behind the dashes of a line that may end a part. Boundaries are ASCII. */
+function afterDashes(line: Bytes): string {
+  let end = line.length;
+  while (end > 2 && (line[end - 1] === SPACE || line[end - 1] === TAB)) end--;
+  // A decoder is far slower for a few bytes, and a mail can have millions of those.
+  return end <= 72
+    ? String.fromCharCode(...line.subarray(2, end))
+    : latin1.decode(line.subarray(2, end));
+}
+
 /** Line breaks at the end of `chunk` up to `end`, from `start` on at most. */
 function breakBefore(chunk: Bytes, start: number, end: number): number {
   let at = chunk[end - 1] === LF ? end - 1 : end;
@@ -462,7 +610,10 @@ function breakBefore(chunk: Bytes, start: number, end: number): number {
   return at;
 }
 
-/** Gives a mail to its reader as it comes, line by line only where that counts. */
+/**
+ * Gives a mail to its reader as it comes. Only headers and what ends a part go
+ * there as lines: all others go to what takes the part, as many as there are.
+ */
 async function readAll(
   mail: ReadableStream<Uint8Array>,
   reader: Reader,
@@ -472,37 +623,35 @@ async function readAll(
   let isDone = false;
   let isStart = true;
 
-  /** The index behind the line; 0: it doesn't end yet, and may be one that counts. */
-  const endOf = (from: number): number => {
-    const end = chunk.indexOf(LF, from) + 1;
-    if (end > 0) return end;
-    return isDone || chunk.length - from > MAX_LINE ? chunk.length : 0;
-  };
+  /** The index behind the line; 0: it doesn't end yet. */
+  const endOf = (from: number): number =>
+    chunk.indexOf(LF, from) + 1 || (isDone ? chunk.length : 0);
   const endsPart = (from: number, end: number): boolean =>
     chunk[from] === DASH &&
     chunk[from + 1] === DASH &&
-    end - from <= MAX_LINE &&
-    reader.endsPart(chunk.subarray(from, breakBefore(chunk, from, end)));
+    reader.endsPart(
+      afterDashes(chunk.subarray(from, breakBefore(chunk, from, end))),
+    );
 
   /** Takes what it can from `from` on, and returns where the rest begins. */
   const step = async (from: number): Promise<number> => {
     const { sink } = reader.innermost();
-    if (sink instanceof FilePart && sink.needsLines && !isStart)
-      sink.leaveOut();
-    const byLine = !sink || (sink instanceof FilePart && sink.needsLines);
-    if (isStart && (byLine || chunk[from] === DASH)) {
+    if (!sink || (isStart && chunk[from] === DASH)) {
       const end = endOf(from);
-      if (end === 0) return from;
-      const isWhole = isDone || chunk[end - 1] === LF;
-      if (!sink || (isWhole && (byLine || endsPart(from, end)))) {
+      if (end > 0 && (!sink || endsPart(from, end))) {
         const at = breakBefore(chunk, from, end);
         const lineBreak =
           chunk[end - 1] === LF ? chunk.subarray(at, end) : LINE_FEED;
         await reader.take(chunk.subarray(from, at), lineBreak);
         return end;
       }
+      if (end === 0 && chunk.length - from <= MAX_LINE) return from;
+      // What is a header or a boundary as far as it goes isn't read on: it could
+      // still be another line, and one of them is longer than is kept.
+      if (!sink || (end === 0 && endsPart(from, from + MAX_LINE))) {
+        throw new Enough();
+      }
     }
-    if (!sink) throw new Enough();
     // All the lines up to one that ends the part, or that isn't whole yet.
     let end = chunk.indexOf(LF, from) + 1;
     while (end > 0 && end < chunk.length) {
@@ -521,13 +670,16 @@ async function readAll(
       return end;
     }
     // A piece of a line. What may be its line break waits for the rest of it.
-    const at = breakBefore(chunk, from, chunk.length);
+    let to = breakBefore(chunk, from, chunk.length);
     if (isDone) {
-      sink.update(chunk.subarray(from, at), LINE_FEED);
+      sink.update(chunk.subarray(from, to), LINE_FEED);
       isStart = true;
       return chunk.length;
     }
-    const to = chunk.length - at > PIECE ? chunk.length : at;
+    if (chunk.length - to > MAX_LINE) {
+      sink.takeEndlessBreak?.();
+      to = chunk.length;
+    }
     if (to > from) {
       sink.update(chunk.subarray(from, to), NONE);
       isStart = false;
@@ -541,12 +693,7 @@ async function readAll(
       isDone = done;
       const next = (value ?? NONE) as Bytes;
       if (chunk.length === 0) chunk = next;
-      else if (next.length > 0) {
-        const both = new Uint8Array(chunk.length + next.length);
-        both.set(chunk);
-        both.set(next, chunk.length);
-        chunk = both;
-      }
+      else if (next.length > 0) chunk = joined(chunk, next);
       let from = 0;
       while (from < chunk.length) {
         const to = await step(from);
@@ -592,7 +739,7 @@ export async function parseLargeMime(
     parsed = await parseMime(bytes, { maxRfc822NestingDepth: 0 });
   }
   const attachments: ParsedAttachment[] = [];
-  for (const a of parsed.attachments) {
+  for (const a of rest.isHeadCut ? [] : parsed.attachments) {
     const text = latin1.decode(a.content);
     const stored = files.get(text.trimEnd());
     if (stored) {
@@ -669,7 +816,9 @@ async function readRest(
   } catch (e) {
     if (!isEnough(e)) throw e;
     rest.truncated = true;
+    reader.innermost().sink?.breakOff?.();
+    rest.dropHead();
     // Others read the headers that are left out here.
-    if (reader.isInHead) rest.malformedHeaders = true;
+    if (reader.isInHead) rest.isHeadCut = rest.malformedHeaders = true;
   }
 }

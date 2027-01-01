@@ -1,3 +1,4 @@
+import PostalMime from "postal-mime";
 import { describe, expect, test, vi } from "vitest";
 import { createFakeKeep } from "../adapters/fake.js";
 import { type Keep, parseLargeMime, parseMail } from "./largeMime.js";
@@ -33,6 +34,9 @@ async function read(mail: string, over: Partial<Keep> = {}, size?: number) {
   );
   return { ...parsed, attachments: files, keep };
 }
+
+const readLines = async (mail: string, keep: Keep) =>
+  await parseLargeMime(streamOf(mail, 65_536), keep);
 
 const lines = (...all: string[]) => all.map((l) => `${l}\r\n`).join("");
 
@@ -71,6 +75,7 @@ describe("a random mail is the same, whole or as it comes in", () => {
   const WORDS = ["hello", "--", "-", "x", "--b", "--b1", "--b1--", "--b--"];
   WORDS.push(" ", "", "é你", "=3D", "=", "QUJD", "foo: bar", "\r", "a\rb");
   WORDS.push("From: z@z", "====", "--b1 ", "<p>hi</p>", ">", "-- ");
+  WORDS.push("=3", "=E2=9C=93", "= ", "=\t", "  ", "\r\r\r", "\t");
   const BASE64 = ["QUJDREVG", "QQ==", "QUI=", "WFla", "Q", "/+9", "=", "!"];
   BASE64.push("-", "--x", "é", "AAAA".repeat(20));
   const TYPES = [
@@ -92,6 +97,8 @@ describe("a random mail is the same, whole or as it comes in", () => {
     "multipart/mixed",
     "multipart/mixed; boundary=",
     "garbage",
+    "pdf",
+    "a/b/c; name=x",
     "",
     "application/pdf; name==?utf-8?q?a=20b?=",
   ];
@@ -119,7 +126,8 @@ describe("a random mail is the same, whole or as it comes in", () => {
   const FROM = ["From: bob@example.com", "From: Bob <b@x.io>", "from:a@b.c"];
   FROM.push("From : q@q");
 
-  function randomMail(seed: number): Uint8Array {
+  /** `isLong`: now and then with a line of hundreds of kilobytes. */
+  function randomMail(seed: number, isLong = false): Uint8Array {
     const next = numbers(seed);
     const chance = (p: number) => next() < p;
     const below = (n: number) => Math.floor(next() * n);
@@ -131,8 +139,12 @@ describe("a random mail is the same, whole or as it comes in", () => {
       if (style === 0) return "\n";
       return style === 1 && chance(0.1) ? pick(["\n", "\r\r\n"]) : "\r\n";
     };
+    const long = () =>
+      isLong && chance(0.01)
+        ? `x${pick(WORDS)}`.repeat(30_000 + below(70_000))
+        : "";
     const words = (n: number) =>
-      many(n, () => pick(WORDS) + many(3, () => pick(WORDS)) + end());
+      many(n, () => pick(WORDS) + many(3, () => pick(WORDS)) + long() + end());
     const base64 = () =>
       many(8, () => pick(BASE64) + (chance(0.6) ? end() : ""));
     const head = (type: string) => {
@@ -199,7 +211,7 @@ describe("a random mail is the same, whole or as it comes in", () => {
     let files = 0;
     let cut = 0;
     for (let seed = turn; seed < 800; seed += 4) {
-      const mail = randomMail(seed);
+      const mail = randomMail(seed, turn === 3);
       const keep = createFakeKeep();
       const whole = await parseMime(mail.slice().buffer as ArrayBuffer);
       const large = await parseLargeMime(streamOf(mail, sizes[turn]), keep);
@@ -459,6 +471,157 @@ describe("hostile mail", () => {
     );
     expect(mail.text).toBe("Hello");
   });
+
+  /** Whether the only file is what it is in a mail that is read as a whole. */
+  async function isFileTheSame(mail: string, size?: number) {
+    const same = await parseMime(encoder.encode(mail).buffer as ArrayBuffer);
+    const large = await read(mail, {}, size);
+    return (
+      large.attachments.length === 1 &&
+      large.truncated === undefined &&
+      large.attachments[0]?.bytes ===
+        latin1.decode(same.attachments[0]?.content)
+    );
+  }
+
+  test.each([
+    ["of escapes", "=41".repeat(150_000)],
+    ["of escapes, one byte on", `x${"=41".repeat(150_000)}`],
+    ["of words", `${"a b ".repeat(120_000)}z`],
+    ["with much space in it", `a${" \t".repeat(200_000)}b`],
+    ["with much space at its end", `a${" \t".repeat(200_000)}`],
+    ["of equals signs", "=".repeat(400_001)],
+    ["with a soft break", `${"ab=4".repeat(100_000)}= \r\nx`],
+  ])("a quoted-printable line %s is read as it always is", async (_, line) => {
+    const mail = multipart(file(`1\r\n${line}\r\n2`, "quoted-printable"));
+    const found = [777, 65_536, 1_000_000].map((n) => isFileTheSame(mail, n));
+    expect(await Promise.all(found)).toEqual([true, true, true]);
+  });
+
+  test("a file in a mail in others goes to the parser without its lines", async () => {
+    let mail = lines(...HEAD);
+    for (let i = 0; i < 9; i++) {
+      mail += lines(
+        `Content-Type: multipart/mixed; boundary=b${i}`,
+        "",
+        `--b${i}`,
+        "Content-Type: message/rfc822",
+        "",
+        "From: a@example.com",
+      );
+    }
+    mail += file("=\n\n".repeat(20_000), "quoted-printable");
+    const calls = vi.spyOn(
+      PostalMime.prototype as unknown as { processLine: () => Promise<void> },
+      "processLine",
+    );
+    const keep = createFakeKeep({ maxBodies: 1000 });
+    await readLines(mail, keep);
+    const [count] = [calls.mock.calls.length, calls.mockRestore()];
+    expect(keep.files.map((f) => f.size)).toEqual([20_000]);
+    // Ten parsers and some thirty lines of headers, and then once more.
+    expect(count).toBeLessThan(1500);
+  });
+
+  test("a boundary with megabytes of space behind it ends the mail there", async () => {
+    const space = " ".repeat(2_200_000);
+    for (const [size, tail] of [
+      [65_536, "\r\n"],
+      [5_000_000, "\r\n"],
+      [65_536, "x\r\n"],
+    ] as const) {
+      const mail = await read(
+        multipart(text("Hello"), named("first")).replace("--b--\r\n", "--b") +
+          space +
+          tail +
+          named("second"),
+        {},
+        size,
+      );
+      // What is there is whole, or it isn't there.
+      const files = mail.attachments.map((a) => [a.filename, a.bytes]);
+      expect([[], [["first", "ABC"]]]).toContainEqual(files);
+      expect(mail.text).toBe("Hello");
+      expect(mail.truncated).toBe(true);
+    }
+  });
+
+  test("what is broken off there never passes for the whole of a file", async () => {
+    const calendar = `${lines("Content-Type: text/calendar", "")}BEGIN:VCALENDAR`;
+    const end = `\r\n--b${" ".repeat(2_200_000)}`;
+    const parts = [named("a"), file("QUJD", "8bit"), calendar];
+    for (const part of [...parts, lines("X: y", "Content-Type: a/b")]) {
+      const mail = await read(
+        multipart(text("Hello"), part).replace("\r\n--b--\r\n", end),
+        {},
+        65_536,
+      );
+      expect(mail.attachments).toEqual([]);
+      expect(mail.text).toBe("Hello");
+      expect(mail.truncated).toBe(true);
+    }
+  });
+
+  test("a part whose headers are too long is no part, and the one before it is whole", async () => {
+    const calendar = lines(
+      "Content-Type: text/calendar",
+      "",
+      "BEGIN:VCALENDAR",
+    );
+    const long = lines(
+      "Content-Type: text/calendar",
+      `X: ${"x".repeat(2_200_000)}`,
+    );
+    const mail = await read(
+      multipart(text("Hello"), calendar, long + lines("", "Never")),
+      {},
+      65_536,
+    );
+    const same = await read(multipart(text("Hello"), calendar));
+    expect(same.attachments).toHaveLength(1);
+    expect(mail.attachments).toEqual(same.attachments);
+    expect(mail.text).toBe("Hello");
+    expect(mail.truncated).toBe(true);
+    expect(mail.malformedHeaders).toBeUndefined();
+
+    const whole = await read(lines(HEAD[0], long) + calendar, {}, 65_536);
+    expect(whole.attachments).toEqual([]);
+    expect(whole).toMatchObject({ truncated: true, malformedHeaders: true });
+  });
+
+  test("a text that ends in megabytes of CR is cut there", async () => {
+    const many = "\r".repeat(2_200_000);
+    const whole = multipart(text(`Hello${many}`), named("a"));
+    const mail = await read(whole, {}, 65_536);
+    expect(mail.text).toBe("Hello");
+    expect(mail.attachments.map((a) => a.bytes)).toEqual(["ABC"]);
+    expect(mail.truncated).toBe(true);
+  });
+
+  test("a header with megabytes of CR behind it is no other header", async () => {
+    const mail = await read(
+      `From: a@example.com\nX: a${"\r".repeat(2_200_000)}\nFrom: b@example.com\nSubject: s\n\nhello\n`,
+      {},
+      65_536,
+    );
+    expect(mail.from).toEqual({ address: "a@example.com" });
+    expect(mail.headers.map((h) => h.name)).toEqual(["from"]);
+    expect(mail).toMatchObject({ truncated: true, malformedHeaders: true });
+  });
+
+  test.each(["8bit", "quoted-printable", "base64"])(
+    "a file that ends in very many CR has the right bytes or none (%s)",
+    async (encoding) => {
+      const ends = (count: number) =>
+        multipart(file(`QUJD${"\r".repeat(count)}`, encoding));
+      expect(await isFileTheSame(ends(400_000), 65_536)).toBe(true);
+      const mail = await read(ends(2_200_000), {}, 65_536);
+      const isLeftOut = mail.truncated && mail.attachments.length === 0;
+      expect(isLeftOut || (await isFileTheSame(ends(2_200_000), 65_536))).toBe(
+        true,
+      );
+    },
+  );
 
   test("a file that never ends is stored as far as it goes", async () => {
     const mail = await read(
