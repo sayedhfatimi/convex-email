@@ -163,7 +163,7 @@ A message with its attachments and delivery events, as returned by [`get`](sendi
 - `bodiesPurged` (`boolean`): `true` once `cleanup` has removed the bodies.
 - `truncated` (`boolean`).
 - `malformedHeaders` (`true`), optional: inbound only; the header block isn't written as the standard says, so don't take the sender for proved. Absent when nothing was found, for mail stored before 0.3.0, and for Resend, unless a `From` was too much for the limits. See [Malformed headers](../inbound.md).
-- `textFromHtml` (`boolean`): inbound only; the text was derived from the HTML because the sender sent no text part.
+- `textFromHtml` (`boolean`): inbound only; the text was derived from the HTML because the sender sent no text part, or one in which nothing shows.
 - `forwardOf` ([`MessageId`](#messageid)), optional: outbound only; the inbound message this forwards.
 - `deliveryAmbiguous` (`boolean`): outbound only; an attempt got no provider answer, or its delivery job ended without a recorded outcome, so the message may have been delivered.
 - `tenantAdopted` (`boolean`): inbound only; the tenant was taken from the outbound message it answers.
@@ -258,7 +258,7 @@ export type InboundForApp = {
    * for HTML-only mail, plain text derived from the cleaned `html`.
    */
   text?: string;
-  /** True when `text` was derived from the HTML (the sender sent no text part). */
+  /** True when `text` was derived from the HTML (the sender sent no text that shows). */
   textFromHtml?: true;
   html?: string;
   /** True when text + html were over 256 KiB: read them with the client's `inboundBody`. */

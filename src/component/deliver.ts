@@ -575,9 +575,8 @@ async function ensureForwardBodies(
 }
 
 /**
- * HTML above this many UTF-8 bytes is sent without a derived text part:
- * `htmlparser2` is quadratic on hostile nesting, and real mail HTML is far
- * smaller (Gmail clips a message at about 102 KB).
+ * HTML above this many UTF-8 bytes is sent without a derived text part: real
+ * mail HTML is far smaller (Gmail clips a message at about 102 KB).
  */
 export const MAX_DERIVE_HTML_BYTES = 2 * 1024 * 1024;
 
@@ -588,8 +587,7 @@ const utf8Bytes = (s: string) => new TextEncoder().encode(s).byteLength;
  * sends `multipart/alternative` (SES sends single-part HTML otherwise). It is
  * stored on the row, as a text part the app passed would be, so a retry
  * reuses it and the message view shows it. Runs here, in the delivery action,
- * not at enqueue: on hostile HTML the parser could outrun a mutation's time
- * limit. Nothing is derived when the HTML is over `MAX_DERIVE_HTML_BYTES`,
+ * not at enqueue, which has a mutation's time limit. Nothing is derived when the HTML is over `MAX_DERIVE_HTML_BYTES`,
  * when it holds no text, or when the text would take the message over the
  * provider's size limit.
  */

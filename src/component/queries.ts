@@ -49,7 +49,7 @@ const vMessageView = v.object({
   truncated: v.boolean(),
   /** Inbound: the header block isn't written as the standard says. */
   malformedHeaders: v.optional(v.literal(true)),
-  /** Inbound: the text was derived from the HTML (the sender sent no text part). */
+  /** Inbound: the text was derived from the HTML (the sender sent no text that shows). */
   textFromHtml: v.boolean(),
   /** Outbound: the inbound message this forwards. */
   forwardOf: v.optional(v.id("messages")),

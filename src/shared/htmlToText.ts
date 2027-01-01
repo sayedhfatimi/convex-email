@@ -1,4 +1,4 @@
-import { Parser } from "htmlparser2";
+import { readTags } from "./htmlTags.js";
 
 /** Content of these never reaches the text. */
 const SKIPPED = new Set([
@@ -81,12 +81,22 @@ const bare = (s: string) => {
 const MAX_LINK_TEXT = 8192;
 
 /**
+ * Something that shows: not a blank, a control character, a mark of direction, a
+ * variation selector or another character that is never seen by itself.
+ */
+const SHOWN =
+  /[^\p{Z}\p{Cc}\p{Default_Ignorable_Code_Point}\u2800\uFFF9-\uFFFB]/u;
+
+/** Whether a reader sees anything of a plain text. */
+export const showsText = (text: string): boolean => SHOWN.test(text);
+
+/**
  * Plain text from HTML, for mail that has no text part. Meant for the RAW
  * HTML: the sanitiser keeps the text of tags it drops (title, noscript) and
  * strips style attributes, so hidden content could only be skipped before it.
  * The output is plain text and never rendered, so raw input is safe.
- * Streams through htmlparser2, keeps no tree and does not recurse, so deep
- * nesting is safe. Pure JS: runs in Convex's default runtime.
+ * Keeps no tree and does not recurse, so deep nesting is safe, and takes time in
+ * proportion to the HTML. Pure JS: runs in Convex's default runtime.
  *
  * Images are dropped whole, alt text included: in mail they are logos,
  * spacers and tracking pixels far more often than content.
@@ -126,90 +136,86 @@ export function htmlToText(html: string): string {
     owed = Math.max(owed, n);
   };
 
-  const parser = new Parser(
-    {
-      onopentag(name, attribs) {
-        if (skip > 0) {
-          skip++;
-          open.push("skipped");
-          return;
-        }
-        if (
-          SKIPPED.has(name) ||
-          attribs.hidden !== undefined ||
-          isHiddenStyle(attribs.style ?? "")
-        ) {
-          skip = 1;
-          open.push("skipped");
-          return;
-        }
-        if (name === "br") {
-          // A hard break: two in a row make a blank line.
-          write("\n");
-          open.push("other");
-          return;
-        }
-        if (PARAGRAPH.has(name)) owe(2);
-        else if (LINE.has(name)) owe(1);
-        if (name === "li") write("- ");
-        if (name === "pre") {
-          pre++;
-          open.push("pre");
-        } else if (name === "a" && !link) {
-          link = { href: (attribs.href ?? "").trim(), text: "", over: false };
-          open.push("link");
-        } else {
-          open.push("other");
-        }
-      },
-      ontext(data) {
-        if (skip > 0) return;
-        if (pre > 0) {
-          write(data);
-          return;
-        }
-        const flatText = data.replace(/[ \t\r\n\f]+/g, " ");
-        // Whitespace between tags is not content: after a block or at the
-        // start it would only add blank lines.
-        if (
-          flatText === " " &&
-          (owed > 0 || trailing > 0 || out.length === 0)
-        ) {
-          return;
-        }
-        write(flatText);
-      },
-      onclosetag(name) {
-        const kind = open.pop();
-        if (kind === "skipped") {
-          skip--;
-          return;
-        }
-        if (skip > 0) return;
-        if (kind === "pre") pre--;
-        if (kind === "link") {
-          const done = link;
-          link = undefined;
-          if (done && LINK_HREF.test(done.href)) {
-            const text = flat(done.text);
-            if (text && (done.over || bare(text) !== bare(done.href))) {
-              // Stay on the line of the link's last text, then owe the break again.
-              const pending = owed;
-              owed = 0;
-              write(` [${done.href}]`);
-              owe(pending);
-            }
+  readTags(html, {
+    onopentag(name, attribs) {
+      if (skip > 0) {
+        skip++;
+        open.push("skipped");
+        return;
+      }
+      if (
+        SKIPPED.has(name) ||
+        attribs.has("hidden") ||
+        isHiddenStyle(attribs.get("style") ?? "")
+      ) {
+        skip = 1;
+        open.push("skipped");
+        return;
+      }
+      if (name === "br") {
+        // A hard break: two in a row make a blank line.
+        write("\n");
+        open.push("other");
+        return;
+      }
+      if (PARAGRAPH.has(name)) owe(2);
+      else if (LINE.has(name)) owe(1);
+      if (name === "li") write("- ");
+      if (name === "pre") {
+        pre++;
+        open.push("pre");
+      } else if (name === "a" && !link) {
+        link = {
+          href: (attribs.get("href") ?? "").trim(),
+          text: "",
+          over: false,
+        };
+        open.push("link");
+      } else {
+        open.push("other");
+      }
+    },
+    ontext(data) {
+      if (skip > 0) return;
+      if (pre > 0) {
+        write(data);
+        return;
+      }
+      const flatText = data.replace(/[ \t\r\n\f]+/g, " ");
+      // Whitespace between tags is not content: after a block or at the
+      // start it would only add blank lines.
+      if (flatText === " " && (owed > 0 || trailing > 0 || out.length === 0)) {
+        return;
+      }
+      write(flatText);
+    },
+    onclosetag(name) {
+      const kind = open.pop();
+      if (kind === "skipped") {
+        skip--;
+        return;
+      }
+      if (skip > 0) return;
+      if (kind === "pre") pre--;
+      if (kind === "link") {
+        const done = link;
+        link = undefined;
+        if (done && LINK_HREF.test(done.href)) {
+          const text = flat(done.text);
+          if (text && (done.over || bare(text) !== bare(done.href))) {
+            // Stay on the line of the link's last text, then owe the break again.
+            const pending = owed;
+            owed = 0;
+            write(` [${done.href}]`);
+            owe(pending);
           }
         }
-        if (PARAGRAPH.has(name)) owe(2);
-        else if (LINE.has(name)) owe(1);
-        else if (CELLS.has(name)) write(" ");
-      },
+      }
+      if (PARAGRAPH.has(name)) owe(2);
+      else if (LINE.has(name)) owe(1);
+      else if (CELLS.has(name)) write(" ");
     },
-    { decodeEntities: true },
-  );
-  parser.write(html);
-  parser.end();
+  });
 
   return out
     .join("")

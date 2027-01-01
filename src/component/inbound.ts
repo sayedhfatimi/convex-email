@@ -9,7 +9,7 @@ import { getAdapter } from "../adapters/index.js";
 import { normalizeAddress } from "../shared/address.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
 import { mergePages, readPage } from "../shared/creationOrder.js";
-import { htmlToText } from "../shared/htmlToText.js";
+import { htmlToText, showsText } from "../shared/htmlToText.js";
 import {
   idsForApp,
   MAX_HEADER_VALUE,
@@ -578,20 +578,20 @@ export const process = internalAction({
         html = clean.html;
         hasRemoteImages = clean.hasRemoteImages;
       }
-      // HTML-only mail (no text part, or a blank one) gets its text from the
+      // HTML-only mail (no text part, or one that shows nothing) gets its text from the
       // RAW html: the sanitiser keeps the text of tags it drops (title) and
       // strips the styles that hide a preheader. Plain text is never rendered.
       let text = parsed.text;
       let textFromHtml = false;
       let derivedCut = false;
       const raw = parsed.html;
-      if (raw !== undefined && (text === undefined || text.trim() === "")) {
+      if (raw !== undefined && (text === undefined || !showsText(text))) {
         const source =
           raw.length > MAX_DERIVED_HTML
             ? cutBytes(raw.slice(0, MAX_DERIVED_HTML), MAX_DERIVED_HTML)
             : raw;
         const derived = htmlToText(source);
-        if (derived !== "") {
+        if (showsText(derived)) {
           text = cutBytes(derived, MAX_DERIVED_TEXT);
           derivedCut =
             source.length !== raw.length || text.length !== derived.length;
