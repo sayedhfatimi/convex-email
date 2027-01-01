@@ -3124,6 +3124,26 @@ describe("one mail delivered more than once", () => {
       expect(last().copies).toEqual([got()[0]?.messageId]);
     });
 
+    const DATE = "Date: Thu, 31 Dec 2026 10:00:00 +0000";
+    test.each<[string, string, string, number]>([
+      ["To folded", "To: a@x.io,b@x.io", "To: a@x.io,\r\n b@x.io", 1],
+      ["a name", "To: Al B <a@x.io>", "To: AlB <a@x.io>", 2],
+      ["Reply-To", 'Reply-To: "B"<b@x>', 'Reply-To: "B"\r\n <b@x>', 1],
+      ["ids", "References: <a@x><b@x>", "References: <a@x>\r\n <b@x>", 1],
+      ["a folded id", "References: <a-b@x>", "References: <a-\r\n b@x>", 1],
+      ["other ids", "References: <a@x> <b@x>", "References: <b@x> <a@x>", 2],
+      ["a date", DATE, 'Date: "2026-12-31T10:00:00.000Z"', 1],
+      ["a later date", DATE, DATE.replace(":00 +", ":01 +"), 2],
+      ["no date", "Date: Monday", "Date: Tuesday", 2],
+    ])("one mail or two, by %s", async (_, one, other, count) => {
+      const s = await judging();
+      for (const [i, header] of [one, other].entries()) {
+        s.setFetch(async () => await parseMime(raw(...BOB, header)));
+        await s.judged(`ses${i}`, PASS, A);
+      }
+      expect(got()).toHaveLength(count);
+    });
+
     test("the order of two headers of one name still counts", async () => {
       const s = await judging();
       const from = (...values: string[]) =>
@@ -3361,6 +3381,51 @@ describe("one mail delivered more than once", () => {
       await s.judged("ses5", scanned, A);
       expect(deliveredTo()).toEqual([[A], [B], [A]]);
     });
+
+    test.each<[string, string, Partial<Doc<"messages">>]>([
+      [
+        "ids with a comma",
+        "References: <a@x>, <b@x>",
+        { references: ["<a@x>,>", "<b@x>"] },
+      ],
+      [
+        "an id with a comment",
+        "References: <a@x> (c)",
+        { references: ["<a@x>", "<(c)>"] },
+      ],
+      [
+        "words in In-Reply-To",
+        "In-Reply-To: <a@x> from Bob <bob@example.com>",
+        { inReplyTo: "<a@x> from Bob <bob@example.com>" },
+      ],
+      [
+        "a comment in Message-ID",
+        "Message-ID: <m9@x> (added by postmaster@relay)",
+        { rfcMessageId: "<m9@x> (added by postmaster@relay)>" },
+      ],
+    ])(
+      "so is one whose ids it read in another way: %s",
+      async (_, header, old) => {
+        const s = await judging();
+        const headers = header.startsWith("Message-ID")
+          ? [BOB[0] as string, header]
+          : [...BOB, header];
+        s.setFetch(async () => await parseMime(raw(...headers)));
+        await s.judged("ses1", PASS, A);
+        const [message] = await s.messages();
+        await s.inComponent((ctx) =>
+          (
+            ctx.db as unknown as {
+              patch: (id: string, doc: object) => Promise<void>;
+            }
+          ).patch(message?._id as string, old),
+        );
+        await s.judged("ses2", PASS, A);
+        expect(receivedInbound).toHaveLength(1);
+        await s.judged("ses3", PASS, B);
+        expect(last().copies).toEqual([message?._id]);
+      },
+    );
 
     test("as many as are read don't hide the genuine one", async () => {
       const s = await judging({ transactionLimits: true });
