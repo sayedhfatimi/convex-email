@@ -4,7 +4,7 @@ Read, retry, remove and hand in received mail. Every method here is on `Email`; 
 
 Received mail is stored as a message with the status `received`, and a separate inbound row tracks its progress through these states:
 
-- `received`: the notification or raw message is stored and waiting to be processed. No row stays so for good: one whose processing was lost is found within two hours and processed again, or ends `failed`.
+- `received`: the notification or raw message is stored and waiting to be processed. No row stays so for good: one whose processing was lost is found, as a rule within two hours, and processed again, or ends `failed`.
 - `fetched`: the message is stored and your `onInbound` call is queued or running. No row stays so for good either: one whose call is over, with nothing recorded of how it ended, is found in the same time and becomes `unhandled`.
 - `handled`: `onInbound` returned `handled: true`.
 - `unhandled`: `onInbound` returned `handled: false` or threw, was canceled, is not configured (the row's `appNote` then reads `no onInbound handler configured`), or ended and nobody knows how (`how the onInbound call ended was never recorded: it may have done its work`).

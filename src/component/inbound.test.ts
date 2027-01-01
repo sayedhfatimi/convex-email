@@ -6441,6 +6441,29 @@ describe("a received mail whose run was lost", () => {
     await hasEnded(s);
   });
 
+  test("is found beside one whose run Workpool can't know, and so is that", async () => {
+    const s = await setUpLost(3);
+    mutations.around = undefined;
+    await inComponent(s, async (ctx) => {
+      const [row] = await ctx.db.query("inbound").collect();
+      await ctx.db.patch(row?._id as string, {
+        run: { workId: "of-another-deployment" },
+      });
+    });
+    await later(s);
+    expect((await s.rows()).map((r) => r.state)).toEqual(
+      Array(3).fill("handled"),
+    );
+    expect(receivedInbound).toHaveLength(3);
+    const said = vi.mocked(console.error).mock.calls.map(([line]) => line);
+    for (const row of await s.rows()) {
+      expect(said).toContain(
+        `[convex-email] inbound mail ${row._id}: its run was lost`,
+      );
+    }
+    await hasEnded(s);
+  });
+
   test("ends failed when every run is lost, and the app is told once", async () => {
     const s = await setUpLost();
     for (let i = 0; i < 6; i++) await later(s);
