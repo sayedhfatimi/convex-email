@@ -10,6 +10,7 @@ import {
   type PaginationOptions,
   type PublicHttpAction,
 } from "convex/server";
+import { getConvexSize } from "convex/values";
 import type { ComponentApi } from "../component/_generated/component.js";
 import { fetchRateError } from "../shared/fetchRate.js";
 import type {
@@ -53,8 +54,8 @@ export {
   vUnsubscribeForApp,
 } from "../shared/validators.js";
 
-/** Convex passes 16 MiB to a function, the other arguments included. */
-const MAX_RAW_BYTES = 16 * 1024 * 1024 - 1024;
+/** The most that Convex passes to a function: a list with its arguments in it. */
+const MAX_ARGUMENTS = 16 * 1024 * 1024;
 
 export type MessageId = string;
 export type AttachmentId = string;
@@ -441,8 +442,8 @@ export class Email {
   }
 
   /**
-   * Hand in a raw RFC 822 message the app already holds, of less than 16 MiB:
-   * Convex passes no more to a function.
+   * Hand in a raw RFC 822 message the app already holds, of a little less than
+   * 16 MiB: Convex passes no more to a function, with the other arguments.
    */
   async receiveRaw(
     ctx: RunActionCtx,
@@ -453,15 +454,16 @@ export class Email {
       verdicts?: Verdicts;
     },
   ): Promise<InboundId> {
-    if (a.mime.byteLength > MAX_RAW_BYTES) {
+    const args = { config: await this.config(), ...a };
+    const { mime, ...others } = args;
+    const max =
+      MAX_ARGUMENTS - getConvexSize([{ ...others, mime: new ArrayBuffer(0) }]);
+    if (mime.byteLength > max) {
       throw new Error(
-        `receiveRaw takes mail of less than 16 MiB; this one is ${a.mime.byteLength} bytes`,
+        `receiveRaw can take ${max} bytes of mail here, as Convex passes 16 MiB with the other arguments; this one is ${mime.byteLength} bytes`,
       );
     }
-    return await ctx.runAction(this.component.inbound.receiveRaw, {
-      config: await this.config(),
-      ...a,
-    });
+    return await ctx.runAction(this.component.inbound.receiveRaw, args);
   }
 
   /**

@@ -216,7 +216,7 @@ Hand in a raw RFC 822 message your app already holds. It runs the same pipeline 
 
 **Errors:**
 
-- `receiveRaw takes mail of less than 16 MiB`: `mime` is larger than Convex passes to a function (16 MiB, less 1 KiB for the other arguments). The message ends with its size, as in `; this one is 20971520 bytes`. Nothing is stored then. See [Mail over 16 MiB](../inbound.md) for what to do.
+- `receiveRaw can take `, and then how many bytes of mail: `mime` is larger than Convex passes to a function: 16 MiB, less what the other arguments take, which is mostly your `Email` options. The message ends with the mail's own size. Nothing is stored then. See [Mail over 16 MiB](../inbound.md) for what to do.
 
 **Behaviour:**
 

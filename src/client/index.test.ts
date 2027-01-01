@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { readFileSync } from "node:fs";
 import { makeFunctionReference } from "convex/server";
+import { getConvexSize } from "convex/values";
 import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import appSchema from "../../test/app/schema.js";
@@ -44,24 +45,39 @@ describe("Email", () => {
     ).toThrow(/sendVia "ses"/);
   });
 
-  test("receiveRaw refuses mail that Convex doesn't pass on, and calls nothing", async () => {
-    const t = convexTest(appSchema, appModules);
-    const email = new Email(register(t), {
-      providers: ["resend"],
-      sendVia: "resend",
-      credentials,
-    });
-    const runAction = vi.fn();
-    await expect(
-      email.receiveRaw({ runAction } as never, {
-        mime: new ArrayBuffer(16 * 1024 * 1024),
-        source: "test",
-      }),
-    ).rejects.toThrow(
-      "receiveRaw takes mail of less than 16 MiB; this one is 16777216 bytes",
-    );
-    expect(runAction).not.toHaveBeenCalled();
-  });
+  test.each([0, 40])(
+    "receiveRaw takes all the mail that Convex passes on, and no more (%i addresses)",
+    async (count) => {
+      const t = convexTest(appSchema, appModules);
+      const email = new Email(register(t), {
+        providers: ["resend"],
+        sendVia: "resend",
+        credentials,
+        testAllowlist: Array.from(
+          { length: count },
+          (_, i) => `somebody.with.a.long.name.${i}@example.com`,
+        ),
+      });
+      const runAction = vi.fn();
+      const handIn = (bytes: number) =>
+        t.run(async () => {
+          await email.receiveRaw({ runAction } as never, {
+            mime: new ArrayBuffer(bytes),
+            source: "test",
+          });
+          return null;
+        });
+      const refused = await handIn(16 * 1024 * 1024).catch(String);
+      expect(refused).toMatch(/this one is 16777216 bytes/);
+      const max = Number(/can take (\d+) bytes/.exec(String(refused))?.[1]);
+      await expect(handIn(max + 1)).rejects.toThrow(`can take ${max} bytes`);
+      expect(runAction).not.toHaveBeenCalled();
+      await handIn(max);
+      // Convex counts the list that the arguments are in.
+      const passed = runAction.mock.calls[0]?.[1];
+      expect(getConvexSize([passed])).toBe(16 * 1024 * 1024);
+    },
+  );
 
   test("constructor rejects Resend inbound without ownDomains", () => {
     const t = convexTest(appSchema, appModules);
