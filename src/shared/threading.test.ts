@@ -55,6 +55,19 @@ describe("buildReferences", () => {
       buildReferences({ rfcMessageId: "<b\tc@x>", references: ["<a \td@x>"] }),
     ).toEqual(["<a d@x>", "<b c@x>"]);
   });
+
+  it("leaves out an id that no header may have", () => {
+    const odd = ["<a\0b@x>", "<a\x01b@x>", "<a\x1bb@x>", "<a\x7fb@x>", "<é@x>"];
+    for (const id of odd) {
+      const ok = "<ok@x>";
+      expect(buildReferences({ rfcMessageId: ok, references: [id] })).toEqual([
+        ok,
+      ]);
+      expect(buildReferences({ rfcMessageId: id, references: [ok] })).toEqual([
+        ok,
+      ]);
+    }
+  });
 });
 
 describe("ownMessageId", () => {
