@@ -1,3 +1,5 @@
+import { decodeWords } from "postal-mime";
+
 const MAX_REFERENCES = 20;
 
 export function generateMessageId(domain: string): string {
@@ -45,8 +47,8 @@ function endOfAside(raw: string, start: number): number {
 }
 
 /**
- * Every id in an `In-Reply-To` or `References` header, in `<…>` form and in
- * the order they are written. RFC 5322 has only ids there, each in angle
+ * Every id in a decoded `In-Reply-To` or `References` header, in `<…>` form and
+ * in the order they are written. RFC 5322 has only ids there, each in angle
  * brackets, and comments in parentheses, which can name an address. Mail
  * programs also write words around an id, or ids without brackets. Words count
  * as ids only when nothing else is there but ids: each has an `@`, or it is
@@ -101,6 +103,16 @@ export function messageIds(raw: string): string[] {
     found.length === 1 || found.every((f) => !f.bare || f.id.includes("@"));
   return found.flatMap((f) => (f.bare && !onlyIds ? [] : [`<${f.id}>`]));
 }
+
+/**
+ * A header with the encoded words in it (`=?utf-8?Q?…?=`) as the text that they
+ * stand for: some mail programs write a long list of ids in them.
+ */
+export const decodedHeader = (raw: string): string => decodeWords(raw);
+
+/** Every id in an `In-Reply-To` or `References` header as it was written. */
+export const idsInHeader = (raw: string): string[] =>
+  messageIds(decodedHeader(raw));
 
 /**
  * A `Message-ID` header without what some servers write behind the id, such as

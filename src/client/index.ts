@@ -26,6 +26,8 @@ import type {
   UnsubscribeForApp,
 } from "../shared/types.js";
 
+export { readMessageIds } from "../shared/mailIds.js";
+export { isRefusedFile } from "../shared/refusedFiles.js";
 export type {
   CredentialPurpose,
   EventForApp,

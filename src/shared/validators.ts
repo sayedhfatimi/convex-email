@@ -179,6 +179,14 @@ export const vParsedInbound = v.object({
   verdicts: v.optional(vVerdicts),
 });
 
+/** A message that the app sent, as `onInbound` is told of it. */
+const vSentMessage = v.object({
+  messageId: v.string(),
+  threadId: v.string(),
+  tags: v.record(v.string(), v.string()),
+  senderWasRecipient: v.boolean(),
+});
+
 export const vInboundForApp = v.object({
   messageId: v.string(),
   tenant: v.optional(v.string()),
@@ -207,14 +215,13 @@ export const vInboundForApp = v.object({
   truncated: v.optional(v.boolean()),
   malformedHeaders: v.optional(v.literal(true)),
   tenantAdopted: v.optional(v.literal(true)),
-  parent: v.optional(
-    v.object({
-      messageId: v.string(),
-      threadId: v.string(),
-      tags: v.record(v.string(), v.string()),
-      senderWasRecipient: v.boolean(),
-    }),
-  ),
+  parent: v.optional(vSentMessage),
+  mailId: v.optional(v.string()),
+  mailKey: v.optional(v.string()),
+  citedIds: v.optional(v.array(v.string())),
+  citedIdsCut: v.optional(v.literal(true)),
+  citedSent: v.optional(v.array(vSentMessage)),
+  citedSentCut: v.optional(v.literal(true)),
   headers: vHeaders,
 });
 
