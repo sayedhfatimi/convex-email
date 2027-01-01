@@ -248,7 +248,7 @@ Read a mail's own Message-ID and the ids it cites from its headers, as the compo
 
 **Parameters:**
 
-- `headers` (`{ name: string; value: string }[]`), required. The mail's headers, such as the `headers` of an `onInbound` message. It reads `Message-ID`, `In-Reply-To` and `References`, and the people in `From`, `To`, `Cc` and `Reply-To`, whose addresses are no ids in an `In-Reply-To` that says more. If all you kept is one id, pass it as a header: `readMessageIds([{ name: "Message-ID", value: id }]).mailId` is the form to compare it in. That works for the `rfcMessageId` of [`get`](sending.md#get) as well.
+- `headers` (`{ name: string; value: string }[]`), required. The mail's headers, such as the `headers` of an `onInbound` message. It reads the first `Message-ID` and every `In-Reply-To` and `References`, and the people in `From`, `To`, `Cc` and `Reply-To`, whose addresses are no ids in an `In-Reply-To` that says more. If all you kept is one id, pass it as a header: `readMessageIds([{ name: "Message-ID", value: id }]).mailId` is the form to compare it in. That works for the `rfcMessageId` of [`get`](sending.md#get) as well.
 
 **Returns:** an object with what there is to say:
 

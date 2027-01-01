@@ -2,7 +2,7 @@ import { parseAddressList } from "../../shared/address.js";
 import { toVerdict } from "../../shared/authResults.js";
 import { addressesFromHeaders } from "../../shared/mime.js";
 import { discardBody, readCapped } from "../../shared/readCapped.js";
-import { decodedHeader, idsInHeader } from "../../shared/threading.js";
+import { citedIn, decodedHeader } from "../../shared/threading.js";
 import type {
   Addr,
   InboundNotification,
@@ -225,10 +225,10 @@ export async function fetchResendInbound(
   const messageId = decodedHeader(
     str(full.message_id) || headerValue(headers, "Message-ID") || "",
   ).trim();
-  const inReplyTo = decodedHeader(
-    headerValue(headers, "In-Reply-To") ?? "",
-  ).trim();
-  const references = idsInHeader(headerValue(headers, "References") ?? "");
+  const all = (name: string) =>
+    headers
+      .filter((h) => h.name.toLowerCase() === name)
+      .map((h) => decodedHeader(h.value));
   const bare =
     addrs(full.from)[0] ?? (n.from ? { address: n.from } : undefined);
   const name = bare && displayName(headerValue(headers, "From"), bare);
@@ -269,8 +269,7 @@ export async function fetchResendInbound(
 
   return {
     ...(messageId ? { messageId } : {}),
-    ...(inReplyTo ? { inReplyTo } : {}),
-    references,
+    ...citedIn(all("in-reply-to"), all("references")),
     from: from ?? { address: "" },
     to: visible("To", full.to),
     cc: visible("Cc", full.cc),
