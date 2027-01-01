@@ -53,6 +53,7 @@ export const OPTIONS = [
   "sendVia",
   "credentials",
   "onInbound",
+  "onInboundFailed",
   "onEvent",
   "onUnsubscribe",
   "testMode",

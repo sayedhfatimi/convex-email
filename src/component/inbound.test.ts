@@ -10,7 +10,12 @@ import { ConvexError } from "convex/values";
 import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import appSchema from "../../test/app/schema.js";
-import { receivedInbound, resetScript, script } from "../../test/app/script.js";
+import {
+  receivedFailures,
+  receivedInbound,
+  resetScript,
+  script,
+} from "../../test/app/script.js";
 import receivingEmail from "../../test/fixtures/resend/receiving-email.json";
 import sesReceived from "../../test/fixtures/ses/received.json";
 import { createFakeAdapter, createFakeKeep } from "../adapters/fake.js";
@@ -25,6 +30,7 @@ import { readMessageIds } from "../shared/mailIds.js";
 import { parseMime } from "../shared/mime.js";
 import { sanitizeInboundHtml } from "../shared/sanitize.js";
 import type {
+  InboundFailedForApp,
   InboundForApp,
   InboundNotification,
   ParsedInbound,
@@ -94,6 +100,7 @@ type Db = {
 async function setup(
   opts: {
     onInbound?: boolean;
+    onInboundFailed?: boolean;
     keepRawMime?: boolean;
     defaultTenant?: string;
     trustedAuthServIds?: string[];
@@ -135,11 +142,20 @@ async function setup(
           ),
       )
     : undefined;
+  const onInboundFailedHandle = opts.onInboundFailed
+    ? await t.run(
+        async () =>
+          await createFunctionHandle(
+            makeFunctionReference<"mutation">("recorder:inboundFailed"),
+          ),
+      )
+    : undefined;
   const config: RuntimeConfig = {
     providers: ["resend"],
     sendVia: "resend",
     credentialsHandle: handle,
     onInboundHandle,
+    onInboundFailedHandle,
     defaultTenant: opts.defaultTenant,
     trustedAuthServIds: opts.trustedAuthServIds,
     testMode: false,
@@ -5176,5 +5192,179 @@ describe("mail that is too large to be read as a whole", () => {
     expect(second?.[0]).toBeLessThan(first?.[0] ?? 0);
     expect(second?.[1]).toBeLessThan(first?.[1] ?? 0);
     expect(s.wrong).toEqual([]);
+  });
+});
+
+describe("onInboundFailed", () => {
+  const failures = () => receivedFailures as InboundFailedForApp[];
+  const broken = async () => {
+    throw new Error("provider said no to re_secret_key");
+  };
+
+  test("is told once of a mail that ends failed, and again after a retry", async () => {
+    const s = await setup({ onInbound: true, onInboundFailed: true });
+    s.setFetch(broken);
+    await s.notifyIn(
+      "acme",
+      note("in1", {
+        recipients: ["Support@Example.com", "a@example.com"],
+        from: "bob@example.com",
+        rfcMessageId: "<m1 (comment)@example.com>",
+      }),
+    );
+    const [row] = await s.rows();
+    expect(row?.state).toBe("failed");
+    const told = {
+      id: row?._id,
+      tenant: "acme",
+      provider: "resend",
+      providerId: "in1",
+      mailId: readMessageIds([
+        { name: "Message-ID", value: "<m1 (comment)@example.com>" },
+      ]).mailId,
+      from: "bob@example.com",
+      deliveredTo: ["support@example.com", "a@example.com"],
+      receivedAt: row?._creationTime,
+      tries: 4,
+      failure: row?.failure,
+    };
+    expect(failures()).toEqual([told]);
+    expect(told.failure).toContain("provider said no");
+    expect(told.failure).not.toContain("re_secret_key");
+    expect(receivedInbound).toEqual([]);
+
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    await s.drain();
+    expect(failures()).toEqual([told, { ...told, tries: 8 }]);
+
+    s.setFetch(async () => mail());
+    await s.t.action(s.email.inbound.retry, { id: row?._id as string });
+    await s.drain();
+    expect(failures()).toHaveLength(2);
+    expect(receivedInbound).toHaveLength(1);
+    // What was only kept to tell of a failure is gone: 0.2.0 doesn't know it.
+    const [stored] = await s.rows();
+    expect(stored).not.toHaveProperty("tries");
+    expect(stored?.notification).not.toHaveProperty("rfcMessageId");
+    expect(stored?.notification?.recipients).toHaveLength(2);
+  });
+
+  test("gets what is known of a raw mail", async () => {
+    const s = await setup({ onInboundFailed: true });
+    vi.mocked(parseMail).mockRejectedValueOnce(new Error("can't be read"));
+    const id = await s.t.action(s.email.inbound.receiveRaw, {
+      config: s.config,
+      mime: new TextEncoder().encode("Subject: x\r\n\r\n")
+        .buffer as ArrayBuffer,
+      source: "router",
+    });
+    await s.drain();
+    const [row] = await s.rows();
+    expect(failures()).toEqual([
+      {
+        id,
+        provider: "raw",
+        source: "router",
+        receivedAt: row?._creationTime,
+        tries: 1,
+        failure: "can't be read",
+      },
+    ]);
+  });
+
+  test("has the Message-ID of a mail that was read but not stored", async () => {
+    const s = await setup({ onInboundFailed: true });
+    const attachment = {
+      filename: "a.txt",
+      contentType: "text/plain",
+      size: 1,
+      // Nothing that `commit` takes.
+      disposition: "other" as "attachment",
+      content: new ArrayBuffer(1),
+    };
+    s.setMail(
+      mail({ messageId: "<read@example.com>", attachments: [attachment] }),
+    );
+    await s.notify(note());
+    expect(failures()).toMatchObject([
+      { mailId: "<read@example.com>", tries: 1 },
+    ]);
+  });
+
+  test("says when an address is left out", async () => {
+    const s = await setup({ onInboundFailed: true });
+    s.setFetch(broken);
+    const recipients = Array.from({ length: 501 }, (_, i) => `u${i}@x.io`);
+    await s.notify(note("in1", { recipients }));
+    expect(failures()[0]?.deliveredTo).toHaveLength(500);
+    expect(failures()[0]?.deliveredToCut).toBe(true);
+  });
+
+  test("a hook that throws is undone, and the mail is failed all the same", async () => {
+    const s = await setup({ onInboundFailed: true });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    s.setFetch(broken);
+    script.onInboundFailed = async (_mail, ctx) => {
+      await ctx.scheduler.runAfter(
+        0,
+        makeFunctionReference<"mutation">("recorder:unsubscribed"),
+        { address: "x@example.com", category: "c", at: 1 },
+      );
+      throw new Error("the app has a bug");
+    };
+    await s.notify(note());
+    expect((await s.rows())[0]).toMatchObject({
+      state: "failed",
+      tries: 4,
+      failure: expect.stringContaining("provider said no"),
+    });
+    expect(failures()).toHaveLength(1);
+    expect(logged).toHaveBeenCalledWith(
+      expect.stringContaining("the app has a bug"),
+    );
+    logged.mockRestore();
+  });
+
+  test("is told of a run that ended with nothing recorded, or was canceled", async () => {
+    const s = await setup({ onInboundFailed: true });
+    await s.notify();
+    const end = async (result: object, rerun?: string) => {
+      const inboundId = await s.inComponent(async (ctx) =>
+        (
+          ctx.db as unknown as {
+            insert: (t: string, d: object) => Promise<string>;
+          }
+        ).insert("inbound", {
+          provider: "resend",
+          providerId: `in-${failures().length}`,
+          notification: note(),
+          state: "received",
+          tries: 2,
+        }),
+      );
+      await s.t.run(async (ctx) => {
+        await ctx.runMutation(
+          (s.email as unknown as { inbound: { processed: never } }).inbound
+            .processed,
+          { workId: "w", context: { inboundId, rerun }, result } as never,
+        );
+      });
+    };
+    await end({ kind: "failed", error: "timed out" }, "withoutHtml");
+    await end({ kind: "canceled" });
+    expect(failures()).toMatchObject([
+      { tries: 2, failure: "timed out" },
+      { tries: 2, failure: "processing was canceled" },
+    ]);
+  });
+
+  test("isn't called for a mail that arrives or is left unhandled", async () => {
+    const s = await setup({ onInbound: true, onInboundFailed: true });
+    script.onInbound = () => {
+      throw new Error("the app has a bug");
+    };
+    await s.notify(note());
+    expect((await s.rows())[0]?.state).toBe("unhandled");
+    expect(failures()).toEqual([]);
   });
 });

@@ -28,7 +28,7 @@ These are the pages of the convex-email documentation. They are plain markdown, 
 - [Inbound](reference/inbound.md): `listUnhandled`, `retryInbound`, `purgeInbound`, `inboundBody`, `receiveRaw`.
 - [Suppressions and unsubscribes](reference/suppressions-and-unsubscribes.md): `suppressions.*` and `unsubscribes.*`.
 - [HTTP handlers](reference/http-handlers.md): `webhookHandler`, `handleWebhook`, `unsubscribeHandler`.
-- [Hooks and callbacks](reference/hooks.md): `credentials`, `onInbound`, `onEvent`, `onUnsubscribe`.
+- [Hooks and callbacks](reference/hooks.md): `credentials`, `onInbound`, `onInboundFailed`, `onEvent`, `onUnsubscribe`.
 - [Housekeeping](reference/housekeeping.md): `cleanup`, `purgeMessage`.
 - [Types and validators](reference/types.md): every exported type and validator.
 - [Testing](reference/testing.md): the `@sayedhfatimi/convex-email/test` helper.

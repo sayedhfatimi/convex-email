@@ -1040,6 +1040,16 @@ describe("parseWebhook", () => {
     expect(scanned("PASS", ["PASS"])).toEqual(authOnly);
   });
 
+  test("the mail's own Message-ID is taken from the common headers", () => {
+    const p = structuredClone(receivedFixture);
+    const mail = {
+      ...p.mail,
+      commonHeaders: { ...p.mail.commonHeaders, messageId: "<q1@x.io>" },
+    };
+    expect(parse({ ...p, mail }).inbound[0]?.rfcMessageId).toBe("<q1@x.io>");
+    expect(parse(p).inbound[0]).not.toHaveProperty("rfcMessageId");
+  });
+
   test("a receipt without an S3 action is ignored", () => {
     const p = structuredClone(receivedFixture) as Record<string, unknown> & {
       receipt: { action: unknown };

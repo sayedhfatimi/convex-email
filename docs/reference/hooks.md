@@ -1,10 +1,10 @@
 # Hooks and callbacks
 
-The four Convex functions of your own that the component calls. Each is an option of `Email`, given as a reference to an `internal` function of your app: [`credentials`](#credentials) is an action, and [`onInbound`](#oninbound), [`onEvent`](#onevent) and [`onUnsubscribe`](#onunsubscribe) are mutations. Construct `Email` as described in [Email client](email-client.md#email). Types are in [Types](types.md).
+The five Convex functions of your own that the component calls. Each is an option of `Email`, given as a reference to an `internal` function of your app: [`credentials`](#credentials) is an action, and [`onInbound`](#oninbound), [`onInboundFailed`](#oninboundfailed), [`onEvent`](#onevent) and [`onUnsubscribe`](#onunsubscribe) are mutations. Construct `Email` as described in [Email client](email-client.md#email). Types are in [Types](types.md).
 
-The component turns each reference into a function handle each time `send`, `forward`, `receiveRaw`, `handleWebhook` or the handler from `unsubscribeHandler` sends it the configuration (other methods use the configuration stored by the last of these), so the function must exist in your deployment when the component calls it. Declare a hook's `args` with the validator that matches its type ([`vInboundForApp`](types.md#inboundforapp), [`vEventForApp`](types.md#eventforapp) or [`vUnsubscribeForApp`](types.md#unsubscribeforapp)) rather than by hand: a validator written by hand has to list every field the component sends, and Convex refuses a call that has a field it does not list.
+The component turns each reference into a function handle each time `send`, `forward`, `receiveRaw`, `handleWebhook` or the handler from `unsubscribeHandler` sends it the configuration (other methods use the configuration stored by the last of these), so the function must exist in your deployment when the component calls it. Declare a hook's `args` with the validator that matches its type ([`vInboundForApp`](types.md#inboundforapp), [`vInboundFailedForApp`](types.md#inboundfailedforapp), [`vEventForApp`](types.md#eventforapp) or [`vUnsubscribeForApp`](types.md#unsubscribeforapp)) rather than by hand: a validator written by hand has to list every field the component sends, and Convex refuses a call that has a field it does not list.
 
-The three mutation hooks run on the component's `callbacks` Workpool, which also carries inbound processing. Each is enqueued once, in the transaction that caused it, and runs later in a transaction of its own. The component sets no retry for them. What a failed run leaves behind is part of each entry. `credentials` is not run on the pool: the component calls it from inside its own actions, each time it needs a secret, and never stores or logs what it returns.
+`onInbound`, `onEvent` and `onUnsubscribe` run on the component's `callbacks` Workpool, which also carries inbound processing. Each is enqueued once, in the transaction that caused it, and runs later in a transaction of its own. The component sets no retry for them. What a failed run leaves behind is part of each entry. `onInboundFailed` is not run on the pool: it is called in the transaction that ends the mail. Nor is `credentials`: the component calls it from inside its own actions, each time it needs a secret, and never stores or logs what it returns.
 
 ## `credentials`
 
@@ -120,7 +120,7 @@ When your mutation throws, the row also ends `unhandled`, and its `appNote` is t
 - Resend inbound mail is fetched about once a second by default, so a burst reaches the hook at that pace. See [`inboundFetchRate`](email-client.md#inboundfetchrate).
 - With `resend` among the providers and `onInbound` set, the `resend.ownDomains` option is required. See [`resend`](email-client.md#resend).
 - `malformedHeaders: true` says that another program may have read other headers in the mail than you get, another `From` too. Don't take the sender for proved then, whatever `verdicts` says. It is absent when nothing was found, on mail stored before 0.3.0, and on mail from Resend, unless a `From` was too much for the limits. See [Malformed headers](../inbound.md).
-- `mailId` and `citedIds` are the mail's own Message-ID and all that it cites, in one form that you can compare as strings. `citedSent` names each of your own messages among those, in this message's tenant, with what `parent` says. `citedIdsCut` and `citedSentCut` are set when something was left out. `ownSent` names your own message whose Message-ID the mail has as its own, as one that came back to you does; anyone can write that id. See [What a mail answers](../inbound.md).
+- `mailId` and `citedIds` are the mail's own Message-ID and all that it cites, in one form that you can compare as strings. `citedSent` names each of your own messages among those, in this message's tenant, with what `parent` says. `citedIdsCut` and `citedSentCut` are set when something was left out. `ownSent` names your own message whose Message-ID the mail has as its own, as one that came back to you does; anyone can write that id. When several customers share mail without a tenant, both can name a message that you sent for another customer. See [What a mail answers](../inbound.md).
 - `mailKey` is one string for each mail, the same for every delivery of it in a tenant. Keep it with your record of a mail, and look it up before you make another. A forged copy word for word has the same key, so look at `verdicts` too. See [One record for each mail](../inbound.md).
 - `deliveredToCut: true` says that `deliveredTo` leaves out an address, past 500 or over 320 characters. Hold such a mail for a person if you file by address.
 - The message can name Bcc'd addresses in `deliveredTo`. Show a tenant only its own mail.
@@ -169,6 +169,69 @@ export const fileInbound = internalMutation({
 ```
 
 **See also:** [`InboundForApp`](types.md#inboundforapp), [`listUnhandled`](inbound.md#listunhandled), [`retryInbound`](inbound.md#retryinbound), [`receiveRaw`](inbound.md#receiveraw), [`purgeInbound`](inbound.md#purgeinbound).
+
+## `onInboundFailed`
+
+```ts
+onInboundFailed?: FunctionReference<"mutation", "internal", InboundFailedForApp, null>;
+```
+
+The mutation that is told of each inbound mail that couldn't be taken in, so that somebody can look. [`onInbound`](#oninbound) is never called for such a mail, because there is no message to hand over. The option is optional: without it, nothing changes, and [`listUnhandled`](inbound.md#listunhandled) lists the mail either way.
+
+**Parameters:** the mutation receives one argument, an [`InboundFailedForApp`](types.md#inboundfailedforapp): the row's `id` for [`retryInbound`](inbound.md#retryinbound), `provider`, `receivedAt`, `tries`, the reason in `failure`, and, when they are known, `tenant`, `providerId`, `source`, `mailId`, `from`, `deliveredTo` and `deliveredToCut`. Declare `args: vInboundFailedForApp`.
+
+**Returns:** `null`. The value is not read.
+
+**Behaviour:**
+
+- It is called each time an inbound row ends `failed`: after the last of the tries that the component makes by itself, not after each of them. When you call `retryInbound` and the mail fails again, it is called again, with the same `id` and a higher `tries`.
+- It is not called for a mail that is stored and that your `onInbound` doesn't handle, or throws for: that row is `unhandled`.
+- It runs in the transaction in which the row becomes `failed`, so you are told exactly once for each time, and what it writes is there as soon as the row is `failed`. Keep it short: write a row, and schedule what takes longer, such as an alert, with `ctx.scheduler.runAfter`.
+- When it throws, what it wrote is undone, the row is `failed` all the same, and the component logs `onInboundFailed failed for inbound mail` with the row's id and the error. It isn't called again for that time.
+- `from` is what the provider's notification says and proves nothing: no check of the sender has been stored for such a mail. `deliveredTo` can name Bcc'd addresses: show a tenant only its own.
+- `tenant` is the one that the notification came with. A mail on an account-level route has none, even when it answers a tenant's message, because that is found out only when it is stored.
+- The component reads the hook from the stored configuration. Rows that were `failed` before the option was set aren't replayed: read `listUnhandled` once for those.
+
+**Since:** 0.3.0.
+
+**Example:**
+
+```ts
+/** Your table: add it to `defineSchema` in `convex/schema.ts` as `mailProblems`. */
+export const mailProblems = defineTable({
+  inboundId: v.string(), // for `retryInbound`, once you know what was wrong
+  tenant: v.optional(v.string()),
+  from: v.optional(v.string()),
+  deliveredTo: v.optional(v.array(v.string())),
+  failure: v.string(),
+  tries: v.number(),
+}).index("by_inbound", ["inboundId"]);
+
+/** Set as `onInboundFailed`: one open row for each mail that didn't arrive. */
+export const onInboundFailed = internalMutation({
+  args: vInboundFailedForApp,
+  handler: async (ctx, m): Promise<null> => {
+    const problem = {
+      inboundId: m.id,
+      tenant: m.tenant,
+      from: m.from,
+      deliveredTo: m.deliveredTo,
+      failure: m.failure,
+      tries: m.tries,
+    };
+    // A retry that fails again calls this again, with the same id.
+    const row = await ctx.db
+      .query("mailProblems")
+      .withIndex("by_inbound", (q) => q.eq("inboundId", m.id))
+      .unique();
+    if (row) await ctx.db.replace(row._id, problem);
+    else await ctx.db.insert("mailProblems", problem);
+    return null;
+  },
+});
+```
+
+**See also:** [`InboundFailedForApp`](types.md#inboundfailedforapp), [`listUnhandled`](inbound.md#listunhandled), [`retryInbound`](inbound.md#retryinbound), [`onInbound`](#oninbound).
 
 ## `onEvent`
 

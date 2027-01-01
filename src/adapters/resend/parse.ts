@@ -104,6 +104,9 @@ export function parseResendWebhook(
       providerId: emailId,
       recipients,
       ...(from ? { from } : {}),
+      ...(typeof data.message_id === "string" && data.message_id
+        ? { rfcMessageId: data.message_id }
+        : {}),
       location: { kind: "resend", emailId },
     });
     return result;

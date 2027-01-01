@@ -37,6 +37,7 @@ import {
 } from "../shared/threading.js";
 import type {
   Addr,
+  InboundFailedForApp,
   InboundForApp,
   ParsedInbound,
   ProviderName,
@@ -348,6 +349,13 @@ async function contentHash(p: ParsedInbound): Promise<string> {
 }
 
 /**
+ * How often a row was queued so far. Only kept from the second time on, and
+ * until the mail is stored: 0.2.0, which an app may go back to, lacks the field.
+ */
+const triesOf = (row: Doc<"inbound">): number =>
+  row.tries ?? (row.attempts ?? 0) + 1;
+
+/**
  * Queue `process` for a row. A provider fetch first takes a slot from that
  * provider's budget, no earlier than `wait`, and is queued to start at it:
  * deferred, never dropped, and not counted as an attempt. `rerun`: see `process`.
@@ -623,6 +631,7 @@ export const process = internalAction({
       },
     };
     let fetching = false;
+    let mailId: string | undefined;
     try {
       if (!config) throw new Error("inbound config missing");
       if (row.provider !== "raw" && !row.notification) {
@@ -666,6 +675,7 @@ export const process = internalAction({
       }
       const hash = await contentHash(parsed);
       const b = bound(parsed);
+      ({ mailId } = idsForApp(b));
 
       const { html, hasRemoteImages, text, textFromHtml, cut } = readBodies(
         parsed,
@@ -727,43 +737,104 @@ export const process = internalAction({
         await ctx.runMutation(internal.inbound.fetchFailed, {
           inboundId,
           failure,
+          mailId,
           rerun,
         });
       } else {
-        await ctx.runMutation(internal.inbound.fail, { inboundId, failure });
+        await ctx.runMutation(internal.inbound.fail, {
+          inboundId,
+          failure,
+          mailId,
+        });
       }
     }
     return null;
   },
 });
 
-/** Ends a row `failed`, and deletes what was stored for it. */
+/** What an app is told of a row whose mail it doesn't get. */
+function failedForApp(
+  row: Doc<"inbound">,
+  failure: string,
+  mailId: string | undefined,
+): InboundFailedForApp {
+  const { notification } = row;
+  const said = idsForApp(
+    readIds({
+      messageId: notification?.rfcMessageId,
+      references: [],
+      people: [],
+    }),
+  ).mailId;
+  return {
+    id: row._id,
+    ...(row.tenant === undefined ? {} : { tenant: row.tenant }),
+    provider: row.provider,
+    ...(row.providerId === undefined ? {} : { providerId: row.providerId }),
+    ...(row.source === undefined ? {} : { source: row.source }),
+    ...((mailId ?? said) ? { mailId: mailId ?? said } : {}),
+    ...(notification?.from === undefined ? {} : { from: notification.from }),
+    ...deliveredToOf(recipientsOf(row)),
+    receivedAt: row._creationTime,
+    tries: triesOf(row),
+    failure,
+  };
+}
+
+/**
+ * Ends a row `failed`, deletes what was stored for it, and tells the app in the
+ * same transaction, so that it is told once. What the app's function did is
+ * undone when it throws, and nothing else is.
+ */
 async function endFailed(
   ctx: MutationCtx,
   row: Doc<"inbound">,
   failure: string,
+  mailId?: string,
 ): Promise<void> {
   await dropHeld(ctx, row);
   await ctx.db.patch(row._id, { state: "failed", failure });
+  const handle = (await getConfig(ctx))?.onInboundFailedHandle;
+  if (!handle) return;
+  const handler = handle as unknown as FunctionReference<
+    "mutation",
+    "internal",
+    InboundFailedForApp,
+    unknown
+  >;
+  try {
+    await ctx.runMutation(handler, failedForApp(row, failure, mailId));
+  } catch (e) {
+    console.error(
+      `[convex-email] onInboundFailed failed for inbound mail ${row._id}: ${errorText(e)}`,
+    );
+  }
 }
 
 export const fetchFailed = internalMutation({
   args: {
     inboundId: v.id("inbound"),
     failure: v.string(),
+    mailId: v.optional(v.string()),
     rerun: v.optional(vRerun),
   },
-  handler: async (ctx, { inboundId, failure, rerun }): Promise<null> => {
+  handler: async (
+    ctx,
+    { inboundId, failure, mailId, rerun },
+  ): Promise<null> => {
     const row = await ctx.db.get(inboundId);
     if (row?.state !== "received") return null;
     const attempts = row.attempts ?? 0;
     const wait = FETCH_RETRY_MS[attempts];
     if (wait === undefined) {
-      await endFailed(ctx, row, failure);
+      await endFailed(ctx, row, failure, mailId);
       return null;
     }
     await dropHeld(ctx, row);
-    await ctx.db.patch(inboundId, { attempts: attempts + 1 });
+    await ctx.db.patch(inboundId, {
+      attempts: attempts + 1,
+      tries: triesOf(row) + 1,
+    });
     // Through the pool, so its onComplete covers a run that dies outside try.
     await enqueueProcess(ctx, row, { wait, rerun });
     return null;
@@ -771,13 +842,17 @@ export const fetchFailed = internalMutation({
 });
 
 export const fail = internalMutation({
-  args: { inboundId: v.id("inbound"), failure: v.string() },
-  handler: async (ctx, { inboundId, failure }): Promise<null> => {
+  args: {
+    inboundId: v.id("inbound"),
+    failure: v.string(),
+    mailId: v.optional(v.string()),
+  },
+  handler: async (ctx, { inboundId, failure, mailId }): Promise<null> => {
     const row = await ctx.db.get(inboundId);
     if (!row || (row.state !== "received" && row.state !== "fetched")) {
       return null;
     }
-    await endFailed(ctx, row, failure);
+    await endFailed(ctx, row, failure, mailId);
     return null;
   },
 });
@@ -806,6 +881,7 @@ export const processed = internalMutation({
       if (tooMuch || !again) {
         const rerun = tooMuch ? "withoutHtml" : "whole";
         await dropHeld(ctx, row);
+        await ctx.db.patch(row._id, { tries: triesOf(row) + 1 });
         await enqueueProcess(ctx, row, { rerun });
         return null;
       }
@@ -976,6 +1052,20 @@ function toldOfRecipients(recipients: string[]) {
     deliveredTo: short.slice(0, MAX_ADDRS),
     beyond: short.slice(MAX_ADDRS),
     tooLong: recipients.filter((a) => !fits(a)),
+  };
+}
+
+/** The same as the fields that the app gets. */
+function deliveredToOf(
+  recipients: string[] | undefined,
+): Pick<InboundForApp, "deliveredTo" | "deliveredToCut"> {
+  if (!recipients) return {};
+  const { deliveredTo, beyond, tooLong } = toldOfRecipients(recipients);
+  return {
+    deliveredTo,
+    ...(beyond.length || tooLong.length
+      ? { deliveredToCut: true as const }
+      : {}),
   };
 }
 
@@ -1346,8 +1436,6 @@ async function buildForApp(
     if (sentBytes > MAX_CITED_SENT_BYTES) break;
     citedSent.push(told);
   }
-  const recipients = recipientsOf(row);
-  const told = recipients && toldOfRecipients(recipients);
   const ids = idsForApp(message);
   return {
     messageId: message._id,
@@ -1356,10 +1444,7 @@ async function buildForApp(
     from: addrs.from,
     to: addrs.to,
     cc: addrs.cc,
-    ...(told ? { deliveredTo: told.deliveredTo } : {}),
-    ...(told?.beyond.length || told?.tooLong.length
-      ? { deliveredToCut: true as const }
-      : {}),
+    ...deliveredToOf(recipientsOf(row)),
     subject: message.subject,
     ...(body.byReference || body.text === undefined ? {} : { text: body.text }),
     ...(message.textFromHtml ? { textFromHtml: true as const } : {}),
@@ -1548,6 +1633,9 @@ export const commit = internalMutation({
       }
     };
     const rawPatch = rawKept ? {} : { rawStorageId: undefined };
+    // The message has its own Message-ID, and a failure to tell of is no more.
+    const { rfcMessageId: _, ...others } = row.notification ?? {};
+    const said = row.notification && (others as typeof row.notification);
 
     const all = recipientsOf(row);
     const replyTo = args.replyTo.map((a) => a.address);
@@ -1579,6 +1667,8 @@ export const commit = internalMutation({
         ...rowAdopted,
         state: "handled",
         messageId: duplicateOf._id,
+        notification: said,
+        tries: undefined,
         failure: undefined,
         appNote: "duplicate of a stored message with the same Message-ID",
         ...rawPatch,
@@ -1589,9 +1679,9 @@ export const commit = internalMutation({
     // each one never files it twice. Kept on the row: a retry must say the
     // same, whatever has become of the other messages by then.
     const notification =
-      row.notification && fresh && fresh.length !== all?.length
-        ? { ...row.notification, recipients: fresh }
-        : row.notification;
+      said && fresh && fresh.length !== all?.length
+        ? { ...said, recipients: fresh }
+        : said;
     const note = reused ? REUSED_NOTE : undefined;
 
     // One mail is in one thread, whatever arrived between its deliveries.
@@ -1658,6 +1748,7 @@ export const commit = internalMutation({
       ...rowAdopted,
       notification,
       messageId,
+      tries: undefined,
       failure: undefined,
       ...rawPatch,
     });
@@ -1813,6 +1904,7 @@ export const requeue = internalMutation({
       state: "received",
       failure: undefined,
       attempts: 0,
+      tries: triesOf(row) + 1,
     });
     await enqueueProcess(ctx, row);
     return null;

@@ -139,6 +139,7 @@ export const vInboundNotification = v.object({
   providerId: v.string(),
   recipients: v.array(v.string()),
   from: v.optional(v.string()),
+  rfcMessageId: v.optional(v.string()),
   location: v.union(
     v.object({ kind: v.literal("resend"), emailId: v.string() }),
     v.object({ kind: v.literal("s3"), bucket: v.string(), key: v.string() }),
@@ -234,6 +235,21 @@ export const vInboundForApp = v.object({
   headers: vHeaders,
 });
 
+export const vInboundFailedForApp = v.object({
+  id: v.string(),
+  tenant: v.optional(v.string()),
+  provider: v.union(vProviderName, v.literal("raw")),
+  providerId: v.optional(v.string()),
+  source: v.optional(v.string()),
+  mailId: v.optional(v.string()),
+  from: v.optional(v.string()),
+  deliveredTo: v.optional(v.array(v.string())),
+  deliveredToCut: v.optional(v.literal(true)),
+  receivedAt: v.number(),
+  tries: v.number(),
+  failure: v.string(),
+});
+
 export const vSendResult = v.union(
   v.object({
     ok: v.literal(true),
@@ -311,6 +327,7 @@ export const vRuntimeConfig = v.object({
   sendVia: vProviderName,
   credentialsHandle: v.string(),
   onInboundHandle: v.optional(v.string()),
+  onInboundFailedHandle: v.optional(v.string()),
   onEventHandle: v.optional(v.string()),
   onUnsubscribeHandle: v.optional(v.string()),
   testMode: v.boolean(),
