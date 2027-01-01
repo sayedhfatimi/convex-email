@@ -195,6 +195,7 @@ export const vInboundForApp = v.object({
   to: v.array(vAddr),
   cc: v.array(vAddr),
   deliveredTo: v.optional(v.array(v.string())),
+  deliveredToCut: v.optional(v.literal(true)),
   copies: v.optional(v.array(v.string())),
   subject: v.string(),
   text: v.optional(v.string()),
@@ -222,6 +223,7 @@ export const vInboundForApp = v.object({
   citedIdsCut: v.optional(v.literal(true)),
   citedSent: v.optional(v.array(vSentMessage)),
   citedSentCut: v.optional(v.literal(true)),
+  ownSent: v.optional(vSentMessage),
   headers: vHeaders,
 });
 

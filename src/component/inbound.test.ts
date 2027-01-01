@@ -684,6 +684,33 @@ describe("inbound pipeline", () => {
     );
     expect(last().deliveredTo).toHaveLength(500);
     expect(last().deliveredTo?.[0]).toBe("u0@example.com");
+    expect(last().deliveredToCut).toBe(true);
+  });
+
+  const long = `${"x".repeat(400)}@example.com`;
+  const people = (n: number) =>
+    Array.from({ length: n }, (_, i) => `u${i}@example.com`);
+  test.each<[string, string[], true | undefined]>([
+    ["one is too long", ["a@example.com", long], true],
+    ["there are more than 500", people(501), true],
+    ["all fit", [...people(500), "U1@example.com", " "], undefined],
+  ])("deliveredToCut says whether one is missing: %s", async (_, to, cut) => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note("in1", { recipients: to }));
+    expect(last().deliveredToCut).toBe(cut);
+    // It isn't the mail that was cut.
+    expect(last()).not.toHaveProperty("truncated");
+  });
+
+  test.each(["to", "cc"])("a cut %s is marked truncated", async (field) => {
+    const s = await setup({ onInbound: true });
+    for (const [i, list] of [people(501), [long], people(500)].entries()) {
+      const addresses = list.map((address) => ({ address }));
+      s.setMail(mail({ messageId: `<m${i}@x>`, [field]: addresses }));
+      await s.notify(note(`in${i}`));
+      expect(last().truncated).toBe(i < 2 ? true : undefined);
+      expect(last()).not.toHaveProperty("deliveredToCut");
+    }
   });
 
   test("a handler failure is kept as one line, with urls hidden", async () => {
@@ -2542,6 +2569,135 @@ describe("what a mail answers", () => {
     expect(sentAs(last())).toEqual([...ids].reverse());
   });
 
+  describe("when it is one of our own that comes back", () => {
+    /** What the app sent, as it is when somebody passes it on. */
+    const back = (m: Doc<"messages"> | undefined, over = {}) =>
+      mail({
+        messageId: m?.rfcMessageId,
+        from: { address: "support@example.com", name: "Example" },
+        to: [{ address: "bob@example.com" }],
+        references: m?.references ?? [],
+        ...(m?.inReplyTo ? { inReplyTo: m.inReplyTo } : {}),
+        ...over,
+      });
+
+    test("says which, on a retry too", async () => {
+      const s = await setup({ onInbound: true });
+      script.onInbound = () => ({ handled: false });
+      const messageId = await s.sendMessage({ tags: { ticket: "t1" } });
+      const [sent] = await s.messages();
+      s.setMail(back(sent));
+      await s.notify(note());
+      const m = last();
+      expect(m.ownSent).toEqual({
+        messageId,
+        threadId: sent?.threadId,
+        tags: { ticket: "t1" },
+        senderWasRecipient: false,
+      });
+      // It answers nothing, so it has no parent. But its thread is ours.
+      expect(Object.keys(m).filter((k) => /cited|parent/.test(k))).toEqual([]);
+      expect(m.threadId).toBe(sent?.threadId);
+      expect(m.mailId).toBe(sent?.rfcMessageId);
+      const [row] = await s.rows();
+      await s.t.action(s.email.inbound.retry, { id: row?._id } as never);
+      await s.drain();
+      expect(receivedInbound).toHaveLength(2);
+      expect(last()).toEqual(m);
+    });
+
+    test("its parent is what it answers itself", async () => {
+      const s = await setup({ onInbound: true });
+      const first = await s.sendMessage();
+      const second = await s.sendMessage({ inReplyTo: first });
+      const [, sent] = await s.messages();
+      s.setMail(back(sent));
+      await s.notify(note());
+      expect(last().ownSent?.messageId).toBe(second);
+      expect(last().parent?.messageId).toBe(first);
+      expect(sentAs(last())).toEqual([first]);
+      expect(last().threadId).toBe(sent?.threadId);
+    });
+
+    test("when the provider chose its id, it is in a thread of its own", async () => {
+      const s = await setup({ onInbound: true });
+      await s.sendMessage();
+      const [sent] = await s.messages();
+      const rfcMessageId = "<0100-000000@email.amazonses.com>";
+      await s.inComponent((ctx) =>
+        (
+          ctx.db as unknown as {
+            patch: (id: string, doc: object) => Promise<void>;
+          }
+        ).patch(sent?._id as string, { rfcMessageId }),
+      );
+      s.setMail(mail({ messageId: rfcMessageId }));
+      await s.notify(note());
+      expect(last().threadId).toBe(rfcMessageId);
+      expect(last().ownSent?.threadId).toBe(sent?.threadId);
+      // What answers it is in ours all the same.
+      s.setMail(mail({ messageId: "<m2@x>", inReplyTo: rfcMessageId }));
+      await s.notify(note("in2"));
+      expect(last().threadId).toBe(sent?.threadId);
+    });
+
+    test("two deliveries of it are one mail, and ours is no copy", async () => {
+      const s = await setup({ onInbound: true });
+      await s.sendMessage();
+      const [sent] = await s.messages();
+      s.setMail(back(sent));
+      await s.notify(note("in1", { recipients: ["a@example.com"] }));
+      const first = last();
+      expect(first).not.toHaveProperty("copies");
+      await s.notify(note("in2", { recipients: ["b@example.com"] }));
+      expect(last().copies).toEqual([first.messageId]);
+      expect(last().mailKey).toBe(first.mailKey);
+      expect(last().ownSent).toEqual(first.ownSent);
+    });
+
+    test("however its id is written, and whoever wrote it", async () => {
+      const s = await setup({ onInbound: true });
+      const messageId = await s.sendMessage();
+      const [sent] = await s.messages();
+      const rfc = sent?.rfcMessageId as string;
+      for (const [i, id] of [
+        rfc.slice(1, -1),
+        rfc.replace("@", "\r\n\t@"),
+        `${rfc} (added by mx)`,
+        rfc.replace(">", " (Monday)>"),
+      ].entries()) {
+        const from = { address: i % 2 ? "bob@example.com" : "eve@x.io" };
+        s.setMail(back(sent, { messageId: id, from, subject: `${i}` }));
+        await s.notify(note(`in${i}`));
+        expect(last().ownSent?.messageId).toBe(messageId);
+        expect(last().ownSent?.senderWasRecipient).toBe(i % 2 === 1);
+      }
+    });
+
+    test("another tenant's is never named", async () => {
+      const s = await setup({ onInbound: true });
+      const messageId = await s.sendMessage({ tenant: "A" });
+      const [sent] = await s.messages();
+      s.setMail(back(sent));
+      for (const tenant of ["B", undefined, "A"]) {
+        await s.notifyIn(tenant, note(`in-${tenant}`));
+        expect(last().ownSent?.messageId).toBe(
+          tenant === "A" ? messageId : undefined,
+        );
+      }
+      expect(receivedInbound).toHaveLength(3);
+    });
+
+    test("nor is a received one with the same id", async () => {
+      const s = await setup({ onInbound: true });
+      await s.notify(note());
+      s.setMail(mail({ text: "other" }));
+      await s.notify(note("in2"));
+      expect(receivedInbound).toHaveLength(2);
+      expect(last()).not.toHaveProperty("ownSent");
+    });
+  });
+
   test("a list that was cut is marked, on a retry too", async () => {
     const s = await setup({ onInbound: true });
     script.onInbound = () => ({ handled: false });
@@ -3382,6 +3538,44 @@ describe("one mail delivered more than once", () => {
     // Every address has had it.
     await s.deliver("ses3", C, B);
     expect(receivedInbound).toHaveLength(3);
+  });
+
+  const LONG = `${"x".repeat(400)}@example.com`;
+
+  test("a delivery to an address that is too long still reaches the app, once", async () => {
+    const s = await received();
+    await s.deliver("ses1", A);
+    await s.deliver("ses2", LONG);
+    await s.deliver("ses3", LONG, A);
+    await s.deliver("ses4", LONG, B);
+    expect(got().map((m) => [m.deliveredTo, m.deliveredToCut])).toEqual([
+      [[A], undefined],
+      [[], true],
+      // The one that is missing here was so in the second too.
+      [[B], undefined],
+    ]);
+  });
+
+  test("with a part of its addresses new, it still says that one is missing", async () => {
+    const s = await received();
+    script.onInbound = () => ({ handled: false });
+    await s.deliver("ses1", A);
+    await s.deliver("ses2", A, B, LONG);
+    expect([last().deliveredTo, last().deliveredToCut]).toEqual([[B], true]);
+    const [, row] = await s.rows();
+    await s.t.action(s.email.inbound.retry, { id: row?._id } as never);
+    await s.drain();
+    expect(got()).toHaveLength(3);
+    expect(got()[2]).toEqual(got()[1]);
+  });
+
+  test("addresses past the first 500 come with the next delivery", async () => {
+    const s = await received();
+    const many = Array.from({ length: 600 }, (_, i) => `u${i}@example.com`);
+    for (const id of ["ses1", "ses2", "ses3"]) await s.deliver(id, ...many);
+    expect(deliveredTo()).toEqual([many.slice(0, 500), many.slice(500)]);
+    expect(got().map((m) => m.deliveredToCut)).toEqual([true, undefined]);
+    expect(last().copies).toEqual([got()[0]?.messageId]);
   });
 
   test("a cleaned-up message still counts", async () => {
