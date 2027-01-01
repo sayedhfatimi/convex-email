@@ -1642,6 +1642,32 @@ describe("hardening", () => {
     });
     expect(r).toEqual({ acted: false, state: "handled" });
   });
+
+  test("retry says of a failed mail whether it is there by now", async () => {
+    const s = await setup({ onInbound: true });
+    const ask = async (id: string | undefined) =>
+      await s.t.action(s.email.inbound.retry, { id: id as string });
+    await s.notify(note("in1"));
+    s.setFetch(async () => {
+      throw new Error("the provider is away");
+    });
+    await s.notify(note("in2"));
+    await s.notify(note("in3"));
+    const [, repeat, purged] = (await s.rows()).map((r) => r._id);
+    await s.t.mutation(s.email.purge.inbound, { id: purged as string });
+    s.setFetch(async () => mail());
+    expect(await ask(repeat)).toEqual({ acted: true, state: "failed" });
+    // Now no list has it, though it isn't there yet.
+    expect(
+      await s.t.query(s.email.inbound.listUnhandled, { limit: 9 }),
+    ).toEqual([]);
+    expect(await ask(repeat)).toEqual({ acted: false, state: "received" });
+    await s.drain();
+    // `onInbound` isn't called for a repeat.
+    expect(receivedInbound).toHaveLength(1);
+    expect(await ask(repeat)).toEqual({ acted: false, state: "handled" });
+    expect(await ask(purged)).toEqual({ acted: false, state: "handled" });
+  });
 });
 
 describe("fetch rate", () => {

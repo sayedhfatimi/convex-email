@@ -261,7 +261,17 @@ export const fileAndClose = internalMutation({
 });
 ```
 
-A row is open while it has no `arrivedAs`. Some are never closed in this way: one without a `mailId`, because nobody said what the mail's Message-ID was, and one whose mail turns out to be a repeat of a stored message, for which `onInbound` isn't called. When `listUnhandled` no longer has the row's `inboundId`, its mail was taken in. Anyone who knows a Message-ID can write a mail with it, so the example says which message it was closed for and deletes nothing.
+A row is open while it has no `arrivedAs`. Some are never closed in this way: one without a `mailId`, because nobody said what the mail's Message-ID was, and one whose mail turns out to be a repeat of a stored message, for which `onInbound` isn't called. To find out about those, call [`retryInbound`](inbound.md#retryinbound) with the row's `inboundId`, and go by what it returns:
+
+- **`acted` is `false` and `state` is `handled` or `fetched`:** the mail was taken in, so close the row.
+- **`acted` is `true` and `state` is `unhandled`:** it was taken in too, and `onInbound` is called for it again.
+- **`state` is `received`:** it is still being tried, which can take a quarter of an hour. Ask again later.
+- **`acted` is `true` and `state` is `failed`:** it hadn't arrived, and is tried again now.
+- **It throws `no such inbound message`:** `cleanup` has removed the row, which it does only with one that is `handled`.
+
+Don't take a mail for taken in because `listUnhandled` doesn't list it: it leaves out a row that `retryInbound` has put back in the queue until the tries are over, and one that you purged. `retryInbound` says `handled` of a purged one too, so close your row where you call [`purgeInbound`](inbound.md#purgeinbound).
+
+Anyone who knows a Message-ID can write a mail with it, so the example says which message it was closed for and deletes nothing.
 
 **See also:** [`InboundFailedForApp`](types.md#inboundfailedforapp), [`listUnhandled`](inbound.md#listunhandled), [`retryInbound`](inbound.md#retryinbound), [`onInbound`](#oninbound).
 
