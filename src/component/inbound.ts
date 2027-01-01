@@ -511,7 +511,7 @@ function readBodies(parsed: ParsedInbound, withoutHtml: boolean) {
   if (raw !== undefined) {
     try {
       if (withoutHtml) cut = true;
-      else ({ html, hasRemoteImages } = sanitizeInboundHtml(raw));
+      else ({ html, hasRemoteImages, cut } = sanitizeInboundHtml(raw));
     } catch {
       // Never as it came, and no reason to keep the mail from the app.
       cut = true;
