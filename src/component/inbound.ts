@@ -4,7 +4,7 @@ import {
   Workpool,
 } from "@convex-dev/workpool";
 import type { FunctionReference } from "convex/server";
-import { ConvexError, getConvexSize, v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
 import { normalizeAddress } from "../shared/address.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
@@ -39,6 +39,7 @@ import {
   type MutationCtx,
   query,
 } from "./_generated/server.js";
+import { findCited, isProved, Room, sameId, within } from "./byMessageId.js";
 import { getConfig } from "./config.js";
 import { cleanError, fetchCredentials, secretStrings } from "./credentials.js";
 import { fetchRate, reserve } from "./rateLimit.js";
@@ -66,12 +67,18 @@ const MAX_ADDR_BYTES = 64 * 1024;
 const MAX_ATTACHMENTS = 100;
 const MAX_FILENAME = 255;
 /**
- * How much is read when looking for earlier copies of a mail: one is stored for
- * each address a server delivers to by itself. The latest are read, so that
- * nobody can use the limits up before a mail comes. Past either limit a
- * duplicate is stored once more, never lost.
+ * What the lookups by Message-ID read for one mail, all together and each. What
+ * they haven't found by then counts as not there, and the mail is taken all the
+ * same. The look for a parent comes last and gets what is left, 1 MiB at least.
  */
-const MAX_COPIES = 500;
+const LOOKUP_BYTES = 13 * 1024 * 1024;
+const MAX_TENANT_BYTES = 2 * 1024 * 1024;
+const MAX_THREAD_BYTES = 2 * 1024 * 1024;
+/**
+ * For earlier copies of a mail: one is stored for each address a server
+ * delivers to by itself. The latest are read, so that nobody can use the limit
+ * up before a mail comes. Past it a duplicate is stored once more, never lost.
+ */
 const MAX_COPIES_BYTES = 8 * 1024 * 1024;
 /**
  * What `onInbound` is told of them. The bytes are few because they come out of
@@ -82,7 +89,7 @@ const MAX_COPIES_BYTES = 8 * 1024 * 1024;
 const MAX_NAMED_COPIES = 50;
 const MAX_NAMED_COPIES_BYTES = 4 * 1024 * 1024;
 /** Our own messages read for one Message-ID (more than one only by mistake). */
-const MAX_SAME_ID = 50;
+const MAX_OWN = 50;
 const MAX_REFERENCES = 50;
 /** Kept of `In-Reply-To`, which has one as a rule. */
 const MAX_ANSWERED = 10;
@@ -101,6 +108,16 @@ const bytes = (s: string | undefined) =>
 
 const truncate = (s: string, max: number) =>
   s.length > max ? `${s.slice(0, max - 1)}…` : s;
+
+/** Runs of white space as one space: a server may fold a header anywhere in one. */
+const unfolded = (s: string) => s.replace(/[ \t\r\n]+/g, " ").trim();
+
+/**
+ * Whether a mutation gave up because others kept changing what it had read.
+ * Mails with one Message-ID do that to each other when many arrive at once.
+ */
+const isConflict = (e: unknown) =>
+  errorText(e).includes("changed while this mutation was being run");
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -266,9 +283,10 @@ const sha256 = async (x: unknown) =>
   hex(await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify(x))));
 
 /**
- * SHA-256 over subject, bodies and each attachment's name, size and bytes. With
- * attachments, a dot and a second one follow, over their types and how they are
- * shown: apart, because messages stored before 0.3.0 have only the first.
+ * SHA-256 over subject (unfolded, as servers fold it each in their own way),
+ * bodies and each attachment's name, size and bytes. With attachments, a dot
+ * and a second one follow, over their types and how they are shown: apart,
+ * because messages stored before 0.3.0 have only the first.
  */
 async function contentHash(p: ParsedInbound): Promise<string> {
   const parts = await Promise.all(
@@ -281,7 +299,12 @@ async function contentHash(p: ParsedInbound): Promise<string> {
         ] as const,
     ),
   );
-  const said = await sha256([p.subject, p.text ?? null, p.html ?? null, parts]);
+  const said = await sha256([
+    unfolded(p.subject),
+    p.text ?? null,
+    p.html ?? null,
+    parts,
+  ]);
   if (p.attachments.length === 0) return said;
   const shown = await sha256(
     p.attachments.map((a) => [
@@ -621,9 +644,12 @@ export const process = internalAction({
     } catch (e) {
       await discard();
       const failure = truncate(cleanError(errorText(e), secrets), MAX_FAILURE);
-      // A provider fetch may fail for a moment only: try again on a schedule.
+      // A provider fetch may fail for a moment only, and so may storing a mail
+      // that many others arrive with: try again on a schedule.
       await ctx.runMutation(
-        fetching ? internal.inbound.fetchFailed : internal.inbound.fail,
+        fetching || isConflict(e)
+          ? internal.inbound.fetchFailed
+          : internal.inbound.fail,
         { inboundId, failure },
       );
     }
@@ -692,11 +718,12 @@ const candidateIds = (inReplyTo: string | undefined, references: string[]) =>
  * one: there can be many of those, one for each address a mail was delivered to.
  */
 async function ownAmong(
-  sameId: AsyncIterable<Doc<"messages">>,
+  room: Room,
+  messages: AsyncIterable<Doc<"messages">>,
 ): Promise<Doc<"messages">[]> {
   const own: Doc<"messages">[] = [];
-  for await (const m of sameId) {
-    if (m.direction !== "outbound" || own.length === MAX_SAME_ID) break;
+  for await (const m of within(room, messages)) {
+    if (m.direction !== "outbound" || own.length === MAX_OWN) break;
     own.push(m);
   }
   return own;
@@ -714,9 +741,11 @@ async function adoptTenant(
   from: string,
   inReplyTo: string | undefined,
   references: string[],
+  room: Room,
 ): Promise<string | undefined> {
   for (const id of candidateIds(inReplyTo, references)) {
     const outbound = await ownAmong(
+      room,
       ctx.db
         .query("messages")
         .withIndex("by_rfcMessageId", (q) => q.eq("rfcMessageId", id)),
@@ -733,31 +762,21 @@ async function adoptTenant(
   return undefined;
 }
 
-/** Stored messages that carry `id` in this tenant, oldest first. */
-const sameId = (
-  ctx: Pick<MutationCtx, "db">,
-  tenant: string | undefined,
-  id: string,
-) =>
-  ctx.db
-    .query("messages")
-    .withIndex("by_tenant_rfcMessageId", (q) =>
-      q.eq("tenant", tenant).eq("rfcMessageId", id),
-    );
-
 /**
- * The nearest stored message of either direction that the mail cites: its
- * thread is the thread the mail is filed under.
+ * The stored message of either direction that goes with the nearest id the mail
+ * cites: its thread is the thread the mail is filed under.
  */
 async function findThread(
   ctx: Pick<MutationCtx, "db">,
   tenant: string | undefined,
+  from: string,
   inReplyTo: string | undefined,
   references: string[],
+  room: Room,
 ): Promise<Doc<"messages"> | null> {
   for (const id of candidateIds(inReplyTo, references)) {
-    const first = await sameId(ctx, tenant, id).first();
-    if (first) return first;
+    const cited = await findCited(ctx, tenant, id, [from], room);
+    if (cited) return cited;
   }
   return null;
 }
@@ -773,11 +792,11 @@ async function findParent(
   threadId: string,
   inReplyTo: string | undefined,
   references: string[],
+  room: Room,
 ): Promise<Doc<"messages"> | null> {
   for (const id of candidateIds(inReplyTo, references)) {
-    const match = (await ownAmong(sameId(ctx, tenant, id))).find(
-      (m) => m.threadId === threadId,
-    );
+    const own = await ownAmong(room, sameId(ctx, tenant, id));
+    const match = own.find((m) => m.threadId === threadId);
     if (match) return match;
   }
   return null;
@@ -798,12 +817,22 @@ const deliveredTo = (row: Doc<"inbound"> | null): string[] | undefined =>
     ),
   ].slice(0, MAX_ADDRS);
 
+const addressesOf = (message: Doc<"messages">) => {
+  const bare = (address: string): Addr => ({ address });
+  return (
+    message.addrs ?? {
+      from: bare(message.from),
+      to: message.to.map(bare),
+      cc: message.cc.map(bare),
+    }
+  );
+};
+
 /** What tells one received mail from another, however often it is delivered. */
 type Mail = Pick<
   Doc<"messages">,
   | "tenant"
   | "rfcMessageId"
-  | "from"
   | "contentHash"
   | "replyTo"
   | "inReplyTo"
@@ -812,7 +841,7 @@ type Mail = Pick<
   | "truncated"
   | "malformedHeaders"
   | "verdicts"
->;
+> & { from: Addr; to: Addr[]; cc: Addr[] };
 
 /**
  * The headers that an app, or this component, goes by as they are written: who
@@ -820,7 +849,7 @@ type Mail = Pick<
  * whether a machine sent it. No others: each server on the way adds its own, so
  * those differ between two deliveries of one mail.
  */
-const COMPARED_HEADERS: ReadonlySet<string> = new Set([
+const COMPARED_HEADERS = [
   "from",
   "reply-to",
   "to",
@@ -832,14 +861,43 @@ const COMPARED_HEADERS: ReadonlySet<string> = new Set([
   "precedence",
   "x-autoreply",
   "x-autorespond",
-]);
+];
 
-const comparedHeaders = (mail: Mail): string =>
-  JSON.stringify(
-    mail.headers
-      .map(({ name, value }) => [name.toLowerCase(), value])
-      .filter(([name = ""]) => COMPARED_HEADERS.has(name)),
-  );
+/** Of these a cut one isn't compared: where it ends depends on its folding. */
+const PARSED_HEADERS = new Set(["reply-to", "to", "cc", "references"]);
+
+/**
+ * All that an app goes by in a mail, its content and verdicts apart: the
+ * compared headers as they are written, name by name, and what was read from
+ * them, because a long header is cut in `headers`. Servers fold headers, and
+ * put them in order, each in their own way, so neither counts; the order of
+ * two headers of one name does.
+ */
+function whatCounts(mail: Mail): string {
+  const written = new Map<string, (string | null)[]>();
+  for (const { name, value } of mail.headers) {
+    const key = name.toLowerCase();
+    // A cut ends at most 3 bytes short: it never splits a character.
+    const isCut =
+      PARSED_HEADERS.has(key) && bytes(value) > MAX_HEADER_VALUE - 4;
+    const values = written.get(key) ?? [];
+    values.push(isCut ? null : unfolded(value));
+    written.set(key, values);
+  }
+  const people = (xs: Addr[]) =>
+    xs.map((a) => [a.address, unfolded(a.name ?? "")]);
+  return JSON.stringify([
+    COMPARED_HEADERS.map((name) => written.get(name) ?? []),
+    normalizeAddress(mail.from.address),
+    people(mail.to),
+    people(mail.cc),
+    mail.replyTo,
+    messageIds(mail.inReplyTo ?? ""),
+    mail.references,
+    mail.truncated === true,
+    mail.malformedHeaders === true,
+  ]);
+}
 
 /** Whether two `contentHash`es agree, as far as both go. */
 function isSameContent(a = "", b = ""): boolean {
@@ -863,33 +921,41 @@ const isVerifiedAsWell = (
   );
 
 /**
- * Whether a received message with `mail`'s Message-ID is that same mail, so
- * that an app that has the message misses nothing without `mail`. Anyone can
+ * Tells what a received message with `mail`'s Message-ID is to it. Anyone can
  * send a copy of a mail, with other headers or from a server of their own, so
- * all that an app goes by has to be the same, and the message verified as well
- * as `mail`. So it isn't the same both ways round: a worse verified copy is the
- * mail that is stored, but the better one that comes after it is another.
+ * all that an app goes by has to be the same.
+ *
+ * - `same`: verified as well too, so an app that has the message misses nothing
+ *   without `mail`.
+ * - `worse`: the same mail, and its sender is proved, but another check did
+ *   worse. The app gets `mail` for the better result, and is told of the other.
+ * - `other`: another mail, or one that may be a forged copy.
+ *
+ * So it isn't the same both ways round.
  */
-const isSameMail = (message: Doc<"messages">, mail: Mail): boolean =>
-  isSameContent(message.contentHash, mail.contentHash) &&
-  normalizeAddress(message.from) === normalizeAddress(mail.from) &&
-  message.inReplyTo === mail.inReplyTo &&
-  !message.truncated === !mail.truncated &&
-  !message.malformedHeaders === !mail.malformedHeaders &&
-  isVerifiedAsWell(message.verdicts, mail.verdicts) &&
-  JSON.stringify([message.replyTo, message.references]) ===
-    JSON.stringify([mail.replyTo, mail.references]) &&
-  comparedHeaders(message) === comparedHeaders(mail);
+function comparison(mail: Mail) {
+  const counts = whatCounts(mail);
+  return (message: Doc<"messages">): "same" | "worse" | "other" => {
+    if (
+      !isSameContent(message.contentHash, mail.contentHash) ||
+      whatCounts({ ...message, ...addressesOf(message) }) !== counts
+    ) {
+      return "other";
+    }
+    if (isVerifiedAsWell(message.verdicts, mail.verdicts)) return "same";
+    return isProved(message) ? "worse" : "other";
+  };
+}
 
 /** What `findCopies` learned about the mail stored under one Message-ID. */
 type Copies = {
   /** The stored message this one repeats: it brings nobody the mail is new to. */
   duplicateOf?: Doc<"messages">;
-  /** The latest stored message that is the same mail, for other addresses. */
+  /** The latest stored message that is the same mail, if this isn't a repeat. */
   copyOf?: Doc<"messages">;
   /** The addresses none of them was for; undefined when nobody said. */
   fresh?: string[];
-  /** Another mail has the Message-ID, or a worse verified copy of this one. */
+  /** Another mail has the Message-ID, or what may be a forged copy of this one. */
   reused: boolean;
 };
 
@@ -904,29 +970,29 @@ async function findCopies(
   ctx: Pick<MutationCtx, "db">,
   mail: Mail,
   recipients: string[] | undefined,
+  room: Room,
 ): Promise<Copies> {
+  const compare = comparison(mail);
   let fresh = recipients;
   let copyOf: Doc<"messages"> | undefined;
   let reused = false;
-  let count = 0;
-  let size = 0;
   const stored = sameId(ctx, mail.tenant, mail.rfcMessageId).order("desc");
-  for await (const m of stored) {
-    count += 1;
-    size += getConvexSize(m);
-    if (m.direction !== "inbound") {
-      // Ours: nothing to compare.
-    } else if (!isSameMail(m, mail)) {
+  for await (const m of within(room, stored)) {
+    // Ours: nothing to compare.
+    if (m.direction !== "inbound") continue;
+    const is = compare(m);
+    if (is === "other") {
       reused = true;
-    } else {
+      continue;
+    }
+    if (is === "same") {
       const row = m.inboundId ? await ctx.db.get(m.inboundId) : null;
-      if (row) size += getConvexSize(row);
+      if (row) room.use(row);
       const had = deliveredTo(row);
       fresh = had && fresh?.filter((a) => !had.includes(a));
       if (!fresh?.length) return { duplicateOf: m, reused };
-      copyOf ??= m;
     }
-    if (count >= MAX_COPIES || size >= MAX_COPIES_BYTES) break;
+    copyOf ??= m;
   }
   return { copyOf, fresh, reused };
 }
@@ -940,21 +1006,17 @@ async function otherCopies(
   mail: Mail,
   messageId: string,
 ): Promise<string[]> {
+  const compare = comparison(mail);
   const ids: string[] = [];
-  let count = 0;
-  let size = 0;
   const stored = sameId(ctx, mail.tenant, mail.rfcMessageId).order("desc");
-  for await (const m of stored) {
-    count += 1;
-    size += getConvexSize(m);
+  for await (const m of within(new Room(MAX_NAMED_COPIES_BYTES), stored)) {
     if (
       m.direction === "inbound" &&
       m._id !== messageId &&
-      isSameMail(m, mail)
+      compare(m) !== "other"
     ) {
       ids.push(m._id);
     }
-    if (count >= MAX_COPIES || size >= MAX_NAMED_COPIES_BYTES) break;
   }
   return ids.reverse().slice(0, MAX_NAMED_COPIES);
 }
@@ -973,6 +1035,7 @@ async function buildForApp(
   row: Doc<"inbound">,
   message: Doc<"messages">,
   body: { text?: string; html?: string; byReference: boolean },
+  room = new Room(LOOKUP_BYTES),
 ): Promise<InboundForApp> {
   const attachments = await ctx.db
     .query("attachments")
@@ -984,13 +1047,9 @@ async function buildForApp(
     message.threadId,
     message.inReplyTo,
     message.references,
+    room,
   );
-  const bare = (address: string): Addr => ({ address });
-  const addrs = message.addrs ?? {
-    from: bare(message.from),
-    to: message.to.map(bare),
-    cc: message.cc.map(bare),
-  };
+  const addrs = addressesOf(message);
   const recipients = outbound
     ? [...outbound.to, ...outbound.cc, ...outbound.bcc].map(normalizeAddress)
     : [];
@@ -1100,7 +1159,7 @@ export const callHandler = internalMutation({
   handler: async (ctx, { handler, forApp, ...rest }): Promise<unknown> => {
     const copies = await otherCopies(
       ctx,
-      { ...forApp, from: forApp.from.address, ...rest },
+      { ...forApp, ...rest },
       forApp.messageId,
     );
     try {
@@ -1156,6 +1215,7 @@ export const commit = internalMutation({
     const row = await ctx.db.get(args.inboundId);
     if (row?.state !== "received") return false;
     const config = await getConfig(ctx);
+    const room = new Room(LOOKUP_BYTES);
     const adopted =
       row.tenant === undefined
         ? await adoptTenant(
@@ -1163,6 +1223,7 @@ export const commit = internalMutation({
             args.from.address,
             args.inReplyTo,
             args.references,
+            room.part(MAX_TENANT_BYTES),
           )
         : undefined;
     const tenant = row.tenant ?? adopted;
@@ -1186,8 +1247,9 @@ export const commit = internalMutation({
     const replyTo = args.replyTo.map((a) => a.address);
     const { duplicateOf, copyOf, fresh, reused } = await findCopies(
       ctx,
-      { ...args, tenant, rfcMessageId, from: args.from.address, replyTo },
+      { ...args, tenant, rfcMessageId, replyTo },
       all,
+      room.part(MAX_COPIES_BYTES),
     );
     if (duplicateOf) {
       // Stored by this same run; no attachment row references them yet, so
@@ -1223,7 +1285,14 @@ export const commit = internalMutation({
     // One mail is in one thread, whatever arrived between its deliveries.
     const thread =
       copyOf ??
-      (await findThread(ctx, tenant, args.inReplyTo, args.references));
+      (await findThread(
+        ctx,
+        tenant,
+        args.from.address,
+        args.inReplyTo,
+        args.references,
+        room.part(MAX_THREAD_BYTES),
+      ));
     const threadId =
       thread?.threadId ??
       args.references[0] ??
@@ -1282,11 +1351,17 @@ export const commit = internalMutation({
 
     const message = await ctx.db.get(messageId);
     if (!message) throw new Error("inbound message vanished");
-    const forApp = await buildForApp(ctx, { ...row, notification }, message, {
-      text: args.inline?.text,
-      html: args.inline?.html,
-      byReference: args.inline === undefined,
-    });
+    const forApp = await buildForApp(
+      ctx,
+      { ...row, notification },
+      message,
+      {
+        text: args.inline?.text,
+        html: args.inline?.html,
+        byReference: args.inline === undefined,
+      },
+      room,
+    );
     await route(ctx, row._id, forApp, message, config, note);
     return true;
   },

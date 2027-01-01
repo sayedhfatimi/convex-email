@@ -9,6 +9,7 @@
  */
 
 import type * as attachments from "../attachments.js";
+import type * as byMessageId from "../byMessageId.js";
 import type * as cleanup from "../cleanup.js";
 import type * as config from "../config.js";
 import type * as credentials from "../credentials.js";
@@ -34,6 +35,7 @@ import { anyApi, componentsGeneric } from "convex/server";
 
 const fullApi: ApiFromModules<{
   attachments: typeof attachments;
+  byMessageId: typeof byMessageId;
   cleanup: typeof cleanup;
   config: typeof config;
   credentials: typeof credentials;
