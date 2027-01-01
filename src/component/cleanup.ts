@@ -4,6 +4,13 @@ import { type MutationCtx, mutation } from "./_generated/server.js";
 import { deleteAttachmentRow } from "./attachments.js";
 
 const MIB = 1024 * 1024;
+/**
+ * The most one call does, however much is due and however much its transaction
+ * has left. Convex also limits how long a function may take, which a mutation
+ * can't measure, so what a call does is kept well below the limits it can: a
+ * call that runs out of time deletes nothing, and so does each one after it.
+ */
+const MOST = { messages: 200, reads: 2000 };
 /** The largest a row can be, so the most that reading an unseen one costs. */
 const LARGEST_ROW = MIB;
 /** Left for the mutation that called `cleanup`, and for what estimates miss. */
@@ -55,13 +62,17 @@ export const PURGEABLE: Doc<"messages">["status"][] = [
 type Room = { reads: number; bytes: number };
 
 /**
- * What this transaction can still do, the spare left out. Convex counts it, so
+ * What this transaction can still do, the spare left out, and the reads that a
+ * call may not use (`unused`, when it has more than `MOST`). Convex counts it, so
  * it includes whatever the calling mutation did before. A read by index, a
  * `get` and every delete (a row's or a file's) each cost one index read, which
  * is the limit `cleanup` meets first: 4,096 in one transaction. Its work reads
  * at most two documents, and writes one, for each index read.
  */
-async function room(ctx: MutationCtx): Promise<Room & { canLook: boolean }> {
+async function room(
+  ctx: MutationCtx,
+  { unused }: Pick<Call, "unused">,
+): Promise<Room & { canLook: boolean }> {
   const left = await ctx.meta.getTransactionMetrics();
   return {
     reads:
@@ -69,7 +80,9 @@ async function room(ctx: MutationCtx): Promise<Room & { canLook: boolean }> {
         left.databaseQueries.remaining,
         left.documentsWritten.remaining,
         left.documentsRead.remaining / 2,
-      ) - SPARE.reads,
+      ) -
+      SPARE.reads -
+      unused,
     bytes:
       Math.min(left.bytesRead.remaining, left.bytesWritten.remaining) -
       SPARE.bytes,
@@ -90,31 +103,82 @@ const less = (a: Room, b: Room): Room => ({
 type Call = {
   /** What it could do when it started. */
   start: Room;
+  /** Reads it could do by Convex's limits, and doesn't. */
+  unused: number;
   /** What a pass may use before the next one gets its turn. */
   turn: Room;
   /** Nothing has been deleted yet, so no later call will have more room. */
   idle: boolean;
+  /**
+   * The messages it has begun on (for received mail, their inbound rows): at
+   * most `MOST.messages`.
+   */
+  begun: Set<string>;
+  /** The events still to delete of each message it has begun to delete. */
+  events: Map<string, Line<Doc<"events">>>;
   now: number;
 };
 
 async function begin(ctx: MutationCtx, now: number): Promise<Call> {
-  const start = await room(ctx);
+  const all = await room(ctx, { unused: 0 });
+  const unused = Math.max(0, all.reads - MOST.reads);
+  const start = { reads: all.reads - unused, bytes: all.bytes };
   return {
     start,
+    unused,
     turn: {
       reads: Math.min(TURN.reads, start.reads * TURN.share),
       bytes: Math.min(TURN.bytes, start.bytes * TURN.share),
     },
     idle: true,
+    begun: new Set(),
+    events: new Map(),
     now,
   };
 }
 
 /**
+ * The rows of a query, read once and in order, for as long as the call goes on.
+ * Looking for the next row from the start each time passes over every row that
+ * the call has deleted, so its time would grow with the square of their number.
+ */
+type Line<T> = {
+  /** The first row not yet passed, or `null` at the end. */
+  first: () => Promise<T | null>;
+  /** Passes that row. */
+  pass: () => void;
+};
+
+function line<T>(query: AsyncIterable<T>): Line<T> {
+  const rows = query[Symbol.asyncIterator]();
+  let row: T | null | undefined;
+  return {
+    first: async () => {
+      if (row === undefined) {
+        const next = await rows.next();
+        row = next.done ? null : next.value;
+      }
+      return row;
+    },
+    pass: () => {
+      row = undefined;
+    },
+  };
+}
+
+/** Whether the call may work on this message, or its inbound row. */
+function mayBegin(call: Call, id: string): boolean {
+  if (call.begun.has(id)) return true;
+  if (call.begun.size >= MOST.messages) return false;
+  call.begun.add(id);
+  return true;
+}
+
+/**
  * One small piece of a pass. It returns the files it deleted; `"done"` when
- * nothing was left to do; or `"full"` when what it found next needs more than
- * the transaction has left. It finds its work afresh each time, because
- * another pass may have deleted what it saw before.
+ * nothing was left to do; or `"full"` when what it found next is more than the
+ * call may still do. Each pass goes through its rows once. A purge has two that
+ * can meet the same message: see `outboundBodies`.
  */
 type Pass = () => Promise<number | "done" | "full">;
 
@@ -130,7 +194,7 @@ async function takeTurns(
   let removed = 0;
   let more = false;
   let waiting = passes;
-  let left = await room(ctx);
+  let left = await room(ctx, call);
   while (waiting.length > 0) {
     const next: Pass[] = [];
     for (const pass of waiting) {
@@ -140,7 +204,7 @@ async function takeTurns(
         const spent = left.reads <= 0 || left.bytes <= 0;
         if (!left.canLook || (more && spent)) return { removed, more: true };
         const result = await pass();
-        left = await room(ctx);
+        left = await room(ctx, call);
         if (result === "done") break;
         if (result === "full") {
           more = true;
@@ -165,9 +229,9 @@ async function takeTurns(
  * `olderThanMs`, keeping each message row and its events. Inbound mail is
  * only purged once the app has handled it (and its kept raw MIME goes with
  * it). Attachments stored but never linked to a message and older than the
- * cut-off go too. One call does what fits in its transaction, a little of
- * each kind in turn: when `more` is true, call it again. `removed` counts
- * stored files deleted.
+ * cut-off go too. One call does no more than `MOST`, and than fits in its
+ * transaction, a little of each kind in turn: when `more` is true, call it
+ * again. `removed` counts stored files deleted.
  *
  * With `purge`, the rows go as well: outbound messages in a final status not
  * updated since the cut-off (with their events and attachments), handled
@@ -229,23 +293,77 @@ export const run = mutation({
 
 /** A pass over outbound messages in a final status, one status at a time. */
 function byStatus(
-  first: (status: Doc<"messages">["status"]) => Promise<Doc<"messages"> | null>,
-  each: (message: Doc<"messages">) => Promise<number | "full">,
+  ctx: MutationCtx,
+  call: Call,
+  due: (status: Doc<"messages">["status"]) => AsyncIterable<Doc<"messages">>,
+  each: (message: Doc<"messages">) => Promise<Taken | "full">,
+  skip: (message: Doc<"messages">) => boolean = () => false,
 ): Pass {
-  const statuses = [...PURGEABLE];
+  const statuses = PURGEABLE.values();
+  let rows: Line<Doc<"messages">> | undefined;
+  /** An earlier step took a part of the message in front. */
+  let again = false;
   return async () => {
     for (;;) {
-      const status = statuses[0];
-      if (status === undefined) return "done";
-      const message = await first(status);
-      if (message) return await each(message);
-      statuses.shift();
+      if (!rows) {
+        const status = statuses.next();
+        if (status.done) return "done";
+        rows = line(due(status.value));
+      }
+      const first = await rows.first();
+      if (!first) {
+        rows = undefined;
+        continue;
+      }
+      const message = again ? await ctx.db.get(first._id) : first;
+      if (!message || (!again && skip(message))) {
+        again = false;
+        rows.pass();
+        // Nothing was deleted, but the next row is one more to read.
+        if (!(await room(ctx, call)).canLook) return "full";
+        continue;
+      }
+      if (!mayBegin(call, message._id)) return "full";
+      const taken = await each(message);
+      if (taken === "full") return taken;
+      again = !taken.whole;
+      if (taken.whole) rows.pass();
+      return taken.removed;
     }
   };
 }
 
+/** A pass over the inbound rows that are due. */
+function byInboundRow(
+  ctx: MutationCtx,
+  call: Call,
+  due: AsyncIterable<Doc<"inbound">>,
+  take: (message: Doc<"messages">, after: Room) => Promise<Taken | "full">,
+  finish: (row: Doc<"inbound">) => Promise<void>,
+): Pass {
+  const rows = line(due);
+  return async () => {
+    const row = await rows.first();
+    if (!row) return "done";
+    if (!mayBegin(call, row._id)) return "full";
+    const taken = await withMessage(ctx, call, row, take);
+    if (taken === "full") return taken;
+    if (taken.whole) {
+      await finish(row);
+      rows.pass();
+    }
+    return taken.removed;
+  };
+}
+
+/**
+ * The bodies of outbound messages. In a purge, `outboundRows` runs beside it:
+ * a message that it has begun on is left to it, and may be gone by now.
+ */
 const outboundBodies = (ctx: MutationCtx, call: Call, cutoff: number): Pass =>
   byStatus(
+    ctx,
+    call,
     (status) =>
       ctx.db
         .query("messages")
@@ -254,116 +372,107 @@ const outboundBodies = (ctx: MutationCtx, call: Call, cutoff: number): Pass =>
             .eq("status", status)
             .eq("bodiesPurgedAt", undefined)
             .lt("_creationTime", cutoff),
-        )
-        .first(),
-    async (message) => {
-      const taken = await purgeBodies(ctx, call, message);
-      return taken === "full" ? taken : taken.removed;
-    },
+        ),
+    (message) => purgeBodies(ctx, call, message),
+    (message) => call.begun.has(message._id),
   );
 
 /** Bodies and raw MIME of inbound mail, once the app has handled it. */
-const inboundBodies =
-  (ctx: MutationCtx, call: Call, cutoff: number): Pass =>
-  async () => {
-    const row = await ctx.db
+const inboundBodies = (ctx: MutationCtx, call: Call, cutoff: number): Pass =>
+  byInboundRow(
+    ctx,
+    call,
+    ctx.db
       .query("inbound")
       .withIndex("by_state_purged", (q) =>
         q
           .eq("state", "handled")
           .eq("purgedAt", undefined)
           .lt("_creationTime", cutoff),
-      )
-      .first();
-    if (!row) return "done";
-    const taken = await withMessage(ctx, row, (message, after) =>
-      purgeBodies(ctx, call, message, after),
-    );
-    if (taken === "full") return taken;
-    if (taken.whole) {
-      await ctx.db.patch(row._id, {
-        rawStorageId: undefined,
-        purgedAt: call.now,
-      });
-    }
-    return taken.removed;
-  };
+      ),
+    (message, after) => purgeBodies(ctx, call, message, after),
+    (row) =>
+      ctx.db.patch(row._id, { rawStorageId: undefined, purgedAt: call.now }),
+  );
 
 /** Attachments stored but never linked to a message. */
-const looseAttachments =
-  (ctx: MutationCtx, call: Call, cutoff: number): Pass =>
-  async () => {
-    const { rows, all } = await readSome(
-      ctx.db
-        .query("attachments")
-        .withIndex("by_message", (q) =>
-          q.eq("messageId", undefined).lt("_creationTime", cutoff),
-        ),
+function looseAttachments(ctx: MutationCtx, call: Call, cutoff: number): Pass {
+  const rows = line(
+    ctx.db
+      .query("attachments")
+      .withIndex("by_message", (q) =>
+        q.eq("messageId", undefined).lt("_creationTime", cutoff),
+      ),
+  );
+  return async () => {
+    let removed = 0;
+    const { count, all } = await deleteSome(
+      rows,
       ATTACHMENT_COST,
-      await room(ctx),
+      await room(ctx, call),
       call.turn,
+      async (row) => {
+        if (await deleteAttachmentRow(ctx, row)) removed += 1;
+      },
     );
-    if (rows.length === 0) return all ? "done" : "full";
-    return await deleteAttachments(ctx, rows);
+    if (count === 0) return all ? "done" : "full";
+    return removed;
   };
+}
 
 /** A purge's outbound rows, by the last time anything happened to each. */
 const outboundRows = (ctx: MutationCtx, call: Call, cutoff: number): Pass =>
   byStatus(
+    ctx,
+    call,
     (status) =>
       ctx.db
         .query("messages")
         .withIndex("by_status_updatedAt", (q) =>
           q.eq("status", status).lt("updatedAt", cutoff),
-        )
-        .first(),
-    async (message) => {
-      const taken = await deleteMessage(ctx, call, message);
-      return taken === "full" ? taken : taken.removed;
-    },
+        ),
+    (message) => deleteMessage(ctx, call, message),
   );
 
 /** A purge's inbound rows: those the app has handled. */
-const inboundRows =
-  (ctx: MutationCtx, call: Call, cutoff: number): Pass =>
-  async () => {
-    const row = await ctx.db
+const inboundRows = (ctx: MutationCtx, call: Call, cutoff: number): Pass =>
+  byInboundRow(
+    ctx,
+    call,
+    ctx.db
       .query("inbound")
       .withIndex("by_state", (q) =>
         q.eq("state", "handled").lt("_creationTime", cutoff),
-      )
-      .first();
-    if (!row) return "done";
-    const taken = await withMessage(ctx, row, (message, after) =>
-      deleteMessage(ctx, call, message, after),
-    );
-    if (taken === "full") return taken;
-    if (taken.whole) await ctx.db.delete(row._id);
-    return taken.removed;
-  };
+      ),
+    (message, after) => deleteMessage(ctx, call, message, after),
+    (row) => ctx.db.delete(row._id),
+  );
 
 /**
  * Events that match no message and were stored before `cutoff`, oldest first.
  * One may still be waiting for its send to be recorded (`adoptOrphans`): only
  * its age tells them apart, so the cut-off is the caller's to choose.
  */
-const orphans =
-  (ctx: MutationCtx, call: Call, cutoff: number): Pass =>
-  async () => {
-    const { rows, all } = await readSome(
-      ctx.db
-        .query("events")
-        .withIndex("by_orphan", (q) =>
-          q.eq("orphan", true).lt("_creationTime", cutoff),
-        ),
+function orphans(ctx: MutationCtx, call: Call, cutoff: number): Pass {
+  const rows = line(
+    ctx.db
+      .query("events")
+      .withIndex("by_orphan", (q) =>
+        q.eq("orphan", true).lt("_creationTime", cutoff),
+      ),
+  );
+  return async () => {
+    const { count, all } = await deleteSome(
+      rows,
       EVENT_COST,
-      await room(ctx),
+      await room(ctx, call),
       call.turn,
+      (event) => ctx.db.delete(event._id),
     );
-    if (rows.length === 0) return all ? "done" : "full";
-    for (const event of rows) await ctx.db.delete(event._id);
+    if (count === 0) return all ? "done" : "full";
     return 0;
   };
+}
 
 /**
  * What a step did for one message: the files it deleted, and whether that was
@@ -379,11 +488,12 @@ type Taken = { removed: number; whole: boolean };
  */
 async function withMessage(
   ctx: MutationCtx,
+  call: Call,
   row: Doc<"inbound">,
   take: (message: Doc<"messages">, after: Room) => Promise<Taken | "full">,
 ): Promise<Taken | "full"> {
   const after = { reads: 2, bytes: getConvexSize(row) };
-  const left = less(await room(ctx), after);
+  const left = less(await room(ctx, call), after);
   if (left.reads < 1 || left.bytes < LARGEST_ROW) return "full";
   const message = row.messageId ? await ctx.db.get(row.messageId) : null;
   let removed = 0;
@@ -400,34 +510,35 @@ async function withMessage(
 }
 
 /**
- * Reads the rows that can be deleted, each at `cost`, with what is `left`, in
- * half a `turn` at most. The first row is always read. `all` says whether
- * those were every one; it may be false for the last.
+ * Deletes the next rows, each at `cost`, with what is `left`, in half a `turn`
+ * at most. `all` says whether none are left; it may be false after the last.
  */
-async function readSome<T extends Value>(
-  query: AsyncIterable<T>,
+async function deleteSome<T extends Value>(
+  rows: Line<T>,
   cost: Room,
   left: Room,
   turn: Room,
-): Promise<{ rows: T[]; all: boolean }> {
-  // The list itself is a read.
-  const count = Math.min(
+  remove: (row: T) => Promise<void>,
+): Promise<{ count: number; all: boolean }> {
+  // The first look for a row is a read.
+  const most = Math.min(
     (left.reads - 1) / cost.reads,
     Math.max(1, turn.reads / 2 / cost.reads),
   );
-  const rows: T[] = [];
+  let count = 0;
   let bytes = 0;
-  for await (const row of query) {
+  for (;;) {
+    const row = await rows.first();
+    if (!row) return { count, all: true };
     bytes += getConvexSize(row) * cost.bytes;
-    if (rows.length + 1 > count || bytes > left.bytes) {
-      return { rows, all: false };
-    }
-    rows.push(row);
+    if (count + 1 > most || bytes > left.bytes) return { count, all: false };
+    await remove(row);
+    rows.pass();
+    count += 1;
     if (bytes >= turn.bytes / 2 || bytes + LARGEST_ROW > left.bytes) {
-      return { rows, all: false };
+      return { count, all: false };
     }
   }
-  return { rows, all: true };
 }
 
 /**
@@ -444,7 +555,7 @@ async function attachmentsToDelete(
   after: Room,
 ): Promise<{ rows: Doc<"attachments">[]; whole: boolean } | "full"> {
   const cost = ATTACHMENT_COST;
-  const now = less(await room(ctx), after);
+  const now = less(await room(ctx, call), after);
   if (now.reads < 1 || now.bytes < LARGEST_ROW) return "full";
   // What the message can count on once the passes before it have little left:
   // two of them take a turn and a half each at most. With `purge` or
@@ -579,21 +690,26 @@ async function deleteMessage(
   after: Room = NOTHING,
 ): Promise<Taken | "full"> {
   const finish = toFinish(message, after);
-  const left = less(await room(ctx), finish);
+  const left = less(await room(ctx, call), finish);
   if (left.reads < 1 || left.bytes < LARGEST_ROW) return "full";
-  const events = await readSome(
-    ctx.db
-      .query("events")
-      .withIndex("by_message", (q) => q.eq("messageId", message._id)),
+  let events = call.events.get(message._id);
+  if (!events) {
+    events = line(
+      ctx.db
+        .query("events")
+        .withIndex("by_message", (q) => q.eq("messageId", message._id)),
+    );
+    call.events.set(message._id, events);
+  }
+  const { count, all } = await deleteSome(
+    events,
     EVENT_COST,
     left,
     call.turn,
+    (event) => ctx.db.delete(event._id),
   );
-  if (events.rows.length > 0) call.idle = false;
-  for (const event of events.rows) await ctx.db.delete(event._id);
-  if (!events.all) {
-    return events.rows.length > 0 ? { removed: 0, whole: false } : "full";
-  }
+  if (count > 0) call.idle = false;
+  if (!all) return count > 0 ? { removed: 0, whole: false } : "full";
   const taken = await deleteBodies(ctx, call, message, finish);
   if (taken !== "full" && taken.whole) await ctx.db.delete(message._id);
   return taken;
