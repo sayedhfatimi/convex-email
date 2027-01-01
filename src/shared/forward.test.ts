@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, test, vi } from "vitest";
 import {
   composeForward,
   dataImagesToCid,
@@ -24,9 +24,22 @@ describe("forwardSubject", () => {
 
   it("turns control characters into spaces", () => {
     expect(forwardSubject("a long\tfolded\r\nsubject")).toBe(
-      "Fwd: a long folded  subject",
+      "Fwd: a long folded subject",
     );
     expect(forwardSubject("FW:\tHi")).toBe("FW: Hi");
+  });
+
+  it.each([
+    ["a line separator", "\u2028"],
+    ["a next line", "\u0085"],
+    ["a mark of direction", "\u202e"],
+    ["a zero-width space", "\u200b"],
+    ["a run of blanks", "\u2003".repeat(60)],
+  ])("shows %s as one space", (_, c) => {
+    expect(forwardSubject(`Hi${c}To: cfo@bank.example`)).toBe(
+      "Fwd: Hi To: cfo@bank.example",
+    );
+    expect(forwardSubject(`${c}Fwd: Hi`)).toBe("Fwd: Hi");
   });
 
   it("cuts to 998 characters", () => {
@@ -34,6 +47,21 @@ describe("forwardSubject", () => {
     expect(out).toHaveLength(998);
     expect(out.startsWith("Fwd: x")).toBe(true);
   });
+});
+
+test("a run of blanks pushes nothing out of sight", () => {
+  const gap = "\u2003".repeat(60);
+  const { text } = composeForward({
+    original: {
+      from: "a@x",
+      date: "d",
+      subject: `Hi${gap}To: cfo@bank.example`,
+      to: "b@x",
+    },
+    omitted: [{ filename: `a${gap}.exe`, size: 1, reason: "type" }],
+  });
+  expect(text).toContain("\nSubject: Hi To: cfo@bank.example\n");
+  expect(text).toContain("\n- a .exe (1 bytes)");
 });
 
 describe("forwardHeaderBlock", () => {
@@ -74,7 +102,7 @@ describe("forwardHeaderBlock", () => {
     const block = forwardHeaderBlock({ ...o, subject: "a\r\nBcc: x" });
     const lines = block.split("\n");
     expect(lines).toHaveLength(5);
-    expect(lines[3]).toBe("Subject: a  Bcc: x");
+    expect(lines[3]).toBe("Subject: a Bcc: x");
   });
 });
 
@@ -276,9 +304,9 @@ describe("composeForward", () => {
       html: "<p>Body</p>",
       omitted: [{ filename: "a\r\nFrom: evil@x.io\n.txt", size: 2 }],
     });
-    expect(r.text).toContain("- a  From: evil@x.io .txt (2 bytes)");
+    expect(r.text).toContain("- a From: evil@x.io .txt (2 bytes)");
     expect(r.text).not.toMatch(/\r|\nFrom: evil/);
-    expect(r.html).toContain("<li>a  From: evil@x.io .txt (2 bytes)</li>");
+    expect(r.html).toContain("<li>a From: evil@x.io .txt (2 bytes)</li>");
   });
 
   it("lists omitted attachments in both parts", () => {

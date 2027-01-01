@@ -14,12 +14,11 @@ function cut(s: string, max: number): string {
 /**
  * The default subject of a forward: `Fwd: <original>`, or the original as it
  * is when it already starts with a forward prefix (`Fwd:`, `FW:`, `fwd :`),
- * so a forward of a forward never reads `Fwd: Fwd:`. Control characters (a
- * folded subject keeps its tab) become spaces, so a stranger's subject always
- * passes `send`'s rules. Cut to 998 characters.
+ * so a forward of a forward never reads `Fwd: Fwd:`. It is a stranger's, so it
+ * is cleaned as in the forwarded block, and always passes `send`'s rules. Cut to 998 characters.
  */
 export function forwardSubject(original: string): string {
-  const s = oneLine(original);
+  const s = visibleWords(original);
   return cut(HAS_PREFIX.test(s) ? s : `Fwd: ${s}`, MAX_SUBJECT);
 }
 
@@ -50,12 +49,12 @@ export function oneLine(value: string): string {
 const UNSEEN =
   /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/gu;
 
-/** A stranger's words, with a space for each character that isn't to be seen. */
-const visible = (value: string): string => value.replace(UNSEEN, " ");
-
-/** The same for a date or names, where no run of spaces has a meaning either. */
+/**
+ * A stranger's words, with one space for each run of blanks and of characters
+ * that aren't to be seen: many blanks would push what follows out of sight.
+ */
 const visibleWords = (value: string): string =>
-  visible(value).replace(/\s+/g, " ").trim();
+  value.replace(UNSEEN, " ").replace(/\s+/g, " ").trim();
 
 /**
  * The plain-text forwarded block: the separator, then From, Date, Subject, To
@@ -67,7 +66,7 @@ export function forwardHeaderBlock(o: ForwardOriginal): string {
     FORWARD_SEPARATOR,
     `From: ${visibleWords(o.from)}`,
     `Date: ${visibleWords(o.date)}`,
-    `Subject: ${visible(o.subject)}`,
+    `Subject: ${visibleWords(o.subject)}`,
     `To: ${visibleWords(o.to)}`,
   ];
   if (o.cc !== undefined) lines.push(`Cc: ${visibleWords(o.cc)}`);
@@ -208,7 +207,8 @@ export function composeForward(a: {
       files: a.omitted.filter((o) => o.reason === "type"),
     },
   ].filter((l) => l.files.length > 0);
-  const line = (o: OmittedFile) => `${visible(o.filename)} (${o.size} bytes)`;
+  const line = (o: OmittedFile) =>
+    `${visibleWords(o.filename)} (${o.size} bytes)`;
 
   let text = "";
   if (noteText) text += `${noteText}\n\n`;
