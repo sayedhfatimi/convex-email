@@ -20,6 +20,7 @@ import {
 } from "../adapters/registry.js";
 import { resendAdapter } from "../adapters/resend/index.js";
 import { sesAdapter } from "../adapters/ses/index.js";
+import { readMessageIds } from "../shared/mailIds.js";
 import { parseMime } from "../shared/mime.js";
 import type {
   InboundForApp,
@@ -2104,6 +2105,340 @@ describe("Message-ID form", () => {
   });
 });
 
+describe("what a mail answers", () => {
+  const sentAs = (m: InboundForApp) => m.citedSent?.map((x) => x.messageId);
+
+  /** Three messages of ours to Bob, each in a thread of its own. */
+  const three = async (tenant?: string) => {
+    const s = await setup({ onInbound: true });
+    const ids: string[] = [];
+    for (const ticket of ["t0", "t1", "t2"]) {
+      ids.push(await s.sendMessage({ tenant, tags: { ticket } }));
+    }
+    return { s, ids, sent: await s.messages() };
+  };
+
+  test("names each of our messages that it cites, nearest first", async () => {
+    const { s, ids, sent } = await three();
+    const rfc = sent.map((m) => m.rfcMessageId);
+    s.setMail(
+      mail({
+        inReplyTo: rfc[1],
+        references: [rfc[0], "<other@x>", rfc[2], rfc[1]] as string[],
+      }),
+    );
+    await s.notify(note());
+    const m = last();
+    expect(m.mailId).toBe("<m1@example.com>");
+    expect(m.citedIds).toEqual([rfc[1], rfc[2], "<other@x>", rfc[0]]);
+    expect(m.citedSent).toEqual(
+      [1, 2, 0].map((i) => ({
+        messageId: ids[i],
+        threadId: sent[i]?.threadId,
+        tags: { ticket: `t${i}` },
+        senderWasRecipient: true,
+      })),
+    );
+    // The one parent is as before.
+    expect(m.parent).toEqual(m.citedSent?.[0]);
+    expect(m.threadId).toBe(sent[1]?.threadId);
+    expect([m.citedIdsCut, m.citedSentCut]).toEqual([undefined, undefined]);
+  });
+
+  test("says so for each when the sender was no recipient of it", async () => {
+    const s = await setup({ onInbound: true });
+    await s.sendMessage();
+    await s.sendMessage({ to: "eve@example.com", bcc: "carol@example.com" });
+    const references = (await s.messages()).map((m) => m.rfcMessageId);
+    for (const [i, [address, was]] of (
+      [
+        ["Bob@example.com", [false, true]],
+        ["carol@example.com", [true, false]],
+      ] as const
+    ).entries()) {
+      const messageId = `<r${i}@x>`;
+      s.setMail(mail({ messageId, from: { address }, references }));
+      await s.notify(note(`in${i}`));
+      expect(last().citedSent?.map((m) => m.senderWasRecipient)).toEqual(was);
+    }
+  });
+
+  test("names ours when there is no parent, and those beyond the nearest 21", async () => {
+    const { s, ids, sent } = await three();
+    const others = Array.from({ length: 30 }, (_, i) => `<o${i}@x>`);
+    s.setMail(
+      mail({
+        references: [...sent.map((m) => m.rfcMessageId), ...others],
+      }),
+    );
+    await s.notify(note());
+    expect(last().parent).toBeUndefined();
+    expect(sentAs(last())).toEqual([...ids].reverse());
+  });
+
+  test("adds nothing but its own id when it cites none", async () => {
+    const s = await setup({ onInbound: true });
+    await s.notify(note());
+    expect(Object.keys(last()).filter((k) => /cited|parent/.test(k))).toEqual(
+      [],
+    );
+    expect(last().mailId).toBe("<m1@example.com>");
+  });
+
+  test("a mail without an id has the one that our answer to it cites", async () => {
+    const s = await setup({ onInbound: true });
+    s.setMail(mail({ messageId: undefined }));
+    await s.notify(note());
+    const first = last();
+    expect(first.mailId).toMatch(/^<inbound-.+@convex-email\.invalid>$/);
+    await s.sendMessage({ inReplyTo: first.messageId });
+    const ours = (await s.messages()).at(-1);
+    expect(ours?.inReplyTo).toBe(first.mailId);
+  });
+
+  test("two mails are told to belong together however their ids are written", async () => {
+    const written = [
+      "<a-long-id@x.io>",
+      "a-long-id@x.io",
+      "<a-long-id@x.io",
+      "<a-long-\r\n\tid@x.io>",
+      "<a-long-id@x.io> (added by postmaster@relay.io)",
+      "a-long-id@x.io (Monday)",
+      "=?utf-8?Q?=3Ca-long-?=\r\n =?utf-8?Q?id=40x.io=3E?=",
+    ];
+    const s = await setup({ onInbound: true });
+    const through = {
+      ses: (headers: Record<string, string>) =>
+        parseMime(
+          new TextEncoder().encode(
+            [
+              ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+              "",
+              "hi",
+            ].join("\r\n"),
+          ).buffer as ArrayBuffer,
+        ),
+      resend: async (headers: Record<string, string>) => {
+        vi.stubGlobal("fetch", async () =>
+          Response.json({
+            from: "bob@example.com",
+            message_id: headers["Message-ID"] ?? "<q@x>",
+            headers,
+            text: "hi",
+          }),
+        );
+        try {
+          return await resendAdapter.fetchInbound(
+            { apiKey: "re_x" } as ResendCredentials,
+            note(),
+          );
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      },
+    };
+    let n = 0;
+    for (const read of Object.values(through)) {
+      for (const id of written) {
+        for (const name of ["Message-ID", "In-Reply-To", "References"]) {
+          n += 1;
+          // Else the second would be the same mail as the first.
+          s.setMail({
+            ...(await read({ From: "bob@example.com", [name]: id })),
+            subject: `${n}`,
+          });
+          await s.notify(note(`in${n}`));
+          const m = last();
+          expect(name === "Message-ID" ? [m.mailId] : m.citedIds).toEqual([
+            "<a-long-id@x.io>",
+          ]);
+          // An app that kept the headers reads the same from them.
+          const again = readMessageIds(m.headers);
+          expect(again.citedIds).toEqual(m.citedIds);
+          if (name === "Message-ID") expect(again.mailId).toBe(m.mailId);
+        }
+      }
+    }
+    expect(receivedInbound).toHaveLength(n);
+  });
+
+  test("ours is named for an id with a comment inside its brackets", async () => {
+    const s = await setup({ onInbound: true });
+    const id = await s.sendMessage();
+    const rfc = (await s.messages())[0]?.rfcMessageId as string;
+    s.setMail(mail({ references: [rfc.replace(">", " (Monday)>")] }));
+    await s.notify(note());
+    expect(last().citedIds).toEqual([rfc]);
+    expect(sentAs(last())).toEqual([id]);
+  });
+
+  test("another tenant's messages are never named", async () => {
+    const { s, ids, sent } = await three("A");
+    await s.sendMessage({ tenant: "B" });
+    await s.sendMessage();
+    const references = (await s.messages()).map((m) => m.rfcMessageId);
+    const cites = async (tenant: string | undefined, address: string) => {
+      s.setMail(
+        mail({ messageId: `<${tenant}@x>`, from: { address }, references }),
+      );
+      await s.notifyIn(tenant, note(`in-${tenant}`));
+      expect(last().citedIds).toEqual([...references].reverse());
+      return sentAs(last());
+    };
+    const all = (await s.messages()).map((m) => m._id as string);
+    expect(await cites("A", "bob@example.com")).toEqual([...ids].reverse());
+    expect(await cites("B", "bob@example.com")).toEqual([all[3]]);
+    expect(await cites("C", "bob@example.com")).toBeUndefined();
+    // From a stranger, so it takes no tenant over and is told of no tenant's.
+    expect(await cites(undefined, "eve@example.com")).toEqual([all[4]]);
+    expect(last().tenant).toBeUndefined();
+    expect(sent).toHaveLength(3);
+  });
+
+  test("mail that takes a tenant over is told of that one's alone", async () => {
+    const { s, ids } = await three("A");
+    await s.sendMessage({ tenant: "B" });
+    const all = (await s.messages()).map((m) => m.rfcMessageId);
+    s.setMail(mail({ references: [all[3], ...all.slice(0, 3)] as string[] }));
+    await s.notifyIn(undefined, note());
+    expect(last().tenantAdopted).toBe(true);
+    expect(sentAs(last())).toEqual([...ids].reverse());
+  });
+
+  test("a list that was cut is marked, on a retry too", async () => {
+    const s = await setup({ onInbound: true });
+    script.onInbound = () => ({ handled: false });
+    const ids = Array.from({ length: 51 }, (_, i) => `<r${i}@x>`);
+    s.setMail(mail({ references: ids }));
+    await s.notify(note());
+    const m = last();
+    expect(m.citedIds).toEqual(ids.slice(1).reverse());
+    expect([m.citedIdsCut, m.truncated]).toEqual([true, true]);
+    const [row] = await s.rows();
+    await s.t.action(s.email.inbound.retry, { id: row?._id } as never);
+    await s.drain();
+    expect(receivedInbound).toHaveLength(2);
+    expect(last()).toEqual(m);
+    // Something else that was cut says nothing about the ids.
+    s.setMail(mail({ messageId: "<m2@x>", subject: "x".repeat(3000) }));
+    await s.notify(note("in2"));
+    expect(last().truncated).toBe(true);
+    expect(last().citedIdsCut).toBeUndefined();
+  });
+
+  /** Stores `count` messages like `m`, in the component's own table. */
+  const storeLike = (
+    s: Awaited<ReturnType<typeof setup>>,
+    { _id, _creationTime, ...m }: Doc<"messages">,
+    ids: string[],
+  ) =>
+    s.inComponent(async (ctx) => {
+      const db = ctx.db as unknown as {
+        insert: (table: string, doc: object) => Promise<string>;
+      };
+      for (const rfcMessageId of ids) {
+        await db.insert("messages", { ...m, rfcMessageId });
+      }
+    });
+
+  test("as many as fit in the queue are named, and it says that some are missing", async () => {
+    const s = await setup({ onInbound: true, transactionLimits: true });
+    const tags = Object.fromEntries(
+      Array.from({ length: 50 }, (_, i) => [
+        `k${i}`.padEnd(64, "k"),
+        "v".repeat(256),
+      ]),
+    );
+    await s.sendMessage({ tags });
+    const [ours] = await s.messages();
+    if (!ours) throw new Error("not stored");
+    const ids = Array.from({ length: 49 }, (_, i) => `<o${i}@x>`);
+    await storeLike(s, ours, ids);
+    s.setMail(mail({ references: [...ids, ours.rfcMessageId] }));
+    await s.notify(note());
+    const m = last();
+    expect(m.parent).toEqual(m.citedSent?.[0]);
+    expect(m.parent?.messageId).toBe(ours._id);
+    expect(m.citedSent?.length).toBeGreaterThanOrEqual(3);
+    expect(m.citedSent?.length).toBeLessThan(50);
+    expect(m.citedSentCut).toBe(true);
+    expect(m.citedIds).toHaveLength(50);
+    expect(m.citedIdsCut).toBeUndefined();
+  });
+
+  test("when others' mail uses the room up, it says that some may be missing", async () => {
+    const s = await setup({ onInbound: true, transactionLimits: true });
+    const near = await s.sendMessage();
+    const far = await s.sendMessage();
+    const [a, b] = await s.messages();
+    const headers = Array.from({ length: 7 }, () => ({
+      name: "X-Big",
+      value: "x".repeat(8000),
+    }));
+    // Close to the most that a message can have.
+    s.setMail(
+      mail({
+        messageId: "<seed@x>",
+        headers,
+        to: Array.from({ length: 330 }, (_, i) => ({
+          address: `${"a".repeat(180)}${i}@example.com`,
+        })),
+      }),
+    );
+    await s.notify(note("seed"));
+    const seed = (await s.messages()).at(-1);
+    if (!seed || !a || !b) throw new Error("not stored");
+    const ids = Array.from({ length: 48 }, (_, i) => `<big${i}@x>`);
+    for (const id of ids) await storeLike(s, seed, [id, id]);
+    await storeLike(
+      s,
+      { ...seed, threadId: "t" },
+      Array.from({ length: 45 }, () => "<m1@example.com>"),
+    );
+    s.setMail(
+      mail({
+        references: [b.rfcMessageId, ...ids, a.rfcMessageId] as string[],
+      }),
+    );
+    await s.notify(note());
+    const taken = (await s.rows()).at(-1);
+    expect([taken?.state, taken?.failure]).toEqual(["handled", undefined]);
+    expect(sentAs(last())).toEqual([near]);
+    expect(last().parent?.messageId).toBe(near);
+    expect(last().citedSentCut).toBe(true);
+    expect(far).toBe(b._id);
+  }, 30_000);
+
+  test("thousands of ids and very long ones take linear time", async () => {
+    const s = await setup({ onInbound: true });
+    const id = await s.sendMessage();
+    const rfc = (await s.messages())[0]?.rfcMessageId as string;
+    const cited = `${"<r@x> ".repeat(20_000)}<${"a".repeat(100_000)}> ${rfc}`;
+    s.setFetch(async () =>
+      parseMime(
+        new TextEncoder().encode(
+          [
+            "From: bob@example.com",
+            `Message-ID: <${"m".repeat(100_000)}@x>`,
+            `In-Reply-To: ${cited}`,
+            `References: ${cited}`,
+            "",
+            "hi",
+          ].join("\r\n"),
+        ).buffer as ArrayBuffer,
+      ),
+    );
+    const start = vi.getRealSystemTime();
+    await s.notify(note());
+    expect(vi.getRealSystemTime() - start).toBeLessThan(3000);
+    const m = last();
+    expect(m.citedIds).toEqual([rfc, "<r@x>"]);
+    expect(m.citedIdsCut).toBe(true);
+    expect(m.mailId).toMatch(/@convex-email\.invalid>$/);
+    expect(sentAs(m)).toEqual([id]);
+  });
+});
+
 describe("account-level routes", () => {
   test("a reply with no route tenant adopts its parent's tenant", async () => {
     const s = await setup({ onInbound: true });
@@ -2800,6 +3135,165 @@ describe("one mail delivered more than once", () => {
     await s.t.action(s.email.inbound.retry, { id: row?._id as string });
   };
 
+  describe("mailKey", () => {
+    const keys = () => got().map((m) => m.mailKey);
+    const patch = (
+      s: Awaited<ReturnType<typeof setup>>,
+      id: string | undefined,
+      doc: Partial<Doc<"messages">>,
+    ) =>
+      s.inComponent((ctx) =>
+        (
+          ctx.db as unknown as {
+            patch: (id: string, doc: object) => Promise<void>;
+          }
+        ).patch(id as string, doc),
+      );
+
+    test("is the same for each delivery, whatever is stored by then", async () => {
+      const s = await received();
+      await s.deliver("ses1", A);
+      await s.t.mutation(s.email.purge.inbound, {
+        id: last().messageId,
+      });
+      await s.deliver("ses2", A);
+      await s.deliver("ses3", B);
+      const [key] = keys();
+      expect(key).toMatch(/^[0-9a-f]{64}$/);
+      expect(keys()).toEqual([key, key, key]);
+      // Apps store it, so it must not change with the version. If this fails,
+      // the mail that they know by then is new to them.
+      expect(key).toBe(
+        "69281665c2ef512c2ecf18ff46d08774137e4f6e8d1acb73a819922c403cc89a",
+      );
+    });
+
+    test("of another mail is another, and so is each without a Message-ID", async () => {
+      const s = await received();
+      for (const [i, over] of [
+        {},
+        { messageId: "<m2@example.com>" },
+        { text: "hi!" },
+        { subject: "Hello." },
+        { from: { address: "eve@x.io" } },
+        { messageId: undefined },
+        { messageId: undefined },
+      ].entries()) {
+        s.setMail(mail(over));
+        await s.deliver(`ses${i}`, A);
+      }
+      expect(new Set(keys()).size).toBe(7);
+    });
+
+    test("doesn't depend on how a server writes the Message-ID", async () => {
+      const s = await received();
+      for (const [i, messageId] of [
+        "<a b@x>",
+        "<a\tb@x>",
+        "<ab@x>",
+      ].entries()) {
+        s.setMail(mail({ messageId }));
+        await s.deliver(`ses${i}`, A);
+      }
+      expect(got()).toHaveLength(3);
+      expect(new Set(keys()).size).toBe(1);
+    });
+
+    test("is another in each tenant", async () => {
+      const s = await setup({ onInbound: true });
+      for (const tenant of [undefined, "", "A", "B"]) {
+        await s.notifyIn(tenant, note());
+      }
+      expect(new Set(keys()).size).toBe(4);
+    });
+
+    const bob = (...headers: string[]) =>
+      new TextEncoder().encode(
+        [
+          "From: bob@example.com",
+          "Message-ID: <m1@example.com>",
+          ...headers,
+          "",
+          "hi",
+          "",
+        ].join("\r\n"),
+      ).buffer as ArrayBuffer;
+    const many = Array.from({ length: 700 }, (_, i) => `a${i}@example.com`);
+    const filler = Array.from({ length: 210 }, (_, i) => `X-Filler-${i}: x`);
+
+    test.each<[string, string[], string[], string[]]>([
+      [
+        "a header over 8 KiB",
+        [`To: ${[...many, "eve@x.io"].join(", ")}`],
+        [`To: ${[...many, "carol@example.com"].join(", ")}`],
+        [`To: ${[...many, "carol@example.com"].join(",\r\n\t")}`],
+      ],
+      [
+        "a header behind too many others",
+        [...filler, "Precedence: bulk"],
+        [...filler, "Precedence: list"],
+        [...filler, "Precedence:\r\n list"],
+      ],
+      [
+        "more ids than are kept",
+        [`References: <a@x> ${"<r@x> ".repeat(60)}`],
+        [`References: <b@x> ${"<r@x> ".repeat(60)}`],
+        [`References: <b@x>\r\n ${"<r@x>\r\n ".repeat(59)}<r@x>`],
+      ],
+    ])("counts what is cut when the mail is stored: %s", async (_, ...ways) => {
+      const s = await received();
+      for (const [i, headers] of ways.entries()) {
+        s.setFetch(async () => await parseMime(bob(...headers)));
+        // Addresses of their own, so that each is told.
+        await s.deliver(`ses${i}`, `mx${i}@example.com`);
+        expect(last().truncated).toBe(true);
+      }
+      const [other, one, folded] = keys();
+      expect(one).not.toBe(other);
+      expect(folded).toBe(one);
+    });
+
+    test("is its own when the provider's answer wasn't whole", async () => {
+      const s = await received();
+      s.setMail(mail({ truncated: true }));
+      await s.deliver("ses1", A);
+      await s.deliver("ses2", B);
+      expect(last().copies).toEqual([got()[0]?.messageId]);
+      expect(new Set(keys()).size).toBe(2);
+    });
+
+    test("is its own where an earlier version didn't keep all that is compared", async () => {
+      const s = await received();
+      script.onInbound = () => ({ handled: false });
+      const file = (contentType: string) => ({
+        attachments: [
+          {
+            filename: "a",
+            contentType,
+            size: 1,
+            disposition: "attachment" as const,
+            content: new Uint8Array([1]).buffer as ArrayBuffer,
+          },
+        ],
+      });
+      for (const [i, type] of ["text/html", "text/plain"].entries()) {
+        s.setMail(mail(file(type)));
+        await s.deliver(`ses${i}`, A);
+      }
+      for (const m of await s.messages()) {
+        await patch(s, m._id, { contentHash: m.contentHash?.split(".")[0] });
+      }
+      for (const i of [0, 1, 0]) {
+        await retry(s, i);
+        await s.drain();
+      }
+      const [html, plain, ...old] = keys();
+      expect(new Set([html, plain, old[0], old[1]]).size).toBe(4);
+      // The same each time the message is handed over.
+      expect(old[2]).toBe(old[0]);
+    });
+  });
+
   describe("copies", () => {
     const copies = () => got().map((m) => m.copies);
     type Setup = Awaited<ReturnType<typeof received>>;
@@ -2941,6 +3435,24 @@ describe("one mail delivered more than once", () => {
       return { ...s, judged };
     };
 
+    // Whatever a test here hands over: `mailKey` says what `copies` does.
+    afterEach(() => {
+      const told = got();
+      for (const [i, later] of told.entries()) {
+        for (const earlier of told.slice(0, i)) {
+          // A retry hands the same one over again.
+          if (earlier.messageId === later.messageId) continue;
+          const pair = `${earlier.messageId} and ${later.messageId}`;
+          const isCopy = later.copies?.includes(earlier.messageId) ?? false;
+          const judgedAlike =
+            JSON.stringify(earlier.verdicts) === JSON.stringify(later.verdicts);
+          if (isCopy || judgedAlike) {
+            expect(earlier.mailKey === later.mailKey, pair).toBe(isCopy);
+          }
+        }
+      }
+    });
+
     test.each<[string, Verdicts | undefined, Verdicts]>([
       ["DMARC failed", { ...PASS, dmarc: "fail" }, PASS],
       ["no DMARC result", { spf: "pass", dkim: "pass" }, PASS],
@@ -2959,6 +3471,8 @@ describe("one mail delivered more than once", () => {
       expect(last().verdicts).toEqual(genuine);
       // What the app did with the forged one is no reason to skip this one.
       expect(last()).not.toHaveProperty("copies");
+      // But word for word it is this mail: the verdicts tell them apart.
+      expect(last().mailKey).toBe(got()[0]?.mailKey);
       expect((await s.rows())[1]?.appNote).toBe(
         "Message-ID reused by a different message",
       );
@@ -3143,6 +3657,9 @@ describe("one mail delivered more than once", () => {
         await s.judged(`ses${i}`, PASS, A);
       }
       expect(got()).toHaveLength(count);
+      await s.judged("ses3", PASS, B);
+      expect(last().copies).toEqual([got()[count - 1]?.messageId]);
+      expect(new Set(got().map((m) => m.mailKey)).size).toBe(count);
     });
 
     test("the order of two headers of one name still counts", async () => {
@@ -3506,6 +4023,9 @@ describe("one mail delivered more than once", () => {
       await s.judged("ses5", PASS, A);
       expect(deliveredTo()).toEqual([[A], [A], [B], [A]]);
       expect(last()).not.toHaveProperty("copies");
+      // Where `copies` can't say it any more, the key does.
+      expect(last().mailKey).toBe(got()[1]?.mailKey);
+      receivedInbound.length = 0;
     });
   });
 

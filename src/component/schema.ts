@@ -127,14 +127,20 @@ export default defineSchema({
       v.object({ from: vAddr, to: v.array(vAddr), cc: v.array(vAddr) }),
     ),
     /**
-     * Inbound only: SHA-256 over subject, bodies and attachments; from 0.3.0
-     * on, with attachments, a dot and one over their types.
+     * Inbound only: SHA-256 over subject, bodies and attachments. From 0.3.0
+     * on, two more follow, with dots between them: over the attachments' types,
+     * and over the headers that are compared. Either can be empty.
      */
     contentHash: v.optional(v.string()),
     /** Inbound only: the stored text was derived from the HTML (set only when true). */
     textFromHtml: v.optional(v.literal(true)),
     /** Inbound only: a field was cut to fit the bounds (set only when true). */
     truncated: v.optional(v.boolean()),
+    /**
+     * Inbound only: ids it cites were left out of `inReplyTo` or `references`
+     * (set only when true, never before 0.3.0).
+     */
+    citedIdsCut: v.optional(v.literal(true)),
     /**
      * Inbound only: the header block isn't written as the standard says, or a
      * `From` didn't fit whole (set only when true, never before 0.3.0).

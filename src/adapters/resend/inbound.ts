@@ -2,7 +2,7 @@ import { parseAddressList } from "../../shared/address.js";
 import { toVerdict } from "../../shared/authResults.js";
 import { addressesFromHeaders } from "../../shared/mime.js";
 import { discardBody, readCapped } from "../../shared/readCapped.js";
-import { messageIds } from "../../shared/threading.js";
+import { decodedHeader, idsInHeader } from "../../shared/threading.js";
 import type {
   Addr,
   InboundNotification,
@@ -222,13 +222,13 @@ export async function fetchResendInbound(
   const headers = normalizeHeaders(full.headers);
   // Message-IDs keep their angle brackets, as stored for every other source
   // (the pipeline normalises them again, so a bare id still matches).
-  const messageId = (
-    str(full.message_id) ||
-    headerValue(headers, "Message-ID") ||
-    ""
+  const messageId = decodedHeader(
+    str(full.message_id) || headerValue(headers, "Message-ID") || "",
   ).trim();
-  const inReplyTo = (headerValue(headers, "In-Reply-To") ?? "").trim();
-  const references = messageIds(headerValue(headers, "References") ?? "");
+  const inReplyTo = decodedHeader(
+    headerValue(headers, "In-Reply-To") ?? "",
+  ).trim();
+  const references = idsInHeader(headerValue(headers, "References") ?? "");
   const bare =
     addrs(full.from)[0] ?? (n.from ? { address: n.from } : undefined);
   const name = bare && displayName(headerValue(headers, "From"), bare);

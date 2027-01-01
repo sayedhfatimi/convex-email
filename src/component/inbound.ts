@@ -4,15 +4,31 @@ import {
   Workpool,
 } from "@convex-dev/workpool";
 import type { FunctionReference } from "convex/server";
-import { ConvexError, v } from "convex/values";
+import { ConvexError, getConvexSize, v } from "convex/values";
 import { getAdapter } from "../adapters/index.js";
 import { normalizeAddress } from "../shared/address.js";
 import { parseAuthenticationResults } from "../shared/authResults.js";
 import { mergePages, readPage } from "../shared/creationOrder.js";
 import { htmlToText } from "../shared/htmlToText.js";
+import {
+  idsForApp,
+  MAX_HEADER_VALUE,
+  MAX_ID,
+  mayBeCut,
+  nearestFirst,
+  plainId,
+  readIds,
+  withoutSpace,
+} from "../shared/mailIds.js";
 import { parseMime } from "../shared/mime.js";
 import { sanitizeInboundHtml } from "../shared/sanitize.js";
-import { bracketed, messageIds, ownMessageId } from "../shared/threading.js";
+import {
+  bracketed,
+  decodedHeader,
+  idsInHeader,
+  messageIds,
+  ownMessageId,
+} from "../shared/threading.js";
 import type {
   Addr,
   InboundForApp,
@@ -54,8 +70,7 @@ const BODY_INLINE_LIMIT = 256 * 1024;
 const MAX_DERIVED_TEXT = 1024 * 1024;
 /** Never parse more HTML than this for derived text (UTF-16 units, then bytes). */
 const MAX_DERIVED_HTML = 2 * 1024 * 1024;
-/** A pathological header must not push the message row past 1 MiB. */
-const MAX_HEADER_VALUE = 8 * 1024;
+/** Nor may pathological headers push the message row past 1 MiB. */
 const MAX_HEADERS = 200;
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_SUBJECT = 2000;
@@ -90,10 +105,11 @@ const MAX_NAMED_COPIES = 50;
 const MAX_NAMED_COPIES_BYTES = 4 * 1024 * 1024;
 /** Our own messages read for one Message-ID (more than one only by mistake). */
 const MAX_OWN = 50;
-const MAX_REFERENCES = 50;
-/** Kept of `In-Reply-To`, which has one as a rule. */
-const MAX_ANSWERED = 10;
-const MAX_ID = 512;
+/**
+ * What `citedSent` may hold, in bytes: the queue keeps all that `onInbound` gets
+ * in one document, which can have 1 MiB, and tags alone can have 16 KB.
+ */
+const MAX_CITED_SENT_BYTES = 64 * 1024;
 /** Waits before the scheduled fetch re-attempts: 30 s, 2 min, 10 min. */
 const FETCH_RETRY_MS = [30_000, 120_000, 600_000];
 const REUSED_NOTE = "Message-ID reused by a different message";
@@ -111,8 +127,6 @@ const truncate = (s: string, max: number) =>
 
 /** Runs of white space as one space: a server may fold a header anywhere in one. */
 const unfolded = (s: string) => s.replace(/[ \t\r\n]+/g, " ").trim();
-
-const withoutSpace = (s: string) => s.replace(/\s+/g, "");
 
 /**
  * Whether Convex refused a mutation for now only: others kept changing what it
@@ -169,21 +183,6 @@ function bound(parsed: ParsedInbound) {
     }
     return out;
   };
-  // Every msg-id is kept in `<…>` form, whatever the adapter (or raw MIME)
-  // handed over, so a bare id from one source still matches another's.
-  const id = (s: string | undefined) => {
-    if (s === undefined) return undefined;
-    if (bytes(s) > MAX_ID + 2) {
-      truncated = true;
-      return undefined;
-    }
-    const out = bracketed(s);
-    if (bytes(out) > MAX_ID) {
-      truncated = true;
-      return undefined;
-    }
-    return out;
-  };
   const headers: { name: string; value: string }[] = [];
   let headerBytes = 0;
   for (const h of parsed.headers) {
@@ -200,12 +199,6 @@ function bound(parsed: ParsedInbound) {
     headers.push({ name: h.name, value });
     headerBytes += size;
   }
-  // Only the last (nearest) references are kept; the rest are never read.
-  const nearest = (ids: string[], max: number) => {
-    if (ids.length > max) truncated = true;
-    return ids.slice(-max).flatMap((r) => id(r) ?? []);
-  };
-  const refs = nearest(parsed.references, MAX_REFERENCES);
   if (parsed.attachments.length > MAX_ATTACHMENTS) truncated = true;
   if (parsed.truncated) truncated = true;
   const attachments = parsed.attachments.slice(0, MAX_ATTACHMENTS).map((a) => ({
@@ -226,26 +219,15 @@ function bound(parsed: ParsedInbound) {
   const cc = list(parsed.cc);
   const replyTo = list(parsed.replyTo);
   const subject = cut(parsed.subject, MAX_SUBJECT);
-  const rfcMessageId = id(ownMessageId(parsed.messageId ?? ""));
-  // `<id> from Bob <bob@x.io>` names a person too. That is no id, unless the
-  // header says nothing else: then it only looks like an address.
   const people = [parsed.from, ...parsed.to, ...parsed.cc, ...parsed.replyTo];
-  const named = new Set(people.map((a) => `<${normalizeAddress(a.address)}>`));
-  const isId = (x: string) =>
-    !named.has(x.toLowerCase()) || x === bracketed(parsed.inReplyTo ?? "");
-  const answered = nearest(
-    messageIds(parsed.inReplyTo ?? "").filter(isId),
-    MAX_ANSWERED,
-  );
-  const inReplyTo = answered.length > 0 ? answered.join(" ") : undefined;
+  const { cut: idsCut, ...ids } = readIds({ ...parsed, people });
+  if (idsCut) truncated = true;
   // `truncated` is read last: every cut above has been counted by now.
   return {
     attachments,
     truncated,
     malformedHeaders: parsed.malformedHeaders === true || hidesFrom,
-    rfcMessageId,
-    inReplyTo,
-    references: refs,
+    ...ids,
     from,
     to,
     cc,
@@ -288,12 +270,21 @@ const sha256 = async (x: unknown) =>
   hex(await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify(x))));
 
 /**
- * SHA-256 over subject (unfolded, as servers fold it each in their own way),
- * bodies and each attachment's name, size and bytes. With attachments, a dot
- * and a second one follow, over their types and how they are shown: apart,
- * because messages stored before 0.3.0 have only the first.
+ * Up to three hashes (SHA-256) with a dot between them:
+ *
+ * 1. over the subject (unfolded, as servers fold it each in their own way), the
+ *    bodies and each attachment's name, size and bytes;
+ * 2. over the attachments' types and how they are shown, if there are any;
+ * 3. over all else that `comparison` goes by, for `mailKey`. It is taken before
+ *    anything is cut to be stored, and left out when the provider's answer was
+ *    itself not whole.
+ *
+ * They are apart because messages stored before 0.3.0 have only the first.
  */
-async function contentHash(p: ParsedInbound): Promise<string> {
+async function contentHash(
+  p: ParsedInbound,
+  stored: Pick<Doc<"messages">, "truncated" | "malformedHeaders">,
+): Promise<string> {
   const parts = await Promise.all(
     p.attachments.map(
       async (a) =>
@@ -310,15 +301,25 @@ async function contentHash(p: ParsedInbound): Promise<string> {
     p.html ?? null,
     parts,
   ]);
-  if (p.attachments.length === 0) return said;
-  const shown = await sha256(
-    p.attachments.map((a) => [
-      a.contentType,
-      a.contentId ?? null,
-      a.disposition,
-    ]),
-  );
-  return `${said}.${shown}`;
+  const shown =
+    p.attachments.length === 0
+      ? ""
+      : await sha256(
+          p.attachments.map((a) => [
+            a.contentType,
+            a.contentId ?? null,
+            a.disposition,
+          ]),
+        );
+  const counted = p.truncated
+    ? ""
+    : await sha256(
+        whatCounts(
+          { ...p, ...stored, replyTo: p.replyTo.map((a) => a.address) },
+          () => false,
+        ),
+      );
+  return [said, shown, counted].join(".");
 }
 
 /**
@@ -568,7 +569,6 @@ export const process = internalAction({
         verdicts = { ...verdicts, ...scans };
         verdictsSource ??= "provider";
       }
-      const hash = await contentHash(parsed);
       const b = bound(parsed);
 
       let html: string | undefined;
@@ -599,6 +599,12 @@ export const process = internalAction({
         }
       }
 
+      const truncated = b.truncated || derivedCut;
+      const hash = await contentHash(parsed, {
+        truncated,
+        malformedHeaders: b.malformedHeaders ? true : undefined,
+      });
+
       const store = async (data: BlobPart, type: string) => {
         const id = await ctx.storage.store(new Blob([data], { type }));
         storedIds.push(id);
@@ -626,6 +632,7 @@ export const process = internalAction({
         rfcMessageId: b.rfcMessageId,
         inReplyTo: b.inReplyTo,
         references: b.references,
+        ...(b.citedIdsCut ? { citedIdsCut: true as const } : {}),
         from: b.from,
         to: b.to,
         cc: b.cc,
@@ -633,7 +640,7 @@ export const process = internalAction({
         subject: b.subject,
         headers: b.headers,
         contentHash: hash,
-        truncated: b.truncated || derivedCut,
+        truncated,
         ...(b.malformedHeaders ? { malformedHeaders: true as const } : {}),
         ...(textFromHtml ? { textFromHtml: true as const } : {}),
         textStorageId,
@@ -708,17 +715,13 @@ export const processed = internalMutation({
   },
 });
 
-/**
- * Nearest first: In-Reply-To, then References, each from the last. Each in the
- * ways it can be stored: as it is written, and without the white space in it.
- */
+/** The ways an id can be stored: as it is written, and without white space. */
+const formsOf = (id: string) => [...new Set([id, withoutSpace(id)])];
+
+/** Nearest first: In-Reply-To, then References, each from the last. */
 const candidateIds = (inReplyTo: string | undefined, references: string[]) => {
-  const ids = [
-    ...messageIds(inReplyTo ?? "").reverse(),
-    ...[...references].reverse(),
-  ];
-  const nearest = [...new Set(ids)].slice(0, MAX_THREAD_CANDIDATES);
-  return nearest.map((id) => [...new Set([id, withoutSpace(id)])]);
+  const nearest = nearestFirst(inReplyTo, references);
+  return nearest.slice(0, MAX_THREAD_CANDIDATES).map(formsOf);
 };
 
 /**
@@ -794,24 +797,44 @@ async function findThread(
 }
 
 /**
- * The nearest of OUR messages the mail cites that sits in `threadId`, the
- * thread the mail was filed under. A citation of our message in another
- * thread is never a parent, so `parent` and `threadId` can't disagree.
+ * Our messages among those the mail cites, nearest first, and the `parent`: the
+ * nearest of them that sits in the thread the mail was filed under. A citation
+ * of our message in another thread is never a parent, so `parent` and
+ * `threadId` can't disagree. `cut`: the room was used up, so some may be
+ * missing.
  */
-async function findParent(
+async function findSent(
   ctx: Pick<MutationCtx, "db">,
-  tenant: string | undefined,
-  threadId: string,
-  inReplyTo: string | undefined,
-  references: string[],
+  { tenant, threadId, inReplyTo, references }: Doc<"messages">,
   room: Room,
-): Promise<Doc<"messages"> | null> {
-  for (const forms of candidateIds(inReplyTo, references)) {
-    const own = await ownAmong(room, forms, (id) => sameId(ctx, tenant, id));
-    const match = own.find((m) => m.threadId === threadId);
-    if (match) return match;
+): Promise<{
+  parent?: Doc<"messages">;
+  sent: Doc<"messages">[];
+  cut: boolean;
+}> {
+  const ids = nearestFirst(inReplyTo, references);
+  const ownUnder = async (forms: string[]) =>
+    await ownAmong(room, forms, (form) => sameId(ctx, tenant, form));
+  const sent: Doc<"messages">[][] = [];
+  let parent: Doc<"messages"> | undefined;
+  for (const id of ids) {
+    const own = await ownUnder(formsOf(id));
+    if (sent.length < MAX_THREAD_CANDIDATES) {
+      parent ??= own.find((m) => m.threadId === threadId);
+    }
+    sent.push(own);
   }
-  return null;
+  // The app gets each id in its plain form, so it is told of a message with
+  // that one too. After the others, so that it takes no room from the parent.
+  for (const [i, id] of ids.entries()) {
+    const plain = plainId(id);
+    if (!formsOf(id).includes(plain)) {
+      sent[i]?.push(...(await ownUnder([plain])));
+    }
+  }
+  const each = new Map(sent.flat().map((m) => [m._id, m]));
+  const cut = ids.length > 0 && room.isUsedUp;
+  return { parent, sent: [...each.values()], cut };
 }
 
 /**
@@ -884,12 +907,11 @@ const ID_HEADERS = new Set(["in-reply-to", "references"]);
  * the time, which Resend writes in a form of its own. Null for a cut one where
  * what was read from it says more: where it ends depends on its folding.
  */
-function whatIsWritten(name: string, value: string) {
+function whatIsWritten(name: string, value: string, isCut: boolean) {
   const hasIds = ID_HEADERS.has(name);
   if (hasIds || ADDRESS_HEADERS.has(name)) {
-    // A cut ends at most 3 bytes short: it never splits a character.
-    if (bytes(value) > MAX_HEADER_VALUE - 4) return null;
-    return hasIds ? messageIds(value).map(withoutSpace) : withoutSpace(value);
+    if (isCut) return null;
+    return hasIds ? idsInHeader(value).map(withoutSpace) : withoutSpace(value);
   }
   const text = unfolded(value);
   const time =
@@ -902,14 +924,17 @@ function whatIsWritten(name: string, value: string) {
  * compared headers, name by name, and what was read from them, because a long
  * header is cut in `headers`. Servers fold headers, and put them in order, each
  * in their own way, so neither counts; the order of two headers of one name
- * does.
+ * does. `isCut` tells whether a header may have been cut.
  */
-function whatCounts(mail: Mail): string {
+function whatCounts(
+  mail: Omit<Mail, "tenant" | "rfcMessageId" | "contentHash" | "verdicts">,
+  isCut = mayBeCut,
+): string {
   const written = new Map<string, ReturnType<typeof whatIsWritten>[]>();
   for (const { name, value } of mail.headers) {
     const key = name.toLowerCase();
     const values = written.get(key) ?? [];
-    values.push(whatIsWritten(key, value));
+    values.push(whatIsWritten(key, value, isCut(value)));
     written.set(key, values);
   }
   const people = (xs: Addr[]) =>
@@ -979,8 +1004,30 @@ function comparison(mail: Mail) {
 }
 
 /**
+ * One string for each mail, over all that `comparison` goes by but the verdicts:
+ * for an app that keeps a record for each. Apps store it, so a change to what it
+ * is made from makes the mail that they know new to them.
+ *
+ * A message whose `contentHash` lacks the last part isn't known to be the same
+ * mail as another, so it has a key of its own.
+ */
+async function keyOf(
+  message: Doc<"messages">,
+  mailId: string | undefined,
+): Promise<string> {
+  const content = message.contentHash ?? "";
+  return await sha256([
+    message.tenant ?? null,
+    mailId ?? null,
+    content,
+    content.split(".")[2] ? null : message._id,
+  ]);
+}
+
+/**
  * The latest messages stored under `mail`'s Message-ID, then under its other
- * form: versions before 0.3.0 left a comment behind the id in it.
+ * forms: versions before 0.3.0 left a comment behind the id in it, and encoded
+ * words as they were.
  */
 async function* withItsId(
   ctx: Pick<MutationCtx, "db">,
@@ -991,7 +1038,11 @@ async function* withItsId(
   const written =
     mail.headers.find((h) => h.name.toLowerCase() === "message-id")?.value ??
     "";
-  const forms = [bracketed(ownMessageId(written)), bracketed(written)];
+  const forms = [
+    bracketed(ownMessageId(decodedHeader(written))),
+    bracketed(ownMessageId(written)),
+    bracketed(written),
+  ];
   if (forms.includes(mail.rfcMessageId)) {
     for (const form of forms) if (form) ids.add(form);
   }
@@ -1093,19 +1144,27 @@ async function buildForApp(
     .query("attachments")
     .withIndex("by_message", (q) => q.eq("messageId", message._id))
     .collect();
-  const outbound = await findParent(
-    ctx,
-    message.tenant,
-    message.threadId,
-    message.inReplyTo,
-    message.references,
-    room,
-  );
   const addrs = addressesOf(message);
-  const recipients = outbound
-    ? [...outbound.to, ...outbound.cc, ...outbound.bcc].map(normalizeAddress)
-    : [];
+  const sender = normalizeAddress(addrs.from.address);
+  const toldOf = (m: Doc<"messages">) => ({
+    messageId: m._id,
+    threadId: m.threadId,
+    tags: m.tags,
+    senderWasRecipient: [...m.to, ...m.cc, ...m.bcc].some(
+      (a) => normalizeAddress(a) === sender,
+    ),
+  });
+  const { parent, sent, cut } = await findSent(ctx, message, room);
+  const citedSent: ReturnType<typeof toldOf>[] = [];
+  let sentBytes = 0;
+  for (const m of sent) {
+    const told = toldOf(m);
+    sentBytes += getConvexSize(told);
+    if (sentBytes > MAX_CITED_SENT_BYTES) break;
+    citedSent.push(told);
+  }
   const delivered = deliveredTo(row);
+  const ids = idsForApp(message);
   return {
     messageId: message._id,
     ...(message.tenant === undefined ? {} : { tenant: message.tenant }),
@@ -1131,17 +1190,12 @@ async function buildForApp(
     ...(message.truncated ? { truncated: true } : {}),
     ...(message.malformedHeaders ? { malformedHeaders: true as const } : {}),
     ...(message.tenantAdopted ? { tenantAdopted: true as const } : {}),
-    ...(outbound
-      ? {
-          parent: {
-            messageId: outbound._id,
-            threadId: outbound.threadId,
-            tags: outbound.tags,
-            senderWasRecipient: recipients.includes(
-              normalizeAddress(addrs.from.address),
-            ),
-          },
-        }
+    ...(parent ? { parent: toldOf(parent) } : {}),
+    ...ids,
+    mailKey: await keyOf(message, ids.mailId),
+    ...(citedSent.length > 0 ? { citedSent } : {}),
+    ...(cut || citedSent.length < sent.length
+      ? { citedSentCut: true as const }
       : {}),
     headers: message.headers,
   };
@@ -1242,6 +1296,7 @@ export const commit = internalMutation({
     rfcMessageId: v.optional(v.string()),
     inReplyTo: v.optional(v.string()),
     references: v.array(v.string()),
+    citedIdsCut: v.optional(v.literal(true)),
     from: vAddr,
     to: v.array(vAddr),
     cc: v.array(vAddr),
@@ -1378,6 +1433,7 @@ export const commit = internalMutation({
       rfcMessageId,
       inReplyTo: args.inReplyTo,
       references: args.references,
+      ...(args.citedIdsCut ? { citedIdsCut: true as const } : {}),
       threadId,
       status: "received",
       tags: {},
