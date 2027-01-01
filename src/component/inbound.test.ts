@@ -2504,14 +2504,48 @@ describe("what a mail answers", () => {
   test("names ours when there is no parent, and those beyond the nearest 21", async () => {
     const { s, ids, sent } = await three();
     const others = Array.from({ length: 30 }, (_, i) => `<o${i}@x>`);
-    s.setMail(
-      mail({
-        references: [...sent.map((m) => m.rfcMessageId), ...others],
-      }),
-    );
+    const ours = sent.map((m) => m.rfcMessageId);
+    s.setMail(mail({ references: ["<root@x>", ...ours, ...others] }));
     await s.notify(note());
     expect(last().parent).toBeUndefined();
     expect(sentAs(last())).toEqual([...ids].reverse());
+  });
+
+  test.each([5, 21, 30, 80])(
+    "the first id of a thread is looked up however long it is (%i more)",
+    async (count) => {
+      const s = await setup({ onInbound: true });
+      await s.sendMessage({ tenant: "acme" });
+      const [ours] = await s.messages();
+      const id = "<the-provider-chose-it@example.com>";
+      // So the thread has another name than the id that the mail cites.
+      await s.inComponent((ctx) =>
+        (
+          ctx.db as unknown as {
+            patch: (id: string, doc: object) => Promise<void>;
+          }
+        ).patch(String(ours?._id), { rfcMessageId: id }),
+      );
+      const others = Array.from({ length: count }, (_, i) => `<r${i}@x>`);
+      s.setMail(mail({ references: [id, ...others] }));
+      await s.notify(note());
+      expect(last()).toMatchObject({
+        threadId: ours?.threadId,
+        parent: { messageId: ours?._id },
+        tenant: "acme",
+        tenantAdopted: true,
+      });
+    },
+  );
+
+  test("one nearer than the first counts before it", async () => {
+    const { s, sent } = await three();
+    const [first, second, third] = sent.map((m) => m.rfcMessageId);
+    const others = Array.from({ length: 30 }, (_, i) => `<o${i}@x>`);
+    const references = [first, second, ...others, third] as string[];
+    s.setMail(mail({ references }));
+    await s.notify(note());
+    expect(last().threadId).toBe(sent[2]?.threadId);
   });
 
   test("adds nothing but its own id when it cites none", async () => {
