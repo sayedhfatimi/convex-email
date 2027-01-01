@@ -62,6 +62,7 @@ import {
   internalMutation,
   internalQuery,
   type MutationCtx,
+  type QueryCtx,
   query,
 } from "./_generated/server.js";
 import { findCited, isProved, Room, sameId, within } from "./byMessageId.js";
@@ -940,6 +941,29 @@ export const processed = internalMutation({
 type LostRun = { inboundId: Id<"inbound">; workId?: WorkId };
 
 /**
+ * Which of these runs are over. Workpool refuses all when one id is none of its
+ * own, as after an import into another deployment: each is then asked about by
+ * itself, and one that it refuses is a run that will never be heard of.
+ */
+async function areOver(ctx: QueryCtx, ids: WorkId[]): Promise<boolean[]> {
+  try {
+    const runs = await callbacks.statusBatch(ctx, ids);
+    return runs.map((run) => run.state === "finished");
+  } catch {
+    const over: boolean[] = [];
+    for (const id of ids) {
+      over.push(
+        await callbacks.status(ctx, id).then(
+          (run) => run.state === "finished",
+          () => true,
+        ),
+      );
+    }
+    return over;
+  }
+}
+
+/**
  * The runs that are over though their mail still waits for them, of a part of
  * the mails in one state: those that came after `after`, oldest first. It asks
  * Workpool, and never the clock, so a mail that waits behind a long backlog or
@@ -985,11 +1009,11 @@ export const lostRuns = internalQuery({
         lost.push({ inboundId: row._id });
       }
     }
-    const runs = await callbacks.statusBatch(
+    const isOver = await areOver(
       ctx,
       asked.map((run) => run.workId),
     );
-    lost.push(...asked.filter((_, i) => runs[i]?.state === "finished"));
+    lost.push(...asked.filter((_, i) => isOver[i]));
     return { lost, ...(next === undefined ? {} : { next }) };
   },
 });
