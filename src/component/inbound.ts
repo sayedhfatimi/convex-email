@@ -70,6 +70,8 @@ const BODY_INLINE_LIMIT = 256 * 1024;
 const MAX_DERIVED_TEXT = 1024 * 1024;
 /** Never parse more HTML than this for derived text (UTF-16 units, then bytes). */
 const MAX_DERIVED_HTML = 2 * 1024 * 1024;
+/** And to this many when the HTML took more memory or time than there is. */
+const MAX_DERIVED_HTML_LATER = 256 * 1024;
 /** Nor may pathological headers push the message row past 1 MiB. */
 const MAX_HEADERS = 200;
 const MAX_HEADER_BYTES = 64 * 1024;
@@ -317,12 +319,13 @@ async function contentHash(p: ParsedInbound): Promise<string> {
 /**
  * Queue `process` for a row. A provider fetch first takes a slot from that
  * provider's budget, no earlier than `wait`, and is queued to start at it:
- * deferred, never dropped, and not counted as an attempt.
+ * deferred, never dropped, and not counted as an attempt. `withoutHtml`: see
+ * `process`.
  */
 async function enqueueProcess(
   ctx: MutationCtx,
   row: Pick<Doc<"inbound">, "_id" | "provider">,
-  wait?: number,
+  { wait, withoutHtml }: { wait?: number; withoutHtml?: true } = {},
 ): Promise<unknown> {
   let runAfter = wait;
   if (row.provider !== "raw") {
@@ -342,10 +345,10 @@ async function enqueueProcess(
   return await callbacks.enqueueAction(
     ctx,
     internal.inbound.process,
-    { inboundId: row._id },
+    { inboundId: row._id, withoutHtml },
     {
       onComplete: internal.inbound.processed,
-      context: { inboundId: row._id },
+      context: { inboundId: row._id, withoutHtml },
       ...(runAfter === undefined ? {} : { runAfter }),
     },
   );
@@ -497,12 +500,57 @@ type Stored = {
 };
 
 /**
+ * The bodies to store: the HTML cleaned, and the text, made from the HTML when
+ * the mail has none that shows. `cut`: not all that the mail said is there.
+ */
+function readBodies(parsed: ParsedInbound, withoutHtml: boolean) {
+  const raw = parsed.html;
+  let html: string | undefined;
+  let hasRemoteImages = false;
+  let cut = false;
+  if (raw !== undefined) {
+    try {
+      if (withoutHtml) cut = true;
+      else ({ html, hasRemoteImages } = sanitizeInboundHtml(raw));
+    } catch {
+      // Never as it came, and no reason to keep the mail from the app.
+      cut = true;
+    }
+  }
+  // HTML-only mail (no text part, or one that shows nothing) gets its text from the
+  // RAW html: the sanitiser keeps the text of tags it drops (title) and
+  // strips the styles that hide a preheader. Plain text is never rendered.
+  let text = parsed.text;
+  let textFromHtml = false;
+  if (raw !== undefined && (text === undefined || !showsText(text))) {
+    const max = withoutHtml ? MAX_DERIVED_HTML_LATER : MAX_DERIVED_HTML;
+    const source = raw.length > max ? cutBytes(raw.slice(0, max), max) : raw;
+    const derived = htmlToText(source);
+    if (showsText(derived)) {
+      text = cutBytes(derived, MAX_DERIVED_TEXT);
+      if (source.length !== raw.length || text.length !== derived.length) {
+        cut = true;
+      }
+      textFromHtml = true;
+    }
+  }
+  return { html, hasRemoteImages, text, textFromHtml, cut };
+}
+
+/**
  * Fetch (or read) and parse the message, clean and store its parts, then hand
  * it to `commit`. Any failure is recorded on the row, never thrown away.
+ *
+ * A run that takes more memory or time than a function has can record nothing:
+ * it just ends. What takes the most is cleaning HTML, so there is one more run
+ * then, `withoutHtml`, that leaves the HTML out and marks the mail `truncated`.
  */
 export const process = internalAction({
-  args: { inboundId: v.id("inbound") },
-  handler: async (ctx, { inboundId }): Promise<null> => {
+  args: {
+    inboundId: v.id("inbound"),
+    withoutHtml: v.optional(v.literal(true)),
+  },
+  handler: async (ctx, { inboundId, withoutHtml }): Promise<null> => {
     const loaded = await ctx.runQuery(internal.inbound.load, { inboundId });
     if (loaded?.row.state !== "received") return null;
     const { row, config } = loaded;
@@ -564,33 +612,10 @@ export const process = internalAction({
       const hash = await contentHash(parsed);
       const b = bound(parsed);
 
-      let html: string | undefined;
-      let hasRemoteImages = false;
-      if (parsed.html !== undefined) {
-        const clean = sanitizeInboundHtml(parsed.html);
-        html = clean.html;
-        hasRemoteImages = clean.hasRemoteImages;
-      }
-      // HTML-only mail (no text part, or one that shows nothing) gets its text from the
-      // RAW html: the sanitiser keeps the text of tags it drops (title) and
-      // strips the styles that hide a preheader. Plain text is never rendered.
-      let text = parsed.text;
-      let textFromHtml = false;
-      let derivedCut = false;
-      const raw = parsed.html;
-      if (raw !== undefined && (text === undefined || !showsText(text))) {
-        const source =
-          raw.length > MAX_DERIVED_HTML
-            ? cutBytes(raw.slice(0, MAX_DERIVED_HTML), MAX_DERIVED_HTML)
-            : raw;
-        const derived = htmlToText(source);
-        if (showsText(derived)) {
-          text = cutBytes(derived, MAX_DERIVED_TEXT);
-          derivedCut =
-            source.length !== raw.length || text.length !== derived.length;
-          textFromHtml = true;
-        }
-      }
+      const { html, hasRemoteImages, text, textFromHtml, cut } = readBodies(
+        parsed,
+        withoutHtml === true,
+      );
 
       const store = async (data: BlobPart, type: string) => {
         const id = await ctx.storage.store(new Blob([data], { type }));
@@ -627,7 +652,7 @@ export const process = internalAction({
         subject: b.subject,
         headers: b.headers,
         contentHash: hash,
-        truncated: b.truncated || derivedCut,
+        truncated: b.truncated || cut,
         ...(b.malformedHeaders ? { malformedHeaders: true as const } : {}),
         ...(textFromHtml ? { textFromHtml: true as const } : {}),
         textStorageId,
@@ -645,20 +670,27 @@ export const process = internalAction({
       const failure = truncate(cleanError(errorText(e), secrets), MAX_FAILURE);
       // A provider fetch may fail for a moment only, and so may storing the
       // mail: try again on a schedule.
-      await ctx.runMutation(
-        fetching || isForNow(e)
-          ? internal.inbound.fetchFailed
-          : internal.inbound.fail,
-        { inboundId, failure },
-      );
+      if (fetching || isForNow(e)) {
+        await ctx.runMutation(internal.inbound.fetchFailed, {
+          inboundId,
+          failure,
+          withoutHtml,
+        });
+      } else {
+        await ctx.runMutation(internal.inbound.fail, { inboundId, failure });
+      }
     }
     return null;
   },
 });
 
 export const fetchFailed = internalMutation({
-  args: { inboundId: v.id("inbound"), failure: v.string() },
-  handler: async (ctx, { inboundId, failure }): Promise<null> => {
+  args: {
+    inboundId: v.id("inbound"),
+    failure: v.string(),
+    withoutHtml: v.optional(v.literal(true)),
+  },
+  handler: async (ctx, { inboundId, failure, withoutHtml }): Promise<null> => {
     const row = await ctx.db.get(inboundId);
     if (row?.state !== "received") return null;
     const attempts = row.attempts ?? 0;
@@ -669,7 +701,7 @@ export const fetchFailed = internalMutation({
     }
     await ctx.db.patch(inboundId, { attempts: attempts + 1 });
     // Through the pool, so its onComplete covers a run that dies outside try.
-    await enqueueProcess(ctx, row, wait);
+    await enqueueProcess(ctx, row, { wait, withoutHtml });
     return null;
   },
 });
@@ -686,13 +718,25 @@ export const fail = internalMutation({
   },
 });
 
-/** Terminal outcome of `process`: catches runs that ended by throwing. */
+/**
+ * Terminal outcome of `process`: catches runs that ended by throwing, or that
+ * were ended for taking too much. The first of those is followed by one more.
+ */
 export const processed = internalMutation({
-  args: vOnCompleteArgs(v.object({ inboundId: v.id("inbound") })),
+  args: vOnCompleteArgs(
+    v.object({
+      inboundId: v.id("inbound"),
+      withoutHtml: v.optional(v.literal(true)),
+    }),
+  ),
   handler: async (ctx, { context, result }): Promise<null> => {
     if (result.kind === "success") return null;
     const row = await ctx.db.get(context.inboundId);
     if (row?.state !== "received") return null;
+    if (result.kind === "failed" && !context.withoutHtml) {
+      await enqueueProcess(ctx, row, { withoutHtml: true });
+      return null;
+    }
     const failure =
       result.kind === "failed"
         ? truncate(cleanError(result.error, []), MAX_FAILURE)
